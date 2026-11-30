@@ -3413,7 +3413,7 @@ elif active_section == "📈 Chart & Levels":
         if st.session_state.get(_ch_strat_key) not in _ch_strat_opts:
             st.session_state[_ch_strat_key] = "box_theory"
 
-        cs_col, tf_col, overlay_col, slider_col, reload_col = st.columns([1.8, 1.5, 1.5, 1.1, 0.8])
+        cs_col, tf_col, overlay_col, slider_col, live_col, reload_col = st.columns([1.6, 1.5, 1.3, 0.9, 0.9, 0.8])
         with cs_col:
             chart_strat_id = st.selectbox(
                 "Chart Strategy",
@@ -3437,8 +3437,16 @@ elif active_section == "📈 Chart & Levels":
             )
         with slider_col:
             candle_count = st.slider("Bars", min_value=30, max_value=150, value=75, step=15, label_visibility="collapsed", key=f"bars_{selected_pair}")
+        with live_col:
+            chart_auto_refresh = st.toggle(
+                "🟢 Live 10s",
+                value=True,
+                key=f"chart_auto_refresh_{selected_pair}",
+                help="Auto-refreshes live price line & active candle every 10 seconds while preserving your zoom.",
+            )
         with reload_col:
             if st.button("🔄 Refresh", key=f"btn_chart_refresh_{selected_pair}", use_container_width=True):
+                get_cached_ticker.clear()
                 st.rerun()
 
         _ch_brk = get_cached_shifted_box_state(selected_pair) or {}
@@ -3473,148 +3481,174 @@ elif active_section == "📈 Chart & Levels":
 
         active_tf = st.session_state.chart_timeframe
         _fetch_bars = max(int(candle_count), 600) if active_tf in ("5m", "15m", "1h") else int(candle_count)
-        df_chart_raw = fetch_coindcx_candles(selected_pair, interval=active_tf, limit=_fetch_bars, sync_live_price=True)
 
-        if not df_chart_raw.empty:
-            df_chart_raw = df_chart_raw.copy()
-            df_chart_raw["EMA9_CALC"] = df_chart_raw["close"].ewm(span=9, adjust=False).mean()
-            df_chart_raw["EMA21_CALC"] = df_chart_raw["close"].ewm(span=21, adjust=False).mean()
-            df_chart_raw["EMA50_CALC"] = df_chart_raw["close"].ewm(span=50, adjust=False).mean()
-            df_chart_raw["EMA200_CALC"] = df_chart_raw["close"].ewm(span=200, adjust=False).mean()
-            df_chart = df_chart_raw.iloc[-int(candle_count):].reset_index(drop=True)
-            ts_series = pd.to_datetime(df_chart["timestamp"], unit="ms")
-            fig = go.Figure()
-
-            fig.add_hrect(y0=levels["RH"], y1=levels["SH"], fillcolor="rgba(239,68,68,0.12)", line_width=0, layer="below")
-            fig.add_hrect(y0=levels["SL"], y1=levels["RL"], fillcolor="rgba(16,185,129,0.12)", line_width=0, layer="below")
-            if isinstance(_ch_reconfig, dict):
-                if _ch_reconfig.get("state") == "SHIFTED_UP":
-                    fig.add_hrect(y0=_ch_reconfig["SL"], y1=_ch_reconfig["RL"], fillcolor="rgba(6,182,212,0.14)", line_width=0, layer="below")
-                elif _ch_reconfig.get("state") == "SHIFTED_DOWN":
-                    fig.add_hrect(y0=_ch_reconfig["RH"], y1=_ch_reconfig["SH"], fillcolor="rgba(245,158,11,0.14)", line_width=0, layer="below")
-
-            fig.add_trace(go.Candlestick(
-                x=ts_series, open=df_chart["open"], high=df_chart["high"], low=df_chart["low"], close=df_chart["close"],
-                name=f"{asset_name} ({active_tf})",
-                increasing_line_color=candle_up, increasing_fillcolor=candle_up,
-                decreasing_line_color=candle_down, decreasing_fillcolor=candle_down
-            ))
-
-            # Always plot 9, 21, 50, 200 EMA curves (highlight 9/21 when 9/21 strategy selected, 50/200 when 50/200 selected)
-            _w_921 = 2.2 if chart_strat_id == "ema9_21_cross" else 1.2
-            _w_50200 = 2.2 if chart_strat_id == "ema50_200" else 1.6
-            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA9_CALC"], mode="lines", name="9 EMA", line=dict(color="#06b6d4", width=_w_921)))
-            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA21_CALC"], mode="lines", name="21 EMA", line=dict(color="#ec4899", width=_w_921)))
-            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name="50 EMA", line=dict(color="#8b5cf6", width=_w_50200)))
-            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA200_CALC"], mode="lines", name="200 EMA", line=dict(color="#f59e0b", width=_w_50200, dash="dot")))
-
-            # Highlight 9/21 EMA crossovers directly on chart when 9/21 EMA strategy is selected
-            if chart_strat_id == "ema9_21_cross" and len(df_chart) >= 3:
-                _e9_l = df_chart["EMA9_CALC"].tolist()
-                _e21_l = df_chart["EMA21_CALC"].tolist()
-                _up_x, _up_y, _dn_x, _dn_y = [], [], [], []
-                for _ci in range(1, len(df_chart)):
-                    if _e9_l[_ci - 1] <= _e21_l[_ci - 1] and _e9_l[_ci] > _e21_l[_ci]:
-                        _up_x.append(ts_series.iloc[_ci])
-                        _up_y.append(float(df_chart.iloc[_ci]["low"]) * 0.9985)
-                    elif _e9_l[_ci - 1] >= _e21_l[_ci - 1] and _e9_l[_ci] < _e21_l[_ci]:
-                        _dn_x.append(ts_series.iloc[_ci])
-                        _dn_y.append(float(df_chart.iloc[_ci]["high"]) * 1.0015)
-                if _up_x:
-                    fig.add_trace(go.Scatter(
-                        x=_up_x, y=_up_y, mode="markers", name="9/21 Golden Cross",
-                        marker=dict(symbol="triangle-up", size=11, color="#10b981"),
-                    ))
-                if _dn_x:
-                    fig.add_trace(go.Scatter(
-                        x=_dn_x, y=_dn_y, mode="markers", name="9/21 Death Cross",
-                        marker=dict(symbol="triangle-down", size=11, color="#ef4444"),
-                    ))
-
-            for lbl, key_l, col_l, dsh in [
-                ("SH", "SH", "#ef4444", "dash"),
-                ("RH", "RH", "#f97316", "solid"),
-                ("MID", "MID", "#0284c7", "dot"),
-                ("RL", "RL", "#10b981", "solid"),
-                ("SL", "SL", "#059669", "dash"),
-            ]:
-                fig.add_hline(
-                    y=levels[key_l], line_dash=dsh, line_color=col_l, line_width=1.8,
-                    annotation_text=f"<b>{lbl}: {fmt_px(levels[key_l])}</b>",
-                    annotation_position="top left" if key_l in ("SH", "RH", "MID") else "bottom left",
-                    annotation_bgcolor=col_l, annotation_font=dict(size=10, color="#ffffff")
+        @st.fragment(run_every="10s" if chart_auto_refresh else None)
+        def _render_live_chart_fragment():
+            _fresh_tk = fetch_live_ticker(selected_pair) or {}
+            _ch_live_px = float(_fresh_tk.get("last_price", 0.0) or 0.0)
+            if _ch_live_px <= 0:
+                _ch_live_px = float(live_price or 0.0)
+            df_chart_raw = fetch_coindcx_candles(selected_pair, interval=active_tf, limit=_fetch_bars, sync_live_price=True)
+            if not df_chart_raw.empty:
+                df_chart_raw = df_chart_raw.copy()
+                if _ch_live_px > 0:
+                    _last_i = len(df_chart_raw) - 1
+                    df_chart_raw.at[_last_i, "close"] = _ch_live_px
+                    if _ch_live_px > float(df_chart_raw.at[_last_i, "high"]):
+                        df_chart_raw.at[_last_i, "high"] = _ch_live_px
+                    if _ch_live_px < float(df_chart_raw.at[_last_i, "low"]):
+                        df_chart_raw.at[_last_i, "low"] = _ch_live_px
+                df_chart_raw["EMA9_CALC"] = df_chart_raw["close"].ewm(span=9, adjust=False).mean()
+                df_chart_raw["EMA21_CALC"] = df_chart_raw["close"].ewm(span=21, adjust=False).mean()
+                df_chart_raw["EMA50_CALC"] = df_chart_raw["close"].ewm(span=50, adjust=False).mean()
+                df_chart_raw["EMA200_CALC"] = df_chart_raw["close"].ewm(span=200, adjust=False).mean()
+                df_chart = df_chart_raw.iloc[-int(candle_count):].reset_index(drop=True)
+                ts_series = pd.to_datetime(df_chart["timestamp"], unit="ms")
+                _ch_upd_ts = datetime.now(IST).strftime("%H:%M:%S IST")
+                _ch_state_lbl = "Auto-refresh: 10s ON" if chart_auto_refresh else "Auto-refresh: Paused"
+                st.caption(
+                    f"🟢 **Live {asset_name}/USDT:** `{fmt_px(_ch_live_px)}` &nbsp;•&nbsp; "
+                    f"Updated `{_ch_upd_ts}` ({_ch_state_lbl})"
                 )
-            if isinstance(_ch_reconfig, dict):
-                _rc_up = (_ch_reconfig.get("state") == "SHIFTED_UP")
-                _flip_lines = (
-                    [
-                        ("Flip RH", "RH", "#06b6d4", "dashdot"),
-                        ("Flip MID", "MID", "#0ea5e9", "dot"),
-                        ("Flip RL (New Buy)", "RL", "#14b8a6", "dashdot"),
-                        ("Flip SL", "SL", "#0d9488", "dash"),
-                    ]
-                    if _rc_up
-                    else [
-                        ("Flip SH", "SH", "#d97706", "dash"),
-                        ("Flip RH (New Sell)", "RH", "#f59e0b", "dashdot"),
-                        ("Flip MID", "MID", "#0ea5e9", "dot"),
-                        ("Flip RL", "RL", "#fbbf24", "dashdot"),
-                    ]
-                )
-                for _flbl, _fkl, _fcol, _fdsh in _flip_lines:
+                fig = go.Figure()
+
+                fig.add_hrect(y0=levels["RH"], y1=levels["SH"], fillcolor="rgba(239,68,68,0.12)", line_width=0, layer="below")
+                fig.add_hrect(y0=levels["SL"], y1=levels["RL"], fillcolor="rgba(16,185,129,0.12)", line_width=0, layer="below")
+                if isinstance(_ch_reconfig, dict):
+                    if _ch_reconfig.get("state") == "SHIFTED_UP":
+                        fig.add_hrect(y0=_ch_reconfig["SL"], y1=_ch_reconfig["RL"], fillcolor="rgba(6,182,212,0.14)", line_width=0, layer="below")
+                    elif _ch_reconfig.get("state") == "SHIFTED_DOWN":
+                        fig.add_hrect(y0=_ch_reconfig["RH"], y1=_ch_reconfig["SH"], fillcolor="rgba(245,158,11,0.14)", line_width=0, layer="below")
+
+                fig.add_trace(go.Candlestick(
+                    x=ts_series, open=df_chart["open"], high=df_chart["high"], low=df_chart["low"], close=df_chart["close"],
+                    name=f"{asset_name} ({active_tf})",
+                    increasing_line_color=candle_up, increasing_fillcolor=candle_up,
+                    decreasing_line_color=candle_down, decreasing_fillcolor=candle_down
+                ))
+
+                # Always plot 9, 21, 50, 200 EMA curves (highlight 9/21 when 9/21 strategy selected, 50/200 when 50/200 selected)
+                _w_921 = 2.2 if chart_strat_id == "ema9_21_cross" else 1.2
+                _w_50200 = 2.2 if chart_strat_id == "ema50_200" else 1.6
+                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA9_CALC"], mode="lines", name="9 EMA", line=dict(color="#06b6d4", width=_w_921)))
+                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA21_CALC"], mode="lines", name="21 EMA", line=dict(color="#ec4899", width=_w_921)))
+                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name="50 EMA", line=dict(color="#8b5cf6", width=_w_50200)))
+                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA200_CALC"], mode="lines", name="200 EMA", line=dict(color="#f59e0b", width=_w_50200, dash="dot")))
+
+                # Highlight 9/21 EMA crossovers directly on chart when 9/21 EMA strategy is selected
+                if chart_strat_id == "ema9_21_cross" and len(df_chart) >= 3:
+                    _e9_l = df_chart["EMA9_CALC"].tolist()
+                    _e21_l = df_chart["EMA21_CALC"].tolist()
+                    _up_x, _up_y, _dn_x, _dn_y = [], [], [], []
+                    for _ci in range(1, len(df_chart)):
+                        if _e9_l[_ci - 1] <= _e21_l[_ci - 1] and _e9_l[_ci] > _e21_l[_ci]:
+                            _up_x.append(ts_series.iloc[_ci])
+                            _up_y.append(float(df_chart.iloc[_ci]["low"]) * 0.9985)
+                        elif _e9_l[_ci - 1] >= _e21_l[_ci - 1] and _e9_l[_ci] < _e21_l[_ci]:
+                            _dn_x.append(ts_series.iloc[_ci])
+                            _dn_y.append(float(df_chart.iloc[_ci]["high"]) * 1.0015)
+                    if _up_x:
+                        fig.add_trace(go.Scatter(
+                            x=_up_x, y=_up_y, mode="markers", name="9/21 Golden Cross",
+                            marker=dict(symbol="triangle-up", size=11, color="#10b981"),
+                        ))
+                    if _dn_x:
+                        fig.add_trace(go.Scatter(
+                            x=_dn_x, y=_dn_y, mode="markers", name="9/21 Death Cross",
+                            marker=dict(symbol="triangle-down", size=11, color="#ef4444"),
+                        ))
+
+                for lbl, key_l, col_l, dsh in [
+                    ("SH", "SH", "#ef4444", "dash"),
+                    ("RH", "RH", "#f97316", "solid"),
+                    ("MID", "MID", "#0284c7", "dot"),
+                    ("RL", "RL", "#10b981", "solid"),
+                    ("SL", "SL", "#059669", "dash"),
+                ]:
                     fig.add_hline(
-                        y=_ch_reconfig[_fkl], line_dash=_fdsh, line_color=_fcol, line_width=1.7, opacity=0.92,
-                        annotation_text=f"<b>🔄 {_flbl}: {fmt_px(_ch_reconfig[_fkl])}</b>",
-                        annotation_position="top left" if _fkl in ("SH", "RH", "MID") else "bottom left",
-                        annotation_bgcolor=_fcol, annotation_font=dict(size=9, color="#0f172a" if _fcol == "#fbbf24" else "#ffffff"),
+                        y=levels[key_l], line_dash=dsh, line_color=col_l, line_width=1.8,
+                        annotation_text=f"<b>{lbl}: {fmt_px(levels[key_l])}</b>",
+                        annotation_position="top left" if key_l in ("SH", "RH", "MID") else "bottom left",
+                        annotation_bgcolor=col_l, annotation_font=dict(size=10, color="#ffffff")
+                    )
+                if isinstance(_ch_reconfig, dict):
+                    _rc_up = (_ch_reconfig.get("state") == "SHIFTED_UP")
+                    _flip_lines = (
+                        [
+                            ("Flip RH", "RH", "#06b6d4", "dashdot"),
+                            ("Flip MID", "MID", "#0ea5e9", "dot"),
+                            ("Flip RL (New Buy)", "RL", "#14b8a6", "dashdot"),
+                            ("Flip SL", "SL", "#0d9488", "dash"),
+                        ]
+                        if _rc_up
+                        else [
+                            ("Flip SH", "SH", "#d97706", "dash"),
+                            ("Flip RH (New Sell)", "RH", "#f59e0b", "dashdot"),
+                            ("Flip MID", "MID", "#0ea5e9", "dot"),
+                            ("Flip RL", "RL", "#fbbf24", "dashdot"),
+                        ]
+                    )
+                    for _flbl, _fkl, _fcol, _fdsh in _flip_lines:
+                        fig.add_hline(
+                            y=_ch_reconfig[_fkl], line_dash=_fdsh, line_color=_fcol, line_width=1.7, opacity=0.92,
+                            annotation_text=f"<b>🔄 {_flbl}: {fmt_px(_ch_reconfig[_fkl])}</b>",
+                            annotation_position="top left" if _fkl in ("SH", "RH", "MID") else "bottom left",
+                            annotation_bgcolor=_fcol, annotation_font=dict(size=9, color="#0f172a" if _fcol == "#fbbf24" else "#ffffff"),
+                        )
+
+                if _ch_live_px > 0:
+                    fig.add_hline(
+                        y=_ch_live_px, line_dash="dashdot", line_color="#3b82f6", line_width=2,
+                        annotation_text=f"<b>LIVE: {fmt_px(_ch_live_px)}</b>",
+                        annotation_position="top right", annotation_bgcolor="#2563eb",
+                        annotation_font=dict(size=11, color="#ffffff")
                     )
 
-            if live_price > 0:
-                fig.add_hline(
-                    y=live_price, line_dash="dashdot", line_color="#3b82f6", line_width=2,
-                    annotation_text=f"<b>LIVE: {fmt_px(live_price)}</b>",
-                    annotation_position="top right", annotation_bgcolor="#2563eb",
-                    annotation_font=dict(size=11, color="#ffffff")
+                if "BUY" in overlay_mode or "Both" in overlay_mode:
+                    fig.add_hline(y=b_setup["entry"], line_color="#10b981", line_width=1.6, annotation_text=f"BUY Entry: {fmt_px(b_setup['entry'])}", annotation_position="bottom right")
+                    fig.add_hline(y=b_setup["tp1"], line_dash="dot", line_color="#38bdf8", line_width=1.2, annotation_text=f"BUY TP1: {fmt_px(b_setup['tp1'])}", annotation_position="top right")
+                    fig.add_hline(y=b_setup["stop_loss"], line_dash="dash", line_color="#ef4444", line_width=1.5, annotation_text=f"BUY SL: {fmt_px(b_setup['stop_loss'])}", annotation_position="bottom right")
+                if "SELL" in overlay_mode or "Both" in overlay_mode:
+                    fig.add_hline(y=s_setup["entry"], line_color="#f43f5e", line_width=1.6, annotation_text=f"SELL Entry: {fmt_px(s_setup['entry'])}", annotation_position="top right")
+                    fig.add_hline(y=s_setup["tp1"], line_dash="dot", line_color="#38bdf8", line_width=1.2, annotation_text=f"SELL TP1: {fmt_px(s_setup['tp1'])}", annotation_position="bottom right")
+                    fig.add_hline(y=s_setup["stop_loss"], line_dash="dash", line_color="#f97316", line_width=1.5, annotation_text=f"SELL SL: {fmt_px(s_setup['stop_loss'])}", annotation_position="top right")
+
+                fig.update_layout(
+                    height=480,
+                    template="plotly_dark" if not is_light_theme else "plotly_white",
+                    paper_bgcolor=plot_paper, plot_bgcolor=plot_bg, showlegend=True,
+                    uirevision=f"{selected_pair}_{active_tf}_{chart_strat_id}",
+                    legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, font=dict(size=10)),
+                    xaxis=dict(rangeslider=dict(visible=False), gridcolor=plot_grid, tickfont=dict(color=axis_font, size=10)),
+                    yaxis=dict(gridcolor=plot_grid, side="right", tickfont=dict(color=axis_font, size=10)),
+                    margin=dict(l=10, r=10, t=28, b=15),
+                    hovermode="x unified"
                 )
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.error(f"Could not load {active_tf} candles for {selected_pair}.")
 
-            if "BUY" in overlay_mode or "Both" in overlay_mode:
-                fig.add_hline(y=b_setup["entry"], line_color="#10b981", line_width=1.6, annotation_text=f"BUY Entry: {fmt_px(b_setup['entry'])}", annotation_position="bottom right")
-                fig.add_hline(y=b_setup["tp1"], line_dash="dot", line_color="#38bdf8", line_width=1.2, annotation_text=f"BUY TP1: {fmt_px(b_setup['tp1'])}", annotation_position="top right")
-                fig.add_hline(y=b_setup["stop_loss"], line_dash="dash", line_color="#ef4444", line_width=1.5, annotation_text=f"BUY SL: {fmt_px(b_setup['stop_loss'])}", annotation_position="bottom right")
-            if "SELL" in overlay_mode or "Both" in overlay_mode:
-                fig.add_hline(y=s_setup["entry"], line_color="#f43f5e", line_width=1.6, annotation_text=f"SELL Entry: {fmt_px(s_setup['entry'])}", annotation_position="top right")
-                fig.add_hline(y=s_setup["tp1"], line_dash="dot", line_color="#38bdf8", line_width=1.2, annotation_text=f"SELL TP1: {fmt_px(s_setup['tp1'])}", annotation_position="bottom right")
-                fig.add_hline(y=s_setup["stop_loss"], line_dash="dash", line_color="#f97316", line_width=1.5, annotation_text=f"SELL SL: {fmt_px(s_setup['stop_loss'])}", annotation_position="top right")
+        _render_live_chart_fragment()
 
-            fig.update_layout(
-                height=480,
-                template="plotly_dark" if not is_light_theme else "plotly_white",
-                paper_bgcolor=plot_paper, plot_bgcolor=plot_bg, showlegend=True,
-                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, font=dict(size=10)),
-                xaxis=dict(rangeslider=dict(visible=False), gridcolor=plot_grid, tickfont=dict(color=axis_font, size=10)),
-                yaxis=dict(gridcolor=plot_grid, side="right", tickfont=dict(color=axis_font, size=10)),
-                margin=dict(l=10, r=10, t=28, b=15),
-                hovermode="x unified"
-            )
-            st.plotly_chart(fig, use_container_width=True)
-            if isinstance(_ch_reconfig, dict):
-                if _ch_reconfig.get("state") == "SHIFTED_UP":
-                    _ch_rc_txt = (
-                        f"🔄 **Broken Upper Box ({_ch_reconfig['trigger']} — Manual Shifted-Box Flip):** "
-                        f"AutoTrade RH/SH short fades are **BLOCKED**. Old resistance flipped to Support: "
-                        f"Flip RL `{fmt_px(_ch_reconfig['RL'])}` / Flip SL `{fmt_px(_ch_reconfig['SL'])}` → "
-                        f"Flip MID `{fmt_px(_ch_reconfig['MID'])}` → Flip RH `{fmt_px(_ch_reconfig['RH'])}` (Manual Only)."
-                    )
-                else:
-                    _ch_rc_txt = (
-                        f"🔄 **Broken Lower Box ({_ch_reconfig['trigger']} — Manual Shifted-Box Flip):** "
-                        f"AutoTrade RL/SL long fades are **BLOCKED**. Old support flipped to Resistance: "
-                        f"Flip RH `{fmt_px(_ch_reconfig['RH'])}` / Flip SH `{fmt_px(_ch_reconfig['SH'])}` → "
-                        f"Flip MID `{fmt_px(_ch_reconfig['MID'])}` → Flip RL `{fmt_px(_ch_reconfig['RL'])}` (Manual Only)."
-                    )
-                st.info(_ch_rc_txt.replace("$", "\\$"))
+        if isinstance(_ch_reconfig, dict):
+            if _ch_reconfig.get("state") == "SHIFTED_UP":
+                _ch_rc_txt = (
+                    f"🔄 **Broken Upper Box ({_ch_reconfig['trigger']} — Manual Shifted-Box Flip):** "
+                    f"AutoTrade RH/SH short fades are **BLOCKED**. Old resistance flipped to Support: "
+                    f"Flip RL `{fmt_px(_ch_reconfig['RL'])}` / Flip SL `{fmt_px(_ch_reconfig['SL'])}` → "
+                    f"Flip MID `{fmt_px(_ch_reconfig['MID'])}` → Flip RH `{fmt_px(_ch_reconfig['RH'])}` (Manual Only)."
+                )
+            else:
+                _ch_rc_txt = (
+                    f"🔄 **Broken Lower Box ({_ch_reconfig['trigger']} — Manual Shifted-Box Flip):** "
+                    f"AutoTrade RL/SL long fades are **BLOCKED**. Old support flipped to Resistance: "
+                    f"Flip RH `{fmt_px(_ch_reconfig['RH'])}` / Flip SH `{fmt_px(_ch_reconfig['SH'])}` → "
+                    f"Flip MID `{fmt_px(_ch_reconfig['MID'])}` → Flip RL `{fmt_px(_ch_reconfig['RL'])}` (Manual Only)."
+                )
+            st.info(_ch_rc_txt.replace("$", "\\$"))
 
-            # ✋ Manual Quick-Execute directly from Chart & Levels tab (Box Sweep • 15m 50/200 EMA • 15m 9/21 EMA)
+        # ✋ Manual Quick-Execute directly from Chart & Levels tab (Box Sweep • 15m 50/200 EMA • 15m 9/21 EMA)
+        if True:
             with st.container(border=True):
                 _ch_strat_obj = strategy_registry.get_strategy(chart_strat_id)
                 _ch_wallet = get_cached_balance()
@@ -3847,8 +3881,6 @@ elif active_section == "📈 Chart & Levels":
                             chart_strat_id,
                         ),
                     )
-        else:
-            st.error(f"Could not load {active_tf} candles for {selected_pair}.")
     else:
         st.warning(f"Key levels unavailable for {selected_pair}.")
 

@@ -2135,6 +2135,9 @@ def test_19_ab3_regime_guards_and_manual_9_21_execution():
         "9/21 Golden Cross",
         "ema9_21_cross",
         "get_cached_manual_signals_scan",
+        "_render_live_chart_fragment",
+        "chart_auto_refresh_",
+        "uirevision=",
     ):
         assert marker in app_src, f"Missing UI marker in app.py: {marker}"
 
