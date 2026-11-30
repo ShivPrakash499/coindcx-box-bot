@@ -127,7 +127,16 @@ def run_v3_symbol_backtest(
     closes = df["close"].to_numpy(dtype=np.float64)
     vwaps = df["vwap"].to_numpy(dtype=np.float64)
     atr14s = df["atr14"].to_numpy(dtype=np.float64)
-    regimes = df["regime"].to_numpy()
+    regimes = (
+        df["signal_regime"].to_numpy()
+        if "signal_regime" in df.columns
+        else df["regime"].to_numpy()
+    )
+    structural_chops = (
+        df["structural_chop"].to_numpy(dtype=bool)
+        if "structural_chop" in df.columns
+        else (regimes == REGIME_CHOP)
+    )
     sig_dirs = df["signal_dir"].to_numpy(dtype=np.int8)
     limit_pxs = (
         df["limit_price"].to_numpy(dtype=np.float64)
@@ -149,17 +158,24 @@ def run_v3_symbol_backtest(
         if "htf_ema9" in df.columns
         else df["ema9"].to_numpy(dtype=np.float64)
     )
+    htf_ema21 = (
+        df["htf_ema21"].to_numpy(dtype=np.float64)
+        if "htf_ema21" in df.columns
+        else htf_ema9
+    )
 
-    # Identify the last bar before each anchor session reset (causal: compare session key on bar i vs bar i+1?
-    # Note: wall-clock session boundary time is deterministic & known in advance — NOT future price lookahead!
-    # Daily anchor ends at 23:45 (15m) or 23:00 (1H); Weekly anchor ends Sunday 23:45 (15m) or Sunday 23:00 (1H).)
-    utc_min = df["utc_minute"].to_numpy(dtype=np.int32)
-    utc_wd = df["utc_weekday"].to_numpy(dtype=np.int32)
-    last_bar_min = (24 * 60) - exec_min
-    if bt_cfg.anchor == "weekly_vwap":
-        is_reset_flatten_bar = (utc_wd == 6) & (utc_min >= last_bar_min)
+    # v3.1 Fix 4: Only flatten at anchor session reset when explicitly requested (`flatten_at_reset=True`).
+    # Default `flatten_at_reset=False` lets multi-day 1H/Weekly and overnight Daily runners breathe.
+    if bt_cfg.flatten_at_reset:
+        utc_min = df["utc_minute"].to_numpy(dtype=np.int32)
+        utc_wd = df["utc_weekday"].to_numpy(dtype=np.int32)
+        last_bar_min = (24 * 60) - exec_min
+        if bt_cfg.anchor == "weekly_vwap":
+            is_reset_flatten_bar = (utc_wd == 6) & (utc_min >= last_bar_min)
+        else:
+            is_reset_flatten_bar = utc_min >= last_bar_min
     else:
-        is_reset_flatten_bar = utc_min >= last_bar_min
+        is_reset_flatten_bar = np.zeros(n, dtype=bool)
 
     roll_low = pd.Series(lows).rolling(int(bt_cfg.sl_swing_lookback), min_periods=1).min().to_numpy(dtype=np.float64)
     roll_high = pd.Series(highs).rolling(int(bt_cfg.sl_swing_lookback), min_periods=1).max().to_numpy(dtype=np.float64)
@@ -296,12 +312,15 @@ def run_v3_symbol_backtest(
 
         # 1. Process pending entry (next-bar market OR resting passive limit)
         if not in_pos and pend_active:
-            # Cancel resting order if anchor session rolled over or expired or on flatten bar
-            if anchor_sess[i] != anchor_sess[pend_sig_idx] or i > pend_expires_idx or is_reset_flatten_bar[i]:
+            # Cancel resting order on expiry; only cancel on session rollover/flatten when `flatten_at_reset=True`
+            sess_roll_cancel = bt_cfg.flatten_at_reset and (
+                anchor_sess[i] != anchor_sess[pend_sig_idx] or is_reset_flatten_bar[i]
+            )
+            if sess_roll_cancel or i > pend_expires_idx:
                 if pend_is_limit:
                     stats["limit_expired"] += 1
                 pend_active = False
-            elif pend_regime == REGIME_CHOP:
+            elif pend_regime == REGIME_CHOP or structural_chops[pend_sig_idx]:
                 stats["skipped_chop"] += 1
                 pend_active = False
             elif i <= cooldown_until_idx:
@@ -385,20 +404,21 @@ def run_v3_symbol_backtest(
                                     "FIXED_3R_TP" if bt_cfg.exit_profile == "fixed_3r" else "FIXED_4R_TP",
                                     is_maker_exit=True,
                                 )
-                        elif bt_cfg.exit_profile == "htf_ema_trail":
+                        elif bt_cfg.exit_profile in ("htf_ema_trail", "htf_ema9_trail", "htf_ema21_trail"):
                             if not htf_trail_armed and fav_r >= float(bt_cfg.htf_trail_arm_r):
                                 htf_trail_armed = True
                             if htf_trail_armed and not np.isnan(htf_close_ts[i]) and htf_close_ts[i] > last_htf_ts_checked:
                                 last_htf_ts_checked = float(htf_close_ts[i])
                                 hc = htf_close[i]
-                                he9 = htf_ema9[i]
-                                if not np.isnan(he9):
-                                    breached = (hc < he9) if pos_dir == 1 else (hc > he9)
+                                use_ema21 = bt_cfg.exit_profile == "htf_ema21_trail"
+                                he = htf_ema21[i] if use_ema21 else htf_ema9[i]
+                                if not np.isnan(he):
+                                    breached = (hc < he) if pos_dir == 1 else (hc > he)
                                     if breached:
-                                        pending_trail_reason = "HTF_EMA9_TRAIL"
+                                        pending_trail_reason = "HTF_EMA21_TRAIL" if use_ema21 else "HTF_EMA9_TRAIL"
 
-                    # Flatten cleanly at end of anchor session (23:45/23:00 daily or Sun 23:45/23:00 weekly)
-                    if in_pos and is_reset_flatten_bar[i]:
+                    # Flatten cleanly at end of anchor session ONLY when `flatten_at_reset=True`
+                    if in_pos and bt_cfg.flatten_at_reset and is_reset_flatten_bar[i]:
                         _finalize(i, c_i, "ANCHOR_RESET_FLATTEN", is_maker_exit=False)
 
         # 3. Queue new signal at bar i close (only if flat and no active resting order)

@@ -10,7 +10,21 @@ import pandas as pd
 from .v2_regime import REGIME_CHOP, REGIME_DOWNTREND, REGIME_UPTREND
 from .v2_resampler import HTF_BEAR, HTF_BULL, HTF_NEUTRAL
 from .v3_config import V3RegimeConfig, V3StrategyConfig
-from .v3_resampler import compute_anchored_vwap_and_std
+from .v3_resampler import compute_anchored_vwap_and_std, compute_rolling_vwap
+
+
+def _kaufman_er(close: np.ndarray, period: int) -> np.ndarray:
+    n = len(close)
+    p = max(1, int(period))
+    abs_dc = np.abs(np.diff(close, prepend=close[0]))
+    cs_dc = np.concatenate(([0.0], np.cumsum(abs_dc, dtype=np.float64)))
+    er = np.zeros(n, dtype=np.float64)
+    if n > p:
+        net_chg = np.abs(close[p:] - close[:-p])
+        path_len = cs_dc[p + 1 :] - cs_dc[1 : n - p + 1]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            er[p:] = np.where(path_len > 0.0, net_chg / path_len, 0.0)
+    return er
 
 
 def compute_v3_indicators_and_regime(
@@ -67,6 +81,26 @@ def compute_v3_indicators_and_regime(
         vwap_slope_pct = np.where((lb_eff > 0) & (ref_vwap > 0.0), (vwap - ref_vwap) / ref_vwap, 0.0)
     out["vwap_slope_pct"] = vwap_slope_pct
 
+    # v3.1 Fix 1: Causal 24-hour rolling VWAP (96 bars on 15m, 24 bars on 1H) for time-invariant Weekly slope magnitude
+    rvwap_win = 96 if exec_min == 15 else 24
+    rvwap_24h = compute_rolling_vwap(out, window_bars=rvwap_win)
+    out["rvwap_24h"] = rvwap_24h
+    lb_roll = np.minimum(idx, w_lb)
+    ref_rvwap = rvwap_24h[idx - lb_roll]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rvwap_24h_slope_pct = np.where((lb_roll > 0) & (ref_rvwap > 0.0), (rvwap_24h - ref_rvwap) / ref_rvwap, 0.0)
+    out["rvwap_24h_slope_pct"] = rvwap_24h_slope_pct
+
+    if regime_cfg.anchor == "weekly_vwap" and regime_cfg.use_rvwap24h_weekly_slope:
+        bull_slope_ok = (lb_eff > 0) & (vwap > ref_vwap) & (rvwap_24h_slope_pct >= float(slope_min))
+        bear_slope_ok = (lb_eff > 0) & (vwap < ref_vwap) & (rvwap_24h_slope_pct <= -float(slope_min))
+    else:
+        bull_slope_ok = vwap_slope_pct >= float(slope_min)
+        bear_slope_ok = vwap_slope_pct <= -float(slope_min)
+    flat_slope = ~(bull_slope_ok | bear_slope_ok)
+    out["bull_slope_ok"] = bull_slope_ok
+    out["bear_slope_ok"] = bear_slope_ok
+
     # Within-session close-vs-VWAP cross count over lookback window
     c_diff = close - vwap
     c_sign = np.where(c_diff > 0.0, 1, np.where(c_diff < 0.0, -1, 0)).astype(np.int8)
@@ -79,45 +113,38 @@ def compute_v3_indicators_and_regime(
     vwap_cross_count = (cs_cross[idx + 1] - cs_cross[idx + 1 - win_cross]).astype(np.int32)
     out["vwap_cross_count"] = vwap_cross_count
 
-    # Kaufman Efficiency Ratio over 20 bars
-    er_p = int(regime_cfg.er_period)
-    abs_dc = np.abs(np.diff(close, prepend=close[0]))
-    cs_dc = np.concatenate(([0.0], np.cumsum(abs_dc, dtype=np.float64)))
-    er_20 = np.zeros(n, dtype=np.float64)
-    if n > er_p:
-        net_chg = np.abs(close[er_p:] - close[:-er_p])
-        path_len = cs_dc[er_p + 1 :] - cs_dc[1 : n - er_p + 1]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            er_20[er_p:] = np.where(path_len > 0.0, net_chg / path_len, 0.0)
+    # Kaufman Efficiency Ratios: ER(20) for mature trends (Setup A) + ER(8) for fresh breakouts (Setup B)
+    er_20 = _kaufman_er(close, int(regime_cfg.er_period))
+    er_8 = _kaufman_er(close, int(regime_cfg.er_breakout_period))
     out["er_20"] = er_20
+    out["er_8"] = er_8
 
     # Mutually exclusive Hard-CHOP classification
     htf_trend = out["htf_trend"].to_numpy()
     dist_vwap = np.abs(close - vwap)
+    upper_05 = vwap + float(regime_cfg.balance_band_sigma) * vwap_std
+    lower_05 = vwap - float(regime_cfg.balance_band_sigma) * vwap_std
 
-    is_chop = (
+    # Structural Hard-CHOP (NEVER bypassed by ANY setup: warmup, NEUTRAL_HTF, ±0.5σ balance, whipsaw >= 2)
+    structural_chop = (
         (bsr < int(regime_cfg.post_reset_warmup_bars))
         | (htf_trend == HTF_NEUTRAL)
         | (dist_vwap < float(regime_cfg.balance_band_sigma) * vwap_std)
-        | (np.abs(vwap_slope_pct) < float(slope_min))
         | (vwap_cross_count >= int(regime_cfg.max_cross_count))
-        | (er_20 < float(regime_cfg.er_min))
     )
+    out["structural_chop"] = structural_chop
 
-    is_uptrend = (
-        (~is_chop)
-        & (htf_trend == HTF_BULL)
-        & (vwap_slope_pct >= float(slope_min))
-        & (close > vwap + float(regime_cfg.balance_band_sigma) * vwap_std)
-        & (ema9 > vwap)
-    )
-    is_downtrend = (
-        (~is_chop)
-        & (htf_trend == HTF_BEAR)
-        & (vwap_slope_pct <= -float(slope_min))
-        & (close < vwap - float(regime_cfg.balance_band_sigma) * vwap_std)
-        & (ema9 < vwap)
-    )
-
+    is_chop = structural_chop | flat_slope | (er_20 < float(regime_cfg.er_min))
+    is_uptrend = (~is_chop) & (htf_trend == HTF_BULL) & bull_slope_ok & (close > upper_05) & (ema9 > vwap)
+    is_downtrend = (~is_chop) & (htf_trend == HTF_BEAR) & bear_slope_ok & (close < lower_05) & (ema9 < vwap)
     out["regime"] = np.where(is_uptrend, REGIME_UPTREND, np.where(is_downtrend, REGIME_DOWNTREND, REGIME_CHOP))
+
+    # Breakout regime using short ER(8) window (still strictly blocks structural_chop + flat_slope)
+    if regime_cfg.use_breakout_er8:
+        is_chop_b = structural_chop | flat_slope | (er_8 < float(regime_cfg.er_min))
+        is_up_b = (~is_chop_b) & (htf_trend == HTF_BULL) & bull_slope_ok & (close > upper_05) & (ema9 > vwap)
+        is_dn_b = (~is_chop_b) & (htf_trend == HTF_BEAR) & bear_slope_ok & (close < lower_05) & (ema9 < vwap)
+        out["regime_breakout"] = np.where(is_up_b, REGIME_UPTREND, np.where(is_dn_b, REGIME_DOWNTREND, REGIME_CHOP))
+    else:
+        out["regime_breakout"] = out["regime"]
     return out
