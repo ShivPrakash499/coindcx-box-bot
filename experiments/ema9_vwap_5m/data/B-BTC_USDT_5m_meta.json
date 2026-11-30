@@ -1,0 +1,38 @@
+{
+  "pair": "B-BTC_USDT",
+  "source": "coindcx_futures",
+  "raw_rows": 315619,
+  "clean_rows": 315302,
+  "duplicates_dropped": 317,
+  "earliest_utc": "2023-12-01 16:40 UTC",
+  "latest_utc": "2026-11-30 16:40 UTC",
+  "coverage_days": 1095.0,
+  "gap_count": 4,
+  "missing_bars_total": 59,
+  "largest_gap_minutes": 185,
+  "sample_gaps": [
+    {
+      "from": "2024-09-22 21:10 UTC",
+      "to": "2024-09-23 00:15 UTC",
+      "missing_bars": 36
+    },
+    {
+      "from": "2024-12-25 09:40 UTC",
+      "to": "2024-12-25 09:55 UTC",
+      "missing_bars": 2
+    },
+    {
+      "from": "2025-01-26 03:55 UTC",
+      "to": "2025-01-26 04:15 UTC",
+      "missing_bars": 3
+    },
+    {
+      "from": "2025-09-23 12:45 UTC",
+      "to": "2025-09-23 14:20 UTC",
+      "missing_bars": 18
+    }
+  ],
+  "coindcx_fallback_triggered": false,
+  "fetch_seconds": 35.37,
+  "parquet_path": "/Users/shivprakash/.gemini/antigravity/scratch/coindcx-box-bot/experiments/ema9_vwap_5m/data/B-BTC_USDT_5m.parquet"
+}
