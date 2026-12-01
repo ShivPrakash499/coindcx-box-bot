@@ -6561,13 +6561,13 @@ def execute_autotrade_two_entry_signal(
 
     # AutoTrade Strategy Enforcement: supports `box_theory` (Strategy 1) and `ema50_200` (Strategy 4)
     # per the configured `autotrade_strategy_mode` (default: `box_plus_ema50_200_regime` — AB-3).
-    # Manual-only strategies (e.g. `ema9_21_cross`) are strictly blocked for AutoTrade and allowed
+    # Manual-only strategies (e.g. `ema9_vwap_15m`) are strictly blocked for AutoTrade and allowed
     # ONLY when `manual_override=True` (explicit manual click from UI).
     import strategies as _strat_mod
     auto_mode = _strat_mod.resolve_autotrade_mode(cfg.get("autotrade_strategy_mode"))
     sig_strat_id = str(sig.get("strategy_id") or "box_theory")
     allow_mode_override = bool(sig.get("manual_override", False))
-    _allowed_exec_strats = ("box_theory", "ema50_200", "ema9_21_cross") if allow_mode_override else ("box_theory", "ema50_200")
+    _allowed_exec_strats = ("box_theory", "ema50_200", "ema9_vwap_15m") if allow_mode_override else ("box_theory", "ema50_200")
     if sig_strat_id not in _allowed_exec_strats:
         return False, (
             f"AutoTrade Strategy Guard: AutoTrade only executes Box Theory Sweep or 15m 50/200 EMA Pullback; "

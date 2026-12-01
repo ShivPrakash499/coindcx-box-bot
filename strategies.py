@@ -19,6 +19,7 @@ from __future__ import annotations
 import time
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 
 import coindcx_engine as eng
@@ -95,7 +96,7 @@ def backtest_session_name(c_time) -> str:
 
 
 def _closed_15m(pair: str, limit: int) -> pd.DataFrame:
-    fetch_limit = max(int(limit) + 5, 650)
+    fetch_limit = max(int(limit) + 5, 705)
     df = eng.fetch_coindcx_candles(pair=pair, interval="15m", limit=fetch_limit, sync_live_price=False)
     if df.empty:
         return df
@@ -2504,7 +2505,7 @@ class Ema50200PullbackStrategy(Strategy):
 
 
 # ----------------------------------------------------------------------------------------------
-# Strategy 5 (Manual Only): 15m 9/21 EMA Crossover & Pullback Strategy
+# Strategy 5 (Manual Only): 15m 9 EMA + Weekly VWAP Strategy (v3.1)
 # ----------------------------------------------------------------------------------------------
 def _price_precision(px: float) -> int:
     p = abs(float(px or 0.0))
@@ -2517,7 +2518,142 @@ def _price_precision(px: float) -> int:
     return 6
 
 
-def compute_9_21_ema_crossover_plan(
+def _compute_weekly_vwap_and_std(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Causal Monday 00:00 UTC anchored Weekly VWAP, rolling std, and bars_since_reset."""
+    ts_num = pd.to_numeric(df["timestamp"], errors="coerce").fillna(0).astype("int64")
+    utc_dt = pd.to_datetime(ts_num, unit="ms", utc=True)
+    sess = utc_dt.dt.floor("D") - pd.to_timedelta(utc_dt.dt.day_of_week, unit="D")
+    bsr = df.groupby(sess, sort=False).cumcount().to_numpy(dtype=np.int32)
+
+    high = df["high"].to_numpy(dtype=np.float64)
+    low = df["low"].to_numpy(dtype=np.float64)
+    close = df["close"].to_numpy(dtype=np.float64)
+    vol = (
+        np.maximum(pd.to_numeric(df["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64), 0.0)
+        if "volume" in df.columns
+        else np.ones(len(df), dtype=np.float64)
+    )
+
+    tp = (high + low + close) / 3.0
+    tmp = pd.DataFrame({"sess": sess, "pv": tp * vol, "pv2": (tp * tp) * vol, "v": vol})
+    cum_pv = tmp.groupby("sess", sort=False)["pv"].cumsum().to_numpy(dtype=np.float64)
+    cum_pv2 = tmp.groupby("sess", sort=False)["pv2"].cumsum().to_numpy(dtype=np.float64)
+    cum_v = tmp.groupby("sess", sort=False)["v"].cumsum().to_numpy(dtype=np.float64)
+
+    safe_v = np.where(cum_v > 0.0, cum_v, 1.0)
+    vwap = np.where(cum_v > 0.0, cum_pv / safe_v, tp)
+    var = np.where(cum_v > 0.0, np.maximum(0.0, (cum_pv2 / safe_v) - (vwap * vwap)), 0.0)
+    vwap_std = np.sqrt(var)
+    return vwap, vwap_std, bsr
+
+
+def _compute_rolling_vwap(df: pd.DataFrame, window_bars: int = 96) -> np.ndarray:
+    """Strictly causal rolling VWAP (96 bars = 24h on 15m)."""
+    high = df["high"].to_numpy(dtype=np.float64)
+    low = df["low"].to_numpy(dtype=np.float64)
+    close = df["close"].to_numpy(dtype=np.float64)
+    vol = (
+        np.maximum(pd.to_numeric(df["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64), 0.0)
+        if "volume" in df.columns
+        else np.ones(len(df), dtype=np.float64)
+    )
+    tp = (high + low + close) / 3.0
+    w = max(1, int(window_bars))
+    roll_pv = pd.Series(tp * vol).rolling(w, min_periods=1).sum().to_numpy(dtype=np.float64)
+    roll_v = pd.Series(vol).rolling(w, min_periods=1).sum().to_numpy(dtype=np.float64)
+    safe_v = np.where(roll_v > 0.0, roll_v, 1.0)
+    return np.where(roll_v > 0.0, roll_pv / safe_v, tp)
+
+
+def _kaufman_er(close_arr: np.ndarray, period: int) -> np.ndarray:
+    """Causal Kaufman Efficiency Ratio |net change| / sum(|bar changes|) over `period`."""
+    n = len(close_arr)
+    er = np.zeros(n, dtype=np.float64)
+    if n <= period or period <= 0:
+        return er
+    diffs = np.abs(np.diff(close_arr, prepend=close_arr[0]))
+    diffs[0] = 0.0
+    vol = pd.Series(diffs).rolling(period, min_periods=period).sum().to_numpy(dtype=np.float64)
+    net = np.abs(close_arr - np.roll(close_arr, period))
+    valid = (np.arange(n) >= period) & (vol > 0.0)
+    return np.where(valid, net / np.where(vol > 0.0, vol, 1.0), 0.0)
+
+
+def _compute_1h_htf_from_15m(df_15m: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+    """Resamples 15m -> completed 1H bars and aligns 1H Weekly VWAP trend & 21 EMA causally."""
+    n = len(df_15m)
+    neutral_out = (np.full(n, "NEUTRAL_HTF", dtype=object), np.zeros(n, dtype=np.float64))
+    if n < 8:
+        return neutral_out
+
+    ts_arr = pd.to_numeric(df_15m["timestamp"], errors="coerce").fillna(0).astype("int64").to_numpy()
+    exec_close_ts = ts_arr + 900_000
+    h_open = (ts_arr // 3600_000) * 3600_000
+    vol_arr = (
+        np.maximum(pd.to_numeric(df_15m["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64), 0.0)
+        if "volume" in df_15m.columns
+        else np.ones(n, dtype=np.float64)
+    )
+    tmp_15 = pd.DataFrame(
+        {
+            "h_open": h_open,
+            "open": df_15m["open"].to_numpy(dtype=np.float64),
+            "high": df_15m["high"].to_numpy(dtype=np.float64),
+            "low": df_15m["low"].to_numpy(dtype=np.float64),
+            "close": df_15m["close"].to_numpy(dtype=np.float64),
+            "volume": vol_arr,
+        }
+    )
+    df_htf = (
+        tmp_15.groupby("h_open", as_index=False, sort=True)
+        .agg(
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+        )
+        .rename(columns={"h_open": "timestamp"})
+    )
+    df_htf["htf_close_ts"] = df_htf["timestamp"].astype("int64") + 3600_000
+    max_exec_close_ts = int(exec_close_ts[-1])
+    df_htf = df_htf[df_htf["htf_close_ts"] <= max_exec_close_ts].reset_index(drop=True)
+    if len(df_htf) < 3:
+        return neutral_out
+
+    htf_vwap, _, bsr_htf = _compute_weekly_vwap_and_std(df_htf)
+    htf_close = df_htf["close"].to_numpy(dtype=np.float64)
+    htf_ema21 = pd.Series(htf_close).ewm(span=21, adjust=False).mean().to_numpy(dtype=np.float64)
+
+    # v3.1 Fix 2: Net 3-bar slope (v[t] > v[t-2]) on completed 1H Weekly VWAP
+    valid = bsr_htf >= 2
+    prev2_v = np.roll(htf_vwap, 2)
+    rising = valid & (htf_vwap > prev2_v)
+    falling = valid & (htf_vwap < prev2_v)
+    htf_trend = np.where(
+        rising & (htf_close > htf_vwap),
+        "BULL_HTF",
+        np.where(falling & (htf_close < htf_vwap), "BEAR_HTF", "NEUTRAL_HTF"),
+    )
+
+    htf_out = pd.DataFrame(
+        {
+            "htf_close_ts": df_htf["htf_close_ts"].astype("int64"),
+            "htf_trend": htf_trend,
+            "htf_ema21": htf_ema21,
+        }
+    ).sort_values("htf_close_ts", kind="mergesort")
+    merged = pd.merge_asof(
+        pd.DataFrame({"exec_close_ts": exec_close_ts}),
+        htf_out,
+        left_on="exec_close_ts",
+        right_on="htf_close_ts",
+        direction="backward",
+    )
+    return merged["htf_trend"].fillna("NEUTRAL_HTF").to_numpy(), merged["htf_ema21"].fillna(0.0).to_numpy(dtype=np.float64)
+
+
+def compute_15m_9ema_vwap_plan(
     pair: str,
     levels: dict | None,
     live_price: float,
@@ -2527,166 +2663,297 @@ def compute_9_21_ema_crossover_plan(
     df_15m: pd.DataFrame | None = None,
 ) -> dict:
     """
-    Computes 15m 9 EMA & 21 EMA crossover + pullback setup plans (BUY & SELL) for manual execution
-    on the Signals, Execute, and Chart tabs. Strictly Manual-Only (never AutoTraded).
+    Computes 15m 9 EMA + Weekly VWAP setup plans (BUY & SELL) and v3.1 Breakout / Pullback
+    signals for manual execution on Signals, Execute, and Chart tabs (never AutoTraded).
     """
-    df = df_15m if (df_15m is not None and not df_15m.empty) else _closed_15m(pair, limit=180)
+    df = df_15m if (df_15m is not None and not df_15m.empty) else _closed_15m(pair, limit=700)
     if df is None or df.empty or len(df) < 25:
         return {}
 
-    d = df.copy().reset_index(drop=True)
-    d["EMA9"] = d["close"].ewm(span=9, adjust=False).mean()
-    d["EMA21"] = d["close"].ewm(span=21, adjust=False).mean()
+    d = df.sort_values("timestamp").reset_index(drop=True).copy()
+    has_vol = "volume" in d.columns
+    opens = d["open"].to_numpy(dtype=np.float64)
+    highs = d["high"].to_numpy(dtype=np.float64)
+    lows = d["low"].to_numpy(dtype=np.float64)
+    closes = d["close"].to_numpy(dtype=np.float64)
+    vols = (
+        np.maximum(pd.to_numeric(d["volume"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64), 0.0)
+        if has_vol
+        else np.ones(len(d), dtype=np.float64)
+    )
 
-    c = d.iloc[-1]
-    p = d.iloc[-2]
-    e9 = float(c["EMA9"])
-    e21 = float(c["EMA21"])
-    pe9 = float(p["EMA9"])
-    pe21 = float(p["EMA21"])
-    c_close = float(c["close"])
-    c_open = float(c["open"])
-    c_high = float(c["high"])
-    c_low = float(c["low"])
-    p_close = float(p["close"])
+    ema9 = pd.Series(closes).ewm(span=9, adjust=False).mean().to_numpy(dtype=np.float64)
+    vwap, vwap_std, bsr = _compute_weekly_vwap_and_std(d)
+    upper_05 = vwap + 0.50 * vwap_std
+    lower_05 = vwap - 0.50 * vwap_std
+    rvwap_24h = _compute_rolling_vwap(d, window_bars=96)
+
+    prev_close = np.empty_like(closes)
+    prev_close[0] = closes[0]
+    prev_close[1:] = closes[:-1]
+    tr = np.maximum(highs - lows, np.maximum(np.abs(highs - prev_close), np.abs(lows - prev_close)))
+    atr14 = pd.Series(tr).ewm(alpha=1.0 / 14.0, adjust=False).mean().to_numpy(dtype=np.float64)
+    sma_vol_20 = pd.Series(vols).rolling(20, min_periods=1).mean().to_numpy(dtype=np.float64)
+
+    n = len(d)
+    idx = np.arange(n, dtype=np.int64)
+    w_lb = 8
+    slope_min = 0.0008
+    lb_eff = np.minimum(bsr, w_lb)
+    ref_vwap = vwap[idx - lb_eff]
+    lb_roll = np.minimum(idx, w_lb)
+    ref_rvwap = rvwap_24h[idx - lb_roll]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rvwap_24h_slope = np.where((lb_roll > 0) & (ref_rvwap > 0.0), (rvwap_24h - ref_rvwap) / ref_rvwap, 0.0)
+
+    # v3.1 Fix 1: Weekly VWAP direction + 24h rolling VWAP magnitude
+    bull_slope_ok = (lb_eff > 0) & (vwap > ref_vwap) & (rvwap_24h_slope >= slope_min)
+    bear_slope_ok = (lb_eff > 0) & (vwap < ref_vwap) & (rvwap_24h_slope <= -slope_min)
+    flat_slope = ~(bull_slope_ok | bear_slope_ok)
+
+    # Within-session close-vs-VWAP cross count
+    c_diff = closes - vwap
+    c_sign = np.where(c_diff > 0.0, 1, np.where(c_diff < 0.0, -1, 0)).astype(np.int8)
+    c_cross = np.zeros(n, dtype=np.int32)
+    if n > 1:
+        same_sess_s = bsr[1:] > 0
+        c_cross[1:] = (same_sess_s & (c_sign[1:] != 0) & (c_sign[:-1] != 0) & (c_sign[1:] != c_sign[:-1])).astype(np.int32)
+    cs_cross = np.concatenate(([0], np.cumsum(c_cross, dtype=np.int64)))
+    win_cross = np.minimum(bsr + 1, w_lb).astype(np.int64)
+    vwap_cross_count = (cs_cross[idx + 1] - cs_cross[idx + 1 - win_cross]).astype(np.int32)
+
+    er_20 = _kaufman_er(closes, 20)
+    er_8 = _kaufman_er(closes, 8)
+    htf_trend, htf_ema21 = _compute_1h_htf_from_15m(d)
+
+    # Structural Hard-CHOP (NEVER bypassed): warmup, NEUTRAL_HTF, inside ±0.5σ, whipsaw >= 2
+    structural_chop = (
+        (bsr < 2)
+        | (htf_trend == "NEUTRAL_HTF")
+        | (np.abs(closes - vwap) < 0.50 * vwap_std)
+        | (vwap_cross_count >= 2)
+    )
+
+    is_chop = structural_chop | flat_slope | (er_20 < 0.30)
+    is_up = (~is_chop) & (htf_trend == "BULL_HTF") & bull_slope_ok & (closes > upper_05) & (ema9 > vwap)
+    is_dn = (~is_chop) & (htf_trend == "BEAR_HTF") & bear_slope_ok & (closes < lower_05) & (ema9 < vwap)
+    regime = np.where(is_up, "UPTREND", np.where(is_dn, "DOWNTREND", "CHOP"))
+
+    is_chop_b = structural_chop | flat_slope | (er_8 < 0.30)
+    is_up_b = (~is_chop_b) & (htf_trend == "BULL_HTF") & bull_slope_ok & (closes > upper_05) & (ema9 > vwap)
+    is_dn_b = (~is_chop_b) & (htf_trend == "BEAR_HTF") & bear_slope_ok & (closes < lower_05) & (ema9 < vwap)
+    regime_b = np.where(is_up_b, "UPTREND", np.where(is_dn_b, "DOWNTREND", "CHOP"))
+
+    # Setup B-Unblocked (Expansion Breakout out of ±0.5σ Balance Band)
+    prev_ema9 = np.roll(ema9, 1)
+    prev_vwap = np.roll(vwap, 1)
+    prev_u05 = np.roll(upper_05, 1)
+    prev_l05 = np.roll(lower_05, 1)
+    prev_reg_b = np.roll(regime_b, 1)
+    prev_ema9[0], prev_vwap[0], prev_u05[0], prev_l05[0], prev_reg_b[0] = ema9[0], vwap[0], upper_05[0], lower_05[0], "CHOP"
+    same_sess = bsr > 0
+
+    raw_cu = same_sess & (prev_ema9 <= prev_vwap) & (ema9 > vwap)
+    raw_cd = same_sess & (prev_ema9 >= prev_vwap) & (ema9 < vwap)
+    cross_up_idx = np.flatnonzero(raw_cu).tolist()
+    cross_dn_idx = np.flatnonzero(raw_cd).tolist()
+
+    recent_cu = pd.Series(raw_cu.astype(np.int32)).rolling(6, min_periods=1).max().to_numpy() > 0
+    recent_cd = pd.Series(raw_cd.astype(np.int32)).rolling(6, min_periods=1).max().to_numpy() > 0
+    in_bal = (lows <= upper_05) & (highs >= lower_05)
+    prev_in_bal_any = pd.Series(in_bal.astype(np.int32)).shift(1, fill_value=0).rolling(6, min_periods=1).max().to_numpy() > 0
+
+    break_up = same_sess & (closes > upper_05) & (closes > ema9) & (
+        ((prev_close <= prev_u05) & prev_in_bal_any) | (recent_cu & (prev_reg_b != "UPTREND"))
+    )
+    break_dn = same_sess & (closes < lower_05) & (closes < ema9) & (
+        ((prev_close >= prev_l05) & prev_in_bal_any) | (recent_cd & (prev_reg_b != "DOWNTREND"))
+    )
+
+    vol_ok = ((sma_vol_20 > 0.0) & (vols >= 1.30 * sma_vol_20)) if has_vol else np.ones(n, dtype=bool)
+    overext_b = np.where(atr14 > 0.0, np.abs(closes - vwap) <= 3.00 * atr14, True)
+    overext_a = np.where(atr14 > 0.0, np.abs(closes - vwap) <= 2.50 * atr14, True)
+
+    sig_b_long = (~structural_chop) & (htf_trend == "BULL_HTF") & (ema9 > vwap) & break_up & vol_ok & overext_b
+    sig_b_short = (~structural_chop) & (htf_trend == "BEAR_HTF") & (ema9 < vwap) & break_dn & vol_ok & overext_b
+    sig_a_long = (regime == "UPTREND") & overext_a & (lows <= ema9 * 1.0015) & (closes > ema9) & (closes > opens)
+    sig_a_short = (regime == "DOWNTREND") & overext_a & (highs >= ema9 * 0.9985) & (closes < ema9) & (closes < opens)
+
+    d["EMA9"] = ema9
+    d["VWAP"] = vwap
+    d["VWAP_STD"] = vwap_std
+    d["VWAP_U05"] = upper_05
+    d["VWAP_L05"] = lower_05
+
+    c_close = float(closes[-1])
+    e9_val = float(ema9[-1])
+    vwap_val = float(vwap[-1])
+    u05_val = float(upper_05[-1])
+    l05_val = float(lower_05[-1])
+    atr_val = float(atr14[-1])
+    htf_tr_val = str(htf_trend[-1])
+    htf_e21_val = float(htf_ema21[-1])
+    reg_val = str(regime_b[-1] if regime[-1] == "CHOP" else regime[-1])
+
     ref_px = float(live_price) if (live_price and float(live_price) > 0) else c_close
     if ref_px <= 0:
         return {}
 
-    cross_up_idx, cross_dn_idx = [], []
-    e9_vals = d["EMA9"].tolist()
-    e21_vals = d["EMA21"].tolist()
-    for i in range(1, len(d)):
-        if e9_vals[i - 1] <= e21_vals[i - 1] and e9_vals[i] > e21_vals[i]:
-            cross_up_idx.append(i)
-        elif e9_vals[i - 1] >= e21_vals[i - 1] and e9_vals[i] < e21_vals[i]:
-            cross_dn_idx.append(i)
-
-    recent_low = float(d["low"].tail(8).min())
-    recent_high = float(d["high"].tail(8).max())
-    lv = levels or {}
-    rh = float(lv.get("RH", 0.0) or 0.0)
-    rl = float(lv.get("RL", 0.0) or 0.0)
+    recent_low_8 = float(np.min(lows[-min(8, n):]))
+    recent_high_8 = float(np.max(highs[-min(8, n):]))
     prec = _price_precision(ref_px)
 
-    # BUY plan (9 EMA > 21 EMA bullish crossover / pullback)
+    # BUY plan: SL = wider of 1.5x ATR(14) or 8-bar swing beyond VWAP, clamped [0.80%, 3.0%]
     buy_entry = round(ref_px, prec)
-    raw_buy_sl = min(e21 * 0.9975, recent_low * 0.998, buy_entry * 0.9935)
-    if (buy_entry - raw_buy_sl) / buy_entry > 0.025:
-        raw_buy_sl = buy_entry * 0.985
-    buy_sl = round(min(raw_buy_sl, buy_entry * 0.994), prec)
-    buy_tp2_raw = rh if (rh > buy_entry * 1.012) else (buy_entry * 1.028)
-    buy_tp2 = round(buy_tp2_raw, prec)
-    buy_tp1_dist = max(buy_entry * 0.008, min((buy_tp2 - buy_entry) * 0.5, buy_entry * 0.02))
-    buy_tp1 = round(min(buy_entry + buy_tp1_dist, buy_tp2 * 0.996), prec)
+    raw_atr_dist = (1.5 * atr_val) if atr_val > 0 else (buy_entry * 0.008)
+    raw_buy_sl = min(buy_entry - raw_atr_dist, min(vwap_val, recent_low_8) * 0.998)
+    raw_buy_sl = min(raw_buy_sl, buy_entry * 0.992)   # >= 0.80% floor
+    raw_buy_sl = max(raw_buy_sl, buy_entry * 0.970)   # <= 3.0% cap
+    buy_sl = round(raw_buy_sl, prec)
+    if buy_sl >= buy_entry:
+        buy_sl = round(buy_entry * 0.992, prec)
+    buy_r = max(buy_entry - buy_sl, buy_entry * 0.008)
+    buy_tp1 = round(buy_entry + 1.5 * buy_r, prec)
+    buy_tp2 = round(buy_entry + 3.0 * buy_r, prec)
+    if buy_tp1 <= buy_entry:
+        buy_tp1 = round(buy_entry * 1.012, prec)
+    if buy_tp2 <= buy_tp1:
+        buy_tp2 = round(buy_tp1 + buy_r, prec)
     buy_m = position_metrics(pair, buy_entry, buy_sl, buy_tp1, buy_tp2, margin_inr, leverage, usd_inr)
 
-    # SELL plan (9 EMA < 21 EMA bearish crossover / pullback)
+    # SELL plan: mirror SL / TP1 / TP2
     sell_entry = round(ref_px, prec)
-    raw_sell_sl = max(e21 * 1.0025, recent_high * 1.002, sell_entry * 1.0065)
-    if (raw_sell_sl - sell_entry) / sell_entry > 0.025:
-        raw_sell_sl = sell_entry * 1.015
-    sell_sl = round(max(raw_sell_sl, sell_entry * 1.006), prec)
-    sell_tp2_raw = rl if (0 < rl < sell_entry * 0.988) else (sell_entry * 0.972)
-    sell_tp2 = round(sell_tp2_raw, prec)
-    sell_tp1_dist = max(sell_entry * 0.008, min((sell_entry - sell_tp2) * 0.5, sell_entry * 0.02))
-    sell_tp1 = round(max(sell_entry - sell_tp1_dist, sell_tp2 * 1.004), prec)
+    raw_sell_sl = max(sell_entry + raw_atr_dist, max(vwap_val, recent_high_8) * 1.002)
+    raw_sell_sl = max(raw_sell_sl, sell_entry * 1.008)  # >= 0.80% floor
+    raw_sell_sl = min(raw_sell_sl, sell_entry * 1.030)  # <= 3.0% cap
+    sell_sl = round(raw_sell_sl, prec)
+    if sell_sl <= sell_entry:
+        sell_sl = round(sell_entry * 1.008, prec)
+    sell_r = max(sell_sl - sell_entry, sell_entry * 0.008)
+    sell_tp1 = round(sell_entry - 1.5 * sell_r, prec)
+    sell_tp2 = round(sell_entry - 3.0 * sell_r, prec)
+    if sell_tp1 >= sell_entry:
+        sell_tp1 = round(sell_entry * 0.988, prec)
+    if sell_tp2 >= sell_tp1:
+        sell_tp2 = round(max(sell_entry * 0.96, sell_tp1 - sell_r), prec)
     sell_m = position_metrics(pair, sell_entry, sell_sl, sell_tp1, sell_tp2, margin_inr, leverage, usd_inr)
-
-    fresh_bull_cross = (pe9 <= pe21) and (e9 > e21) and (c_close >= c_open)
-    bull_pullback = (e9 > e21) and (c_low <= max(e9, e21) * 1.0015) and (c_close > e9) and (c_close > c_open) and (c_close > p_close)
-    fresh_bear_cross = (pe9 >= pe21) and (e9 < e21) and (c_close <= c_open)
-    bear_pullback = (e9 < e21) and (c_high >= min(e9, e21) * 0.9985) and (c_close < e9) and (c_close < c_open) and (c_close < p_close)
 
     buy_plan = {
         "direction": "BUY",
-        "setup": "15m 9/21 EMA Bullish Setup (Manual Only)",
+        "setup": "15m 9 EMA + Weekly VWAP Bullish Setup (Manual Only)",
         "entry": buy_entry,
         "entry2_sweep": 0.0,
         "stop_loss": buy_sl,
         "tp1": buy_tp1,
         "tp2": buy_tp2,
         **buy_m,
-        "strategy_id": "ema9_21_cross",
-        "strategy_name": "15m 9/21 EMA Crossover (Manual)",
+        "strategy_id": "ema9_vwap_15m",
+        "strategy_name": "15m 9 EMA + VWAP (Manual)",
         "manual_only": True,
-        "ema9": round(e9, prec),
-        "ema21": round(e21, prec),
+        "ema9": round(e9_val, prec),
+        "vwap": round(vwap_val, prec),
+        "vwap_upper_05": round(u05_val, prec),
+        "vwap_lower_05": round(l05_val, prec),
+        "htf_trend": htf_tr_val,
+        "htf_ema21": round(htf_e21_val, prec) if htf_e21_val > 0 else 0.0,
+        "regime": reg_val,
         "trigger_reason": (
-            f"15m 9 EMA (${e9:.{prec}f}) > 21 EMA (${e21:.{prec}f}) bullish crossover/pullback (Manual Only)"
+            f"15m 9 EMA (${e9_val:.{prec}f}) > Weekly VWAP (${vwap_val:.{prec}f}) • "
+            f"+0.5σ ${u05_val:.{prec}f} • {htf_tr_val} (Manual Only)"
         ),
     }
     sell_plan = {
         "direction": "SELL",
-        "setup": "15m 9/21 EMA Bearish Setup (Manual Only)",
+        "setup": "15m 9 EMA + Weekly VWAP Bearish Setup (Manual Only)",
         "entry": sell_entry,
         "entry2_sweep": 0.0,
         "stop_loss": sell_sl,
         "tp1": sell_tp1,
         "tp2": sell_tp2,
         **sell_m,
-        "strategy_id": "ema9_21_cross",
-        "strategy_name": "15m 9/21 EMA Crossover (Manual)",
+        "strategy_id": "ema9_vwap_15m",
+        "strategy_name": "15m 9 EMA + VWAP (Manual)",
         "manual_only": True,
-        "ema9": round(e9, prec),
-        "ema21": round(e21, prec),
+        "ema9": round(e9_val, prec),
+        "vwap": round(vwap_val, prec),
+        "vwap_upper_05": round(u05_val, prec),
+        "vwap_lower_05": round(l05_val, prec),
+        "htf_trend": htf_tr_val,
+        "htf_ema21": round(htf_e21_val, prec) if htf_e21_val > 0 else 0.0,
+        "regime": reg_val,
         "trigger_reason": (
-            f"15m 9 EMA (${e9:.{prec}f}) < 21 EMA (${e21:.{prec}f}) bearish crossover/pullback (Manual Only)"
+            f"15m 9 EMA (${e9_val:.{prec}f}) < Weekly VWAP (${vwap_val:.{prec}f}) • "
+            f"-0.5σ ${l05_val:.{prec}f} • {htf_tr_val} (Manual Only)"
         ),
     }
 
     return {
         "BUY": buy_plan,
         "SELL": sell_plan,
-        "ema9": round(e9, prec),
-        "ema21": round(e21, prec),
-        "bias": "BULLISH" if e9 > e21 else "BEARISH",
+        "ema9": round(e9_val, prec),
+        "vwap": round(vwap_val, prec),
+        "vwap_upper_05": round(u05_val, prec),
+        "vwap_lower_05": round(l05_val, prec),
+        "htf_trend": htf_tr_val,
+        "htf_ema21": round(htf_e21_val, prec) if htf_e21_val > 0 else 0.0,
+        "regime": reg_val,
+        "bias": "BULLISH" if e9_val > vwap_val else "BEARISH",
         "cross_up_idx": cross_up_idx,
         "cross_dn_idx": cross_dn_idx,
-        "fresh_bull_cross": fresh_bull_cross,
-        "bull_pullback": bull_pullback,
-        "fresh_bear_cross": fresh_bear_cross,
-        "bear_pullback": bear_pullback,
-        "candle_ts": int(c["timestamp"]) if "timestamp" in c else 0,
+        "breakout_long": bool(sig_b_long[-1]),
+        "breakout_short": bool(sig_b_short[-1]),
+        "pullback_long": bool(sig_a_long[-1]),
+        "pullback_short": bool(sig_a_short[-1]),
+        "candle_ts": int(d["timestamp"].iloc[-1]) if "timestamp" in d.columns else 0,
         "df": d,
     }
 
 
-class Ema921CrossoverStrategy(Strategy):
-    id = "ema9_21_cross"
-    name = "15m 9/21 EMA Crossover (Manual)"
-    short = "9/21 EMA (Manual)"
-    timeframe = "15m 9 EMA / 21 EMA Crossover & Pullback (Manual Only)"
+class Ema9Vwap15mStrategy(Strategy):
+    id = "ema9_vwap_15m"
+    name = "15m 9 EMA + VWAP (Manual)"
+    short = "9 EMA + VWAP (Manual)"
+    timeframe = "15m 9 EMA + Weekly VWAP Breakout & Pullback (Manual Only)"
     description = (
-        "Manual-Only 15m 9/21 EMA Crossover & Pullback strategy. Emits live LONG signals on bullish 9/21 golden cross "
-        "or 9>21 pullback bounce, and SHORT signals on bearish 9/21 death cross or 9<21 rejection. Never AutoTraded."
+        "Manual-Only 15m 9 EMA + Weekly VWAP strategy (v3.1). Emits live LONG/SHORT signals on "
+        "±0.5σ VWAP expansion breakouts (Setup B) or 9 EMA pullbacks in aligned 1H HTF trends (Setup A), "
+        "with Hard-CHOP filtering. Never AutoTraded."
     )
-    tp1_name, tp2_name = "TP1 (50% Book)", "TP2 (50% Structural Runner)"
+    tp1_name, tp2_name = "TP1 (50% Book @ 1.5R)", "TP2 (50% Runner @ 3R / 1H 21 EMA)"
     uses_live_price = True
     manual_only = True
 
     def compute_levels(self, pair):
         lv = eng.calculate_daily_box_levels(pair) or {}
-        df = _closed_15m(pair, limit=180)
+        df = _closed_15m(pair, limit=700)
         if df is not None and not df.empty and len(df) >= 25:
-            e9 = float(df["close"].ewm(span=9, adjust=False).mean().iloc[-1])
-            e21 = float(df["close"].ewm(span=21, adjust=False).mean().iloc[-1])
-            prec = _price_precision(e9 or 1.0)
+            d = df.sort_values("timestamp").reset_index(drop=True)
+            e9 = float(d["close"].ewm(span=9, adjust=False).mean().iloc[-1])
+            vwap_arr, vstd_arr, _ = _compute_weekly_vwap_and_std(d)
+            htf_tr_arr, htf_e21_arr = _compute_1h_htf_from_15m(d)
+            vw = float(vwap_arr[-1])
+            vs = float(vstd_arr[-1])
+            prec = _price_precision(e9 or vw or 1.0)
             lv = {
                 **lv,
                 "EMA9_15M": round(e9, prec),
-                "EMA21_15M": round(e21, prec),
-                "ema9_21_bias": "BULLISH" if e9 > e21 else "BEARISH",
+                "VWAP_WEEKLY": round(vw, prec),
+                "VWAP_U05": round(vw + 0.50 * vs, prec),
+                "VWAP_L05": round(vw - 0.50 * vs, prec),
+                "HTF_1H_TREND": str(htf_tr_arr[-1]),
+                "HTF_1H_EMA21": round(float(htf_e21_arr[-1]), prec) if float(htf_e21_arr[-1]) > 0 else 0.0,
+                "ema9_vwap_regime": "BULLISH" if e9 > vw else "BEARISH",
             }
         return lv
 
     def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0):
         levels = levels or self.compute_levels(pair)
-        df = _closed_15m(pair, limit=180)
+        df = _closed_15m(pair, limit=700)
         if df is None or df.empty or len(df) < 25:
             return {"signal": "NEUTRAL", "strategy_id": self.id, "strategy_name": self.name, "manual_only": True}
-        ref_close = float(df.iloc[-1]["close"])
-        plan = compute_9_21_ema_crossover_plan(pair, levels, ref_close, margin_inr, leverage, usd_inr, df_15m=df)
+        d_sorted = df.sort_values("timestamp").reset_index(drop=True)
+        ref_close = float(d_sorted.iloc[-1]["close"])
+        plan = compute_15m_9ema_vwap_plan(pair, levels, ref_close, margin_inr, leverage, usd_inr, df_15m=d_sorted)
         if not plan:
             return {"signal": "NEUTRAL", "strategy_id": self.id, "strategy_name": self.name, "manual_only": True}
 
@@ -2694,20 +2961,33 @@ class Ema921CrossoverStrategy(Strategy):
         sig_kind = None
         trig_reason = ""
         prec = _price_precision(ref_close)
-        e9, e21 = plan["ema9"], plan["ema21"]
+        e9, vw = plan["ema9"], plan["vwap"]
+        htf_tr = plan["htf_trend"]
 
-        if plan["fresh_bull_cross"]:
-            sig_dir, sig_kind = "LONG", "EMA9_21_CROSS"
-            trig_reason = f"15m 9 EMA (${e9:.{prec}f}) crossed ABOVE 21 EMA (${e21:.{prec}f}) — Bullish Golden Cross (Manual Only)"
-        elif plan["fresh_bear_cross"]:
-            sig_dir, sig_kind = "SHORT", "EMA9_21_CROSS"
-            trig_reason = f"15m 9 EMA (${e9:.{prec}f}) crossed BELOW 21 EMA (${e21:.{prec}f}) — Bearish Death Cross (Manual Only)"
-        elif plan["bull_pullback"]:
-            sig_dir, sig_kind = "LONG", "EMA9_21_PULLBACK"
-            trig_reason = f"15m 9>21 EMA Bullish Pullback Bounce (${e9:.{prec}f} / ${e21:.{prec}f}) (Manual Only)"
-        elif plan["bear_pullback"]:
-            sig_dir, sig_kind = "SHORT", "EMA9_21_PULLBACK"
-            trig_reason = f"15m 9<21 EMA Bearish Pullback Rejection (${e9:.{prec}f} / ${e21:.{prec}f}) (Manual Only)"
+        if plan["breakout_long"]:
+            sig_dir, sig_kind = "LONG", "EMA9_VWAP_BREAKOUT"
+            trig_reason = (
+                f"15m ±0.5σ VWAP Expansion Breakout LONG: Close > +0.5σ (${plan['vwap_upper_05']:.{prec}f}) "
+                f"& 9 EMA (${e9:.{prec}f}) > Weekly VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
+            )
+        elif plan["breakout_short"]:
+            sig_dir, sig_kind = "SHORT", "EMA9_VWAP_BREAKOUT"
+            trig_reason = (
+                f"15m ±0.5σ VWAP Expansion Breakout SHORT: Close < -0.5σ (${plan['vwap_lower_05']:.{prec}f}) "
+                f"& 9 EMA (${e9:.{prec}f}) < Weekly VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
+            )
+        elif plan["pullback_long"]:
+            sig_dir, sig_kind = "LONG", "EMA9_VWAP_PULLBACK"
+            trig_reason = (
+                f"15m 9 EMA (${e9:.{prec}f}) Pullback Bounce above Weekly VWAP (${vw:.{prec}f}) "
+                f"[{htf_tr}] (Manual Only)"
+            )
+        elif plan["pullback_short"]:
+            sig_dir, sig_kind = "SHORT", "EMA9_VWAP_PULLBACK"
+            trig_reason = (
+                f"15m 9 EMA (${e9:.{prec}f}) Pullback Rejection below Weekly VWAP (${vw:.{prec}f}) "
+                f"[{htf_tr}] (Manual Only)"
+            )
 
         if not sig_dir:
             return {"signal": "NEUTRAL", "strategy_id": self.id, "strategy_name": self.name, "manual_only": True}
@@ -2717,7 +2997,7 @@ class Ema921CrossoverStrategy(Strategy):
             **p_side,
             "signal": sig_dir,
             "signal_kind": sig_kind,
-            "trigger_zone": f"15m 9/21 EMA ({'Bullish' if sig_dir == 'LONG' else 'Bearish'})",
+            "trigger_zone": f"15m 9 EMA + Weekly VWAP ({'Bullish' if sig_dir == 'LONG' else 'Bearish'})",
             "trigger_reason": trig_reason,
             "candle_ts": plan["candle_ts"],
             "levels": levels,
@@ -2727,7 +3007,7 @@ class Ema921CrossoverStrategy(Strategy):
         }
 
     def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
-        plan = compute_9_21_ema_crossover_plan(pair, levels, live_price, margin_inr, leverage, usd_inr)
+        plan = compute_15m_9ema_vwap_plan(pair, levels, live_price, margin_inr, leverage, usd_inr)
         if not plan:
             return {}
         return {"BUY": plan["BUY"], "SELL": plan["SELL"]}
@@ -2741,8 +3021,10 @@ class Ema921CrossoverStrategy(Strategy):
         badges = []
         if levels.get("EMA9_15M"):
             badges.append(("15m 9 EMA", levels["EMA9_15M"]))
-        if levels.get("EMA21_15M"):
-            badges.append(("15m 21 EMA", levels["EMA21_15M"]))
+        if levels.get("VWAP_WEEKLY"):
+            badges.append(("Weekly VWAP", levels["VWAP_WEEKLY"]))
+        if levels.get("HTF_1H_EMA21"):
+            badges.append(("1H 21 EMA", levels["HTF_1H_EMA21"]))
         return badges
 
     def level_rows(self, levels, live_price):
@@ -2938,7 +3220,7 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
     AtrReversal.id: AtrReversal(),
     Ema9RetestStrategy.id: Ema9RetestStrategy(),
     Ema50200PullbackStrategy.id: Ema50200PullbackStrategy(allow_bear=True, allow_bull=True),
-    Ema921CrossoverStrategy.id: Ema921CrossoverStrategy(),
+    Ema9Vwap15mStrategy.id: Ema9Vwap15mStrategy(),
     "box_plus_ema50_200_regime": BoxPlusEma50200Strategy(
         sid="box_plus_ema50_200_regime",
         name="Combo: Regime-Adaptive AB-3 [Box + Auto Trend EMA]",
@@ -2971,7 +3253,7 @@ def list_strategies() -> list[Strategy]:
     return [
         STRATEGY_REGISTRY[BoxTheorySweep.id],
         STRATEGY_REGISTRY[Ema50200PullbackStrategy.id],
-        STRATEGY_REGISTRY[Ema921CrossoverStrategy.id],
+        STRATEGY_REGISTRY[Ema9Vwap15mStrategy.id],
         STRATEGY_REGISTRY[AtrReversal.id],
         STRATEGY_REGISTRY[Ema9RetestStrategy.id],
     ]

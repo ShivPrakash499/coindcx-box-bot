@@ -2001,9 +2001,10 @@ def test_18_broken_box_acceptance_guard_and_shifted_flip():
     print("  -> PASS: Broken-Box Acceptance Guard (AutoTrade) + Manual-Only Shifted-Box Polarity Flip verified!")
 
 
-def test_19_ab3_regime_guards_and_manual_9_21_execution():
-    print("[19/19] Verifying AB-3 Regime Guards, Manual 15m 9/21 EMA Strategy, Manual Signals Email & Chart/Execute UI...")
+def test_19_ab3_regime_guards_and_manual_9ema_vwap_execution():
+    print("[19/19] Verifying AB-3 Regime Guards, Manual 15m 9 EMA + VWAP Strategy, Manual Signals Email & Chart/Execute UI...")
     import tempfile
+    from datetime import datetime, timezone
     import pandas as pd
     import coindcx_engine as eng
     import strategies as strat
@@ -2016,7 +2017,7 @@ def test_19_ab3_regime_guards_and_manual_9_21_execution():
         assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_plus_ema50_200_regime") is False
         assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_plus_ema50_200_regime") is False
         assert sm._autotrade_signal_eligible("ema50_200", "LONG", "box_plus_ema50_200_regime") is True
-        assert sm._autotrade_signal_eligible("ema9_21_cross", "LONG", "box_plus_ema50_200_regime") is False
+        assert sm._autotrade_signal_eligible("ema9_vwap_15m", "LONG", "box_plus_ema50_200_regime") is False
 
     with patch.object(eng, "compute_market_regime", return_value={"regime": "STRONG_DOWNTREND", "label": "STRONG DOWNTREND", "median_2d_pct": -4.2}):
         assert strat.autotrade_mode_strategy_ids("box_plus_ema50_200_regime") == ["box_theory", "ema50_200"]
@@ -2024,15 +2025,16 @@ def test_19_ab3_regime_guards_and_manual_9_21_execution():
         assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("ema50_200", "SHORT", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("ema50_200", "LONG", "box_plus_ema50_200_regime") is False
-        assert sm._autotrade_signal_eligible("ema9_21_cross", "SHORT", "box_plus_ema50_200_regime") is False
+        assert sm._autotrade_signal_eligible("ema9_vwap_15m", "SHORT", "box_plus_ema50_200_regime") is False
 
     with patch.object(eng, "compute_market_regime", return_value={"regime": "RANGING_CHOP", "label": "RANGING / CHOP", "median_2d_pct": 0.4}):
         assert strat.autotrade_mode_strategy_ids("box_plus_ema50_200_regime") == ["box_theory"]
         assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("ema50_200", "SHORT", "box_plus_ema50_200_regime") is False
+        assert sm._autotrade_signal_eligible("ema9_vwap_15m", "LONG", "box_plus_ema50_200_regime") is False
 
-    # 2. AB-3 hard guards in execute_autotrade_two_entry_signal
+    # 2. AB-3 hard guards + Manual-Only enforcement in execute_autotrade_two_entry_signal
     box_lv = {"RH": 105.0, "RL": 95.0, "MID": 100.0, "SH": 107.0, "SL": 93.0, "trend_bias": "NEUTRAL"}
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
@@ -2043,6 +2045,7 @@ def test_19_ab3_regime_guards_and_manual_9_21_execution():
              patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
              patch.object(eng, "fetch_live_ticker", return_value={"last_price": 95.5}), \
              patch.object(eng, "compute_market_bias", return_value={"bias": "NEUTRAL"}), \
+             patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "NEUTRAL", "close": 90000.0, "ema50": 90000.0, "ema200": 90000.0}, clear=False), \
              patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
             eng.save_autotrade_config({"autotrade_strategy_mode": "box_plus_ema50_200_regime"})
@@ -2065,38 +2068,55 @@ def test_19_ab3_regime_guards_and_manual_9_21_execution():
                 )
                 assert (not ok_d) and ("AB-3 No-Bear-Long Guard" in msg_d), (ok_d, msg_d)
 
-            # 15m 9/21 EMA is blocked for AutoTrade, allowed ONLY with manual_override=True
-            sig_921 = {
-                "signal": "LONG", "strategy_id": "ema9_21_cross", "manual_only": True,
-                "entry": 95.5, "tp1": 97.5, "tp2": 101.0, "stop_loss": 93.8, "levels": box_lv,
+            # 15m 9 EMA + VWAP is blocked for AutoTrade, allowed ONLY with manual_override=True
+            sig_vwap = {
+                "signal": "LONG", "strategy_id": "ema9_vwap_15m", "manual_only": True,
+                "entry": 95.5, "tp1": 98.0, "tp2": 100.5, "stop_loss": 93.8, "levels": box_lv,
             }
-            ok_921_at, msg_921_at, _ = eng.execute_autotrade_two_entry_signal(
-                pair="B-SOL_USDT", sig=sig_921, single_trade_margin_inr=10000.0, leverage=10,
+            ok_vw_at, msg_vw_at, _ = eng.execute_autotrade_two_entry_signal(
+                pair="B-SOL_USDT", sig=sig_vwap, single_trade_margin_inr=10000.0, leverage=10,
             )
-            assert (not ok_921_at) and ("Manual-Only" in msg_921_at), (ok_921_at, msg_921_at)
+            assert (not ok_vw_at) and ("Manual-Only" in msg_vw_at), (ok_vw_at, msg_vw_at)
 
-            ok_921_man, msg_921_man, _ = eng.execute_autotrade_two_entry_signal(
-                pair="B-SOL_USDT", sig={**sig_921, "manual_override": True}, single_trade_margin_inr=10000.0, leverage=10,
+            ok_vw_man, msg_vw_man, _ = eng.execute_autotrade_two_entry_signal(
+                pair="B-SOL_USDT", sig={**sig_vwap, "manual_override": True}, single_trade_margin_inr=10000.0, leverage=10,
             )
-            assert ok_921_man, f"Expected manual_override=True to execute 9/21 EMA trade, got {ok_921_man} {msg_921_man}"
+            assert ok_vw_man, f"Expected manual_override=True to execute 9 EMA + VWAP trade, got {ok_vw_man} {msg_vw_man}"
 
-    # 3. 15m 9/21 EMA strategy registration, golden cross detection & plan generation
-    assert "ema9_21_cross" in strat.STRATEGY_REGISTRY
-    assert any(s.id == "ema9_21_cross" for s in strat.list_strategies())
-    s921 = strat.get_strategy("ema9_21_cross")
-    assert getattr(s921, "manual_only", False) is True
-    # Build synthetic 15m series where 9 EMA crosses cleanly ABOVE 21 EMA on the final closed bar
-    closes = [100.0] * 20 + [92.0] * 8 + [116.0]
-    df_cross = pd.DataFrame([
-        {"open": c * 0.996, "high": c * 1.003, "low": c * 0.994, "close": c, "timestamp": 1795600000000 + i * 900000}
-        for i, c in enumerate(closes)
+    # 3. 15m 9 EMA + Weekly VWAP registration, ±0.5σ breakout detection, Hard-CHOP block & plan generation
+    assert "ema9_21_cross" not in strat.STRATEGY_REGISTRY
+    assert "ema9_vwap_15m" in strat.STRATEGY_REGISTRY
+    assert any(s.id == "ema9_vwap_15m" for s in strat.list_strategies())
+    svwap = strat.get_strategy("ema9_vwap_15m")
+    assert getattr(svwap, "manual_only", False) is True
+
+    _tue_ts = int(datetime(2026, 11, 24, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    rows_brk = []
+    for i in range(48):
+        c = 100.0 + 0.08 * i
+        rows_brk.append({"open": c - 0.05, "high": c + 0.70, "low": c - 0.70, "close": c, "volume": 100.0, "timestamp": _tue_ts + i * 900_000})
+    for i in range(48, 55):
+        c = 102.25
+        rows_brk.append({"open": 102.20, "high": c + 0.70, "low": c - 0.70, "close": c, "volume": 100.0, "timestamp": _tue_ts + i * 900_000})
+    rows_brk.append({"open": 102.25, "high": 103.50, "low": 102.20, "close": 103.30, "volume": 250.0, "timestamp": _tue_ts + 55 * 900_000})
+    df_brk = pd.DataFrame(rows_brk)
+
+    with patch.object(strat, "_closed_15m", return_value=df_brk):
+        sig_vw = svwap.evaluate_signal("B-SOL_USDT", box_lv, 10000.0, 10, 90.0)
+        assert sig_vw["signal"] == "LONG" and sig_vw["signal_kind"] == "EMA9_VWAP_BREAKOUT", sig_vw
+        assert sig_vw["manual_only"] is True and sig_vw["strategy_id"] == "ema9_vwap_15m", sig_vw
+        assert sig_vw["stop_loss"] < sig_vw["entry"] < sig_vw["tp1"] < sig_vw["tp2"], sig_vw
+        pl_vw = svwap.plan_setups("B-SOL_USDT", box_lv, 103.30, 10000.0, 10, 90.0)
+        assert pl_vw["BUY"]["manual_only"] is True and pl_vw["SELL"]["manual_only"] is True
+
+    # Hard-CHOP test: flat oscillating bars inside ±0.5σ must stay NEUTRAL
+    df_chop = pd.DataFrame([
+        {"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.2 if i % 2 == 0 else 99.8, "volume": 100.0, "timestamp": _tue_ts + i * 900_000}
+        for i in range(56)
     ])
-    with patch.object(strat, "_closed_15m", return_value=df_cross):
-        sig_gc = s921.evaluate_signal("B-SOL_USDT", box_lv, 10000.0, 10, 90.0)
-        assert sig_gc["signal"] == "LONG" and sig_gc["manual_only"] is True and sig_gc["strategy_id"] == "ema9_21_cross", sig_gc
-        assert sig_gc["stop_loss"] < sig_gc["entry"] < sig_gc["tp1"] < sig_gc["tp2"], sig_gc
-        pl_921 = s921.plan_setups("B-SOL_USDT", box_lv, 102.5, 10000.0, 10, 90.0)
-        assert pl_921["BUY"]["manual_only"] is True and pl_921["SELL"]["manual_only"] is True
+    with patch.object(strat, "_closed_15m", return_value=df_chop):
+        sig_ch = svwap.evaluate_signal("B-SOL_USDT", box_lv, 10000.0, 10, 90.0)
+        assert sig_ch["signal"] == "NEUTRAL", f"Expected Hard-CHOP to block signal, got {sig_ch}"
 
     # 4. Manual Trade Signals Scanner + Email alert deep links (Execute & Chart)
     sent_emails = []
@@ -2111,29 +2131,32 @@ def test_19_ab3_regime_guards_and_manual_9_21_execution():
              patch.object(eng, "is_staging_environment", return_value=False), \
              patch.object(eng, "is_experiment_environment", return_value=False), \
              patch.object(eng, "compute_market_regime", return_value={"regime": "RANGING_CHOP", "label": "RANGING / CHOP"}), \
-             patch.object(strat, "_closed_15m", return_value=df_cross), \
+             patch.object(strat, "_closed_15m", return_value=df_brk), \
              patch.object(eng, "calculate_daily_box_levels", return_value=box_lv), \
              patch.object(em, "_send", side_effect=_fake_send):
             ms_res = sm.scan_manual_trade_signals(
                 pairs=["B-SOL_USDT"], margin_inr=10000.0, leverage=10, usd_inr=90.0,
-                send_emails=True, strategy_ids=("ema9_21_cross",), bypass_cache=True,
+                send_emails=True, strategy_ids=("ema9_vwap_15m",), bypass_cache=True,
             )
             assert len(ms_res) == 1 and ms_res[0]["manual_only"] is True and ms_res[0]["emailed"] is True, ms_res
             assert len(sent_emails) == 1
             subj, html_b, txt_b = sent_emails[0]
             assert "Manual Signal" in subj and "MANUAL SIGNAL ONLY" in html_b
-            assert "tab=execute&strategy=ema9_21_cross" in html_b and "tab=chart&strategy=ema9_21_cross" in html_b
+            assert "tab=execute&strategy=ema9_vwap_15m" in html_b and "tab=chart&strategy=ema9_vwap_15m" in html_b
 
-    # 5. UI markers in app.py (Signals manual feed, Chart 9/21 EMA + Quick-Execute, Execute 9/21 plan)
+    # 5. UI markers in app.py (Signals manual feed, Chart 9 EMA + VWAP + Quick-Execute, Execute plan)
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
         app_src = f_app.read()
+    assert "ema9_21_cross" not in app_src, "Stale ema9_21_cross found in app.py"
     for marker in (
         "Manual Trade Signals",
         "Manual Quick-Execute from Chart",
         "EMA9_CALC",
-        "EMA21_CALC",
-        "9/21 Golden Cross",
-        "ema9_21_cross",
+        "VWAP_CALC",
+        "VWAP_U05",
+        "9/VWAP Bull Cross",
+        "ema9_vwap_15m",
+        "15m 9 EMA + VWAP",
         "get_cached_manual_signals_scan",
         "_render_live_chart_fragment",
         "chart_auto_refresh_",
@@ -2141,7 +2164,7 @@ def test_19_ab3_regime_guards_and_manual_9_21_execution():
     ):
         assert marker in app_src, f"Missing UI marker in app.py: {marker}"
 
-    print("  -> PASS: AB-3 Regime Guards, Manual 15m 9/21 EMA Strategy, Manual Signals Email & Chart/Execute UI verified!")
+    print("  -> PASS: AB-3 Regime Guards, Manual 15m 9 EMA + VWAP Strategy, Manual Signals Email & Chart/Execute UI verified!")
 
 
 def test_20_sl_prevention_suite_p0_p1_p2():
@@ -2392,7 +2415,7 @@ if __name__ == "__main__":
     test_16_three_tier_main_staging_experiment_parity()
     test_17_paper_trading_journal_fixes()
     test_18_broken_box_acceptance_guard_and_shifted_flip()
-    test_19_ab3_regime_guards_and_manual_9_21_execution()
+    test_19_ab3_regime_guards_and_manual_9ema_vwap_execution()
     test_20_sl_prevention_suite_p0_p1_p2()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()

@@ -242,7 +242,7 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                         strategy_ids=strategy_registry.autotrade_mode_strategy_ids(_auto_mode_w),
                         autotrade=_auto_flag,
                     )
-                    # Also scan Manual Trade Signals (Box Sweep + Shifted Flip, 15m 50/200 EMA, 15m 9/21 EMA)
+                    # Also scan Manual Trade Signals (Box Sweep + Shifted Flip, 15m 50/200 EMA, 15m 9 EMA + VWAP)
                     # for 24/7 manual email alerts with 1-click Execute/Chart links (NEVER AutoTrades manual-only setups)
                     if hasattr(signal_monitor, "scan_manual_trade_signals"):
                         signal_monitor.scan_manual_trade_signals(
@@ -587,7 +587,7 @@ if is_chart_link and st.session_state.get("_url_applied") != _url_sig:
     st.session_state.active_nav_section = "📈 Chart & Levels"
     _p_ch = st.session_state.selected_pair
     _url_sid_ch = _qp.get("strategy", strategy_registry.DEFAULT_STRATEGY_ID)
-    if _url_sid_ch in ("box_theory", "ema50_200", "ema9_21_cross"):
+    if _url_sid_ch in ("box_theory", "ema50_200", "ema9_vwap_15m"):
         st.session_state[f"chart_strategy_{_p_ch}"] = _url_sid_ch
     _url_dir_ch = str(_qp.get("direction", "")).upper()
     if _url_dir_ch in ("LONG", "BUY"):
@@ -643,7 +643,7 @@ def _switch_pair_and_nav(
         st.session_state["_user_manual_pair_selected"] = True
     if strategy_name:
         st.session_state["exec_strategy_mode"] = f"{strategy_name} Only"
-    if chart_strategy_id in ("box_theory", "ema50_200", "ema9_21_cross"):
+    if chart_strategy_id in ("box_theory", "ema50_200", "ema9_vwap_15m"):
         st.session_state[f"chart_strategy_{target_pair}"] = chart_strategy_id
     if isinstance(prefill_ticket, dict) and prefill_ticket.get("entry"):
         _pf_sid = str(prefill_ticket.get("strategy_id") or strategy_registry.DEFAULT_STRATEGY_ID)
@@ -2000,17 +2000,17 @@ if active_section == "⚡ Signals":
                         else:
                             st.error(msg_a)
 
-        # ✋ Manual Trade Signals Feed (Box Sweep + Shifted Flip • 15m 50/200 EMA • 15m 9/21 EMA)
+        # ✋ Manual Trade Signals Feed (Box Sweep + Shifted Flip • 15m 50/200 EMA • 15m 9 EMA + VWAP)
         _manual_sigs_all = get_cached_manual_signals_scan(
             tuple(monitor_pairs), round(float(margin_inr), 0), int(leverage), round(float(usd_inr), 0)
         )
         _ms_hdr_c1, _ms_hdr_c2, _ms_hdr_c3 = st.columns([2.2, 1.4, 1.0])
         with _ms_hdr_c1:
-            st.markdown(f"#### ✋ Manual Trade Signals ({len(_manual_sigs_all)}) — Box Sweep • 15m 50/200 EMA • 15m 9/21 EMA")
+            st.markdown(f"#### ✋ Manual Trade Signals ({len(_manual_sigs_all)}) — Box Sweep • 15m 50/200 EMA • 15m 9 EMA + VWAP")
         with _ms_hdr_c2:
             _ms_filter = st.selectbox(
                 "Filter Manual Strategy",
-                ["All 3 Strategies", "Box Sweep (+ Shifted Flip)", "15m 50/200 EMA", "15m 9/21 EMA"],
+                ["All 3 Strategies", "Box Sweep (+ Shifted Flip)", "15m 50/200 EMA", "15m 9 EMA + VWAP"],
                 index=0,
                 label_visibility="collapsed",
                 key="manual_signals_filter_sb",
@@ -2039,7 +2039,7 @@ if active_section == "⚡ Signals":
                 continue
             if _ms_filter == "15m 50/200 EMA" and _ms_sid != "ema50_200":
                 continue
-            if _ms_filter == "15m 9/21 EMA" and _ms_sid != "ema9_21_cross":
+            if _ms_filter == "15m 9 EMA + VWAP" and _ms_sid != "ema9_vwap_15m":
                 continue
             _ms_filtered.append(_ms)
 
@@ -2111,7 +2111,7 @@ if active_section == "⚡ Signals":
         else:
             st.caption(
                 "No live confirmed manual signals matching this filter right now. "
-                "You can still plan & manually execute **Box Sweep**, **15m 50/200 EMA**, or **15m 9/21 EMA** anytime on **🎯 Execute** or **📈 Chart & Levels**."
+                "You can still plan & manually execute **Box Sweep**, **15m 50/200 EMA**, or **15m 9 EMA + VWAP** anytime on **🎯 Execute** or **📈 Chart & Levels**."
             )
 
         st.markdown("#### 📡 High-Volatility Watchlist Matrix")
@@ -2306,15 +2306,15 @@ elif active_section == "🎯 Execute":
                     strategy_registry.setup_tag(_s.id, "SIGNAL"),
                     _s
                 ))
-            if exec_strategy_mode in (_all_label, _combo_bear_lbl, _combo_both_lbl) and _s.id not in ("box_theory", "ema50_200", "ema9_21_cross"):
+            if exec_strategy_mode in (_all_label, _combo_bear_lbl, _combo_both_lbl) and _s.id not in ("box_theory", "ema50_200", "ema9_vwap_15m"):
                 continue
-            if exec_strategy_mode in (_combo_bear_lbl, _combo_both_lbl) and _s.id == "ema9_21_cross":
+            if exec_strategy_mode in (_combo_bear_lbl, _combo_both_lbl) and _s.id == "ema9_vwap_15m":
                 continue
             _plan = get_cached_strategy_plan(_s.id, selected_pair, float(cur_price), trade_margin_inr, trade_leverage, trade_usd_inr)
             _multi_plan_mode = exec_strategy_mode in (_all_label, _combo_bear_lbl, _combo_both_lbl)
             _plan_sfx = (
                 " [Box]" if _s.id == "box_theory"
-                else (" [50/200 EMA]" if _s.id == "ema50_200" else " [9/21 EMA Manual]")
+                else (" [50/200 EMA]" if _s.id == "ema50_200" else " [9 EMA+VWAP Manual]")
             ) if _multi_plan_mode else ""
             for _d, _ico in (("BUY", "🟢"), ("SELL", "🔴")):
                 _st = _plan.get(_d)
@@ -2416,7 +2416,7 @@ elif active_section == "🎯 Execute":
                 custom_entry = st.number_input("Entry (100% Maker Limit) ($)", value=float(st.session_state.get(entry_key, _init_norm["entry"])), step=step_val, format=fmt_str, key=entry_key)
                 _sl_input_lbl = (
                     "SL (15m 200 EMA) ($)" if _sig_sid == "ema50_200"
-                    else ("SL (15m 21 EMA / Swing) ($)" if _sig_sid == "ema9_21_cross" else "Catastrophe SL ($)")
+                    else ("SL (VWAP / 1.5x ATR) ($)" if _sig_sid == "ema9_vwap_15m" else "Catastrophe SL ($)")
                 )
                 custom_sl = st.number_input(_sl_input_lbl, value=float(st.session_state.get(sl_key, _init_norm["stop_loss"])), step=step_val, format=fmt_str, key=sl_key)
                 custom_e2 = 0.0
@@ -3407,7 +3407,7 @@ elif active_section == "📈 Chart & Levels":
         _ch_strat_opts = {
             "box_theory": "📦 Box Theory Sweep (+ Shifted Flip)",
             "ema50_200": "📈 15m 50/200 EMA Pullback",
-            "ema9_21_cross": "⚡ 15m 9/21 EMA Crossover (Manual)",
+            "ema9_vwap_15m": "⚡ 15m 9 EMA + VWAP (Manual)",
         }
         _ch_strat_key = f"chart_strategy_{selected_pair}"
         if st.session_state.get(_ch_strat_key) not in _ch_strat_opts:
@@ -3480,7 +3480,7 @@ elif active_section == "📈 Chart & Levels":
                 s_setup = _ch_plan["SELL"]
 
         active_tf = st.session_state.chart_timeframe
-        _fetch_bars = max(int(candle_count), 600) if active_tf in ("5m", "15m", "1h") else int(candle_count)
+        _fetch_bars = max(int(candle_count), 700) if active_tf in ("5m", "15m", "1h") else int(candle_count)
 
         @st.fragment(run_every="10s" if chart_auto_refresh else None)
         def _render_live_chart_fragment():
@@ -3499,7 +3499,15 @@ elif active_section == "📈 Chart & Levels":
                     if _ch_live_px < float(df_chart_raw.at[_last_i, "low"]):
                         df_chart_raw.at[_last_i, "low"] = _ch_live_px
                 df_chart_raw["EMA9_CALC"] = df_chart_raw["close"].ewm(span=9, adjust=False).mean()
-                df_chart_raw["EMA21_CALC"] = df_chart_raw["close"].ewm(span=21, adjust=False).mean()
+                try:
+                    _vw_c, _vs_c, _ = strategy_registry._compute_weekly_vwap_and_std(df_chart_raw)
+                    df_chart_raw["VWAP_CALC"] = _vw_c
+                    df_chart_raw["VWAP_U05"] = _vw_c + 0.50 * _vs_c
+                    df_chart_raw["VWAP_L05"] = _vw_c - 0.50 * _vs_c
+                except Exception:
+                    df_chart_raw["VWAP_CALC"] = df_chart_raw["close"]
+                    df_chart_raw["VWAP_U05"] = df_chart_raw["close"]
+                    df_chart_raw["VWAP_L05"] = df_chart_raw["close"]
                 df_chart_raw["EMA50_CALC"] = df_chart_raw["close"].ewm(span=50, adjust=False).mean()
                 df_chart_raw["EMA200_CALC"] = df_chart_raw["close"].ewm(span=200, adjust=False).mean()
                 df_chart = df_chart_raw.iloc[-int(candle_count):].reset_index(drop=True)
@@ -3527,34 +3535,47 @@ elif active_section == "📈 Chart & Levels":
                     decreasing_line_color=candle_down, decreasing_fillcolor=candle_down
                 ))
 
-                # Always plot 9, 21, 50, 200 EMA curves (highlight 9/21 when 9/21 strategy selected, 50/200 when 50/200 selected)
-                _w_921 = 2.2 if chart_strat_id == "ema9_21_cross" else 1.2
+                # Always plot 9 EMA, Weekly VWAP, 50 EMA, 200 EMA curves (highlight 9 EMA + VWAP or 50/200 per active chart strategy)
+                _w_9vwap = 2.4 if chart_strat_id == "ema9_vwap_15m" else 1.2
                 _w_50200 = 2.2 if chart_strat_id == "ema50_200" else 1.6
-                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA9_CALC"], mode="lines", name="9 EMA", line=dict(color="#06b6d4", width=_w_921)))
-                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA21_CALC"], mode="lines", name="21 EMA", line=dict(color="#ec4899", width=_w_921)))
+                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA9_CALC"], mode="lines", name="9 EMA", line=dict(color="#06b6d4", width=_w_9vwap)))
+                fig.add_trace(go.Scatter(
+                    x=ts_series, y=df_chart["VWAP_CALC"], mode="lines", name="Weekly VWAP",
+                    line=dict(color="#facc15", width=_w_9vwap, dash="solid" if chart_strat_id == "ema9_vwap_15m" else "dash"),
+                ))
                 fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name="50 EMA", line=dict(color="#8b5cf6", width=_w_50200)))
                 fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA200_CALC"], mode="lines", name="200 EMA", line=dict(color="#f59e0b", width=_w_50200, dash="dot")))
 
-                # Highlight 9/21 EMA crossovers directly on chart when 9/21 EMA strategy is selected
-                if chart_strat_id == "ema9_21_cross" and len(df_chart) >= 3:
+                # Plot ±0.5σ VWAP Balance Band and 9 EMA / VWAP crossovers when 15m 9 EMA + VWAP strategy is selected
+                if chart_strat_id == "ema9_vwap_15m":
+                    fig.add_trace(go.Scatter(
+                        x=ts_series, y=df_chart["VWAP_U05"], mode="lines", name="+0.5σ VWAP Band",
+                        line=dict(color="rgba(250,204,21,0.45)", width=1.0, dash="dot"),
+                    ))
+                    fig.add_trace(go.Scatter(
+                        x=ts_series, y=df_chart["VWAP_L05"], mode="lines", name="-0.5σ VWAP Band",
+                        line=dict(color="rgba(250,204,21,0.45)", width=1.0, dash="dot"),
+                        fill="tonexty", fillcolor="rgba(250,204,21,0.08)",
+                    ))
+                if chart_strat_id == "ema9_vwap_15m" and len(df_chart) >= 3:
                     _e9_l = df_chart["EMA9_CALC"].tolist()
-                    _e21_l = df_chart["EMA21_CALC"].tolist()
+                    _vw_l = df_chart["VWAP_CALC"].tolist()
                     _up_x, _up_y, _dn_x, _dn_y = [], [], [], []
                     for _ci in range(1, len(df_chart)):
-                        if _e9_l[_ci - 1] <= _e21_l[_ci - 1] and _e9_l[_ci] > _e21_l[_ci]:
+                        if _e9_l[_ci - 1] <= _vw_l[_ci - 1] and _e9_l[_ci] > _vw_l[_ci]:
                             _up_x.append(ts_series.iloc[_ci])
                             _up_y.append(float(df_chart.iloc[_ci]["low"]) * 0.9985)
-                        elif _e9_l[_ci - 1] >= _e21_l[_ci - 1] and _e9_l[_ci] < _e21_l[_ci]:
+                        elif _e9_l[_ci - 1] >= _vw_l[_ci - 1] and _e9_l[_ci] < _vw_l[_ci]:
                             _dn_x.append(ts_series.iloc[_ci])
                             _dn_y.append(float(df_chart.iloc[_ci]["high"]) * 1.0015)
                     if _up_x:
                         fig.add_trace(go.Scatter(
-                            x=_up_x, y=_up_y, mode="markers", name="9/21 Golden Cross",
+                            x=_up_x, y=_up_y, mode="markers", name="9/VWAP Bull Cross",
                             marker=dict(symbol="triangle-up", size=11, color="#10b981"),
                         ))
                     if _dn_x:
                         fig.add_trace(go.Scatter(
-                            x=_dn_x, y=_dn_y, mode="markers", name="9/21 Death Cross",
+                            x=_dn_x, y=_dn_y, mode="markers", name="9/VWAP Bear Cross",
                             marker=dict(symbol="triangle-down", size=11, color="#ef4444"),
                         ))
 
@@ -3647,12 +3668,12 @@ elif active_section == "📈 Chart & Levels":
                 )
             st.info(_ch_rc_txt.replace("$", "\\$"))
 
-        # ✋ Manual Quick-Execute directly from Chart & Levels tab (Box Sweep • 15m 50/200 EMA • 15m 9/21 EMA)
+        # ✋ Manual Quick-Execute directly from Chart & Levels tab (Box Sweep • 15m 50/200 EMA • 15m 9 EMA + VWAP)
         if True:
             with st.container(border=True):
                 _ch_strat_obj = strategy_registry.get_strategy(chart_strat_id)
                 _ch_wallet = get_cached_balance()
-                _ch_man_badge = "✋ Manual Only (No AutoTrade)" if chart_strat_id == "ema9_21_cross" else "✋ Manual Execution Panel"
+                _ch_man_badge = "✋ Manual Only (No AutoTrade)" if chart_strat_id == "ema9_vwap_15m" else "✋ Manual Execution Panel"
                 st.markdown(
                     f"#### 🎯 Manual Quick-Execute from Chart — `{asset_name}/USDT` ({_ch_strat_obj.name}) "
                     f"&nbsp;<span style='font-size:0.78rem;padding:2px 8px;border-radius:10px;background:rgba(245,158,11,0.16);color:#f59e0b;font-weight:700;'>{_ch_man_badge}</span>",
@@ -3851,7 +3872,7 @@ elif active_section == "📈 Chart & Levels":
                                     strategy_id=chart_strat_id,
                                     trigger_reason=f"Chart Manual Quick-Execute ({_ch_strat_obj.name})",
                                     levels=levels,
-                                    manual_only=(chart_strat_id == "ema9_21_cross"),
+                                    manual_only=(chart_strat_id == "ema9_vwap_15m"),
                                 )
                             st.success(
                                 f"✅ **Chart Manual {_cq_dir} Executed ({'LIVE' if _cq_is_live else 'PAPER'}):** "
@@ -3876,7 +3897,7 @@ elif active_section == "📈 Chart & Levels":
                                 "tp1": _cq_tp1,
                                 "tp2": _cq_tp2,
                                 "trigger_reason": f"Chart Ticket ({_ch_strat_obj.name})",
-                                "manual_only": (chart_strat_id == "ema9_21_cross"),
+                                "manual_only": (chart_strat_id == "ema9_vwap_15m"),
                             },
                             chart_strat_id,
                         ),

@@ -89,8 +89,8 @@ def enabled_strategy_ids() -> list:
 
 def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str) -> bool:
     """Checks whether a confirmed signal satisfies the Sidebar AutoTrade Strategy selection (AB-3 aware)."""
-    # Manual-only strategies (e.g. 15m 9/21 EMA Crossover) are NEVER AutoTrade-eligible!
-    if strategy_id == "ema9_21_cross" or getattr(strat_registry.get_strategy(strategy_id), "manual_only", False):
+    # Manual-only strategies (e.g. 15m 9 EMA + VWAP) are NEVER AutoTrade-eligible!
+    if strategy_id == "ema9_vwap_15m" or getattr(strat_registry.get_strategy(strategy_id), "manual_only", False):
         return False
     m = strat_registry.resolve_autotrade_mode(auto_mode)
     d = str(direction or "").upper()
@@ -470,7 +470,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
         return results
 
 
-MANUAL_SIGNAL_STRATEGIES: tuple[str, ...] = ("box_theory", "ema50_200", "ema9_21_cross")
+MANUAL_SIGNAL_STRATEGIES: tuple[str, ...] = ("box_theory", "ema50_200", "ema9_vwap_15m")
 _LAST_MANUAL_SCAN_CACHE = {"ts": 0.0, "results": []}
 
 
@@ -487,12 +487,12 @@ def scan_manual_trade_signals(
     Scans all watchlist pairs for confirmed Manual Trade Signals across:
       1. Box Theory Sweep (including Manual Shifted-Box Polarity Flip when box is broken)
       2. 15m 50/200 EMA Pullback (both Bull & Bear)
-      3. 15m 9/21 EMA Crossover / Pullback (strictly Manual Only)
+      3. 15m 9 EMA + Weekly VWAP Breakout & Pullback (strictly Manual Only)
 
     NEVER auto-executes trades. Tags every signal as either `🤖 AB-3 AutoTrade + Manual` or
     `✋ Manual Only (No AutoTrade)`. When `send_emails=True` and `email_alerts_enabled` is ON,
     sends deduplicated 1-click-execute emails (with Execute & Chart deep-links) for manual-only
-    signals (plus any Box Flip / 9-21 EMA / regime-paused setup not already emailed by AutoTrade).
+    signals (plus any Box Flip / 9 EMA + VWAP / regime-paused setup not already emailed by AutoTrade).
     """
     auto_cfg = eng.get_autotrade_config()
     auto_mode = strat_registry.resolve_autotrade_mode(auto_cfg.get("autotrade_strategy_mode"))
@@ -554,8 +554,8 @@ def scan_manual_trade_signals(
             exec_tag = "🤖 AB-3 AutoTrade + Manual" if at_elig else "✋ Manual Only (No AutoTrade)"
             if is_flip:
                 exec_tag = "🔄 Manual Shifted-Box Flip (No AutoTrade)"
-            elif sid == "ema9_21_cross":
-                exec_tag = "✋ 9/21 EMA Manual Only (No AutoTrade)"
+            elif sid == "ema9_vwap_15m":
+                exec_tag = "✋ 15m 9 EMA + VWAP Manual Only (No AutoTrade)"
             elif not at_elig:
                 exec_tag = f"✋ Manual Only — Paused by AB-3 ({cur_reg_lbl})"
 
@@ -563,7 +563,7 @@ def scan_manual_trade_signals(
             email_msg = ""
             # Send manual trade signal email when enabled (deduplicated per candle & 4h price zone)
             # For AutoTrade-eligible signals, `scan_and_alert` already handles their email; here we
-            # email Manual-Only signals (9/21 EMA, Shifted-Box Flip, and AB-3 paused Box/EMA setups)
+            # email Manual-Only signals (15m 9 EMA + VWAP, Shifted-Box Flip, and AB-3 paused Box/EMA setups)
             # so the user gets 100% coverage with zero duplicate emails!
             if do_send and (not at_elig):
                 m_key = f"MANUAL_SIG|{sid}|{pair}|{sig.get('signal_kind', sid)}|{sig['signal']}"
