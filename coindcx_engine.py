@@ -3947,6 +3947,85 @@ def check_btc_impulse_veto(
         )
     return False, ""
 
+
+_BTC_1H_TREND_CACHE = _PERSIST.setdefault(
+    "btc_1h_trend_cache",
+    {"ts": 0.0, "trend": "NEUTRAL", "close": 0.0, "ema50": 0.0, "ema200": 0.0},
+)
+
+
+def check_btc_1h_ema_trend_gate(pair: str, direction: str) -> tuple[bool, str]:
+    """Variant 5: Gate counter-trend trades using closed BTC 1H EMA50/EMA200 alignment.
+
+    Blocks SHORT when BTC 1H is BULL (close > EMA50 > EMA200) and blocks LONG when
+    BTC 1H is BEAR (close < EMA50 < EMA200). Allows both directions when NEUTRAL.
+    Fails open on fetch/warmup errors.
+    """
+    norm_dir = str(direction or "").strip().upper()
+    if norm_dir not in ("LONG", "SHORT"):
+        return False, ""
+
+    now_t = time.time()
+    cached_ts = float(_BTC_1H_TREND_CACHE.get("ts", 0.0) or 0.0)
+    if (now_t - cached_ts) < 60.0 and _BTC_1H_TREND_CACHE.get("trend") in ("BULL", "BEAR", "NEUTRAL"):
+        trend = str(_BTC_1H_TREND_CACHE["trend"])
+        c_val = float(_BTC_1H_TREND_CACHE.get("close", 0.0) or 0.0)
+        e50_val = float(_BTC_1H_TREND_CACHE.get("ema50", 0.0) or 0.0)
+        e200_val = float(_BTC_1H_TREND_CACHE.get("ema200", 0.0) or 0.0)
+    else:
+        trend = "NEUTRAL"
+        c_val = e50_val = e200_val = 0.0
+        try:
+            df_btc_1h = fetch_coindcx_candles(
+                pair="B-BTC_USDT", interval="1h", limit=260, sync_live_price=False
+            )
+            if (
+                df_btc_1h is None
+                or df_btc_1h.empty
+                or "timestamp" not in df_btc_1h.columns
+                or "close" not in df_btc_1h.columns
+            ):
+                return False, ""
+            now_ms = int(now_t * 1000)
+            df_closed = df_btc_1h[df_btc_1h["timestamp"].astype("int64") + 3600_000 <= now_ms]
+            if df_closed.empty and len(df_btc_1h) > 1:
+                df_closed = df_btc_1h.iloc[:-1]
+            if len(df_closed) < 50:
+                return False, ""
+            closes = df_closed["close"].astype(float)
+            e50_s = closes.ewm(span=50, adjust=False).mean()
+            e200_s = closes.ewm(span=200, adjust=False).mean()
+            c_val = float(closes.iloc[-1])
+            e50_val = float(e50_s.iloc[-1])
+            e200_val = float(e200_s.iloc[-1])
+            if c_val > e50_val and e50_val > e200_val:
+                trend = "BULL"
+            elif c_val < e50_val and e50_val < e200_val:
+                trend = "BEAR"
+            _BTC_1H_TREND_CACHE.update(
+                {
+                    "ts": now_t,
+                    "trend": trend,
+                    "close": c_val,
+                    "ema50": e50_val,
+                    "ema200": e200_val,
+                }
+            )
+        except Exception:
+            return False, ""
+
+    if trend == "BULL" and norm_dir == "SHORT":
+        return True, (
+            f"BTC 1H Trend Gate: Blocking {pair} SHORT against BTC 1H BULL "
+            f"(BTC 1H close {c_val:,.1f} > EMA50 {e50_val:,.1f} > EMA200 {e200_val:,.1f})."
+        )
+    if trend == "BEAR" and norm_dir == "LONG":
+        return True, (
+            f"BTC 1H Trend Gate: Blocking {pair} LONG against BTC 1H BEAR "
+            f"(BTC 1H close {c_val:,.1f} < EMA50 {e50_val:,.1f} < EMA200 {e200_val:,.1f})."
+        )
+    return False, ""
+
 # High-Volatility / High-Movement Crypto Futures Universe (Verified Profitable at 10x Leverage: 67.2% WR, +407% 30d ROI)
 HIGH_VOL_FUTURES_UNIVERSE = [
     "B-INJ_USDT",
@@ -6456,6 +6535,11 @@ def execute_autotrade_two_entry_signal(
         if _btc_veto:
             return False, _btc_veto_msg, {"btc_impulse_veto": True, "direction": norm_dir}
 
+        # Variant 5: BTC 1H EMA50/200 Intraday Trend Gate (blocks counter-trend entries vs BTC 1H)
+        _btc_1h_blk, _btc_1h_msg = check_btc_1h_ema_trend_gate(pair, norm_dir)
+        if _btc_1h_blk:
+            return False, _btc_1h_msg, {"btc_1h_trend_gate": True, "direction": norm_dir}
+
     # Hard Daily 50 & 200 EMA Bias Guard before placing any AutoTrade order
     # Always verify against fresh compute_market_bias(pair) if sig_levels is missing or to prevent stale signals
     sig_levels = sig.get("levels") if isinstance(sig.get("levels"), dict) else {}
@@ -6849,6 +6933,7 @@ def run_portfolio_single_slot_backtest(
     enforce_rollover_blackout: bool = True,
     enforce_box_time_stop: bool = False,
     min_box_tp1_rr: float = BOX_MIN_TP1_RR,
+    enforce_btc_1h_trend_gate: bool = True,
 ) -> dict:
     """
     Simulates the exact Main Live Portfolio Engine across the High-Volatility Futures Universe
@@ -6923,6 +7008,7 @@ def run_portfolio_single_slot_backtest(
         "blocked_by_free_margin": 0,
         "blocked_by_4h_zone_lock": 0,
         "blocked_by_btc_impulse": 0,
+        "blocked_by_btc_1h_trend": 0,
         "blocked_by_same_dir": 0,
         "blocked_by_rollover_blackout": 0,
         "blocked_by_min_rr": 0,
@@ -6988,6 +7074,30 @@ def run_portfolio_single_slot_backtest(
                     btc_impulse_by_ts[int(bts[k_i])] = (max(c1_a, c1_b), min(c1_a, c1_b), c4)
         except Exception:
             btc_impulse_by_ts = {}
+
+    # Variant 5: Causal BTC 1H EMA50/EMA200 intraday trend gate
+    import bisect as _bisect
+    blocked_btc_1h_trend = 0
+    btc_1h_close_ts: list[int] = []
+    btc_1h_trends: list[str] = []
+    if enforce_btc_1h_trend_gate and any(c.get("entry_ts") for c in all_candidates):
+        try:
+            df_btc_1h = fetch_historical_candles_paginated("B-BTC_USDT", "1h", duration_days=duration_days + 20)
+            if df_btc_1h is not None and len(df_btc_1h) >= 50:
+                b1h_c = df_btc_1h["close"].astype(float)
+                b1h_e50 = b1h_c.ewm(span=50, adjust=False).mean()
+                b1h_e200 = b1h_c.ewm(span=200, adjust=False).mean()
+                b1h_cts = df_btc_1h["timestamp"].astype("int64") + 3600_000
+                for idx_1h in range(49, len(df_btc_1h)):
+                    cv = float(b1h_c.iloc[idx_1h])
+                    e50v = float(b1h_e50.iloc[idx_1h])
+                    e200v = float(b1h_e200.iloc[idx_1h])
+                    tr_lbl = "BULL" if (cv > e50v and e50v > e200v) else ("BEAR" if (cv < e50v and e50v < e200v) else "NEUTRAL")
+                    btc_1h_close_ts.append(int(b1h_cts.iloc[idx_1h]))
+                    btc_1h_trends.append(tr_lbl)
+        except Exception:
+            btc_1h_close_ts = []
+            btc_1h_trends = []
 
     def _settle_closed_trades(up_to_time: str):
         nonlocal active_open_trades, current_wallet_inr, peak_wallet_inr, max_drawdown_pct
@@ -7083,6 +7193,17 @@ def run_portfolio_single_slot_backtest(
                         blocked_btc += 1
                         continue
 
+        # Variant 5: Historical Causal BTC 1H EMA50/200 Intraday Trend Gate
+        if enforce_btc_1h_trend_gate and btc_1h_close_ts and tr_dir in ("LONG", "SHORT"):
+            _ets_1h = tr.get("entry_ts")
+            if _ets_1h is not None and not pd.isna(_ets_1h):
+                _b1h_pos = _bisect.bisect_right(btc_1h_close_ts, int(_ets_1h) + 900_000) - 1
+                if _b1h_pos >= 0:
+                    _b1h_tr = btc_1h_trends[_b1h_pos]
+                    if (_b1h_tr == "BULL" and tr_dir == "SHORT") or (_b1h_tr == "BEAR" and tr_dir == "LONG"):
+                        blocked_btc_1h_trend += 1
+                        continue
+
         # P2-1: Box TP1 R:R Floor (>= 0.75)
         ent_px_bt = float(tr.get("entry_price", 0.0) or 0.0)
         init_sl_bt = float(tr.get("initial_stop_loss", tr.get("stop_loss", 0.0)) or 0.0)
@@ -7176,6 +7297,7 @@ def run_portfolio_single_slot_backtest(
         "blocked_by_free_margin": blocked_margin,
         "blocked_by_4h_zone_lock": blocked_zone,
         "blocked_by_btc_impulse": blocked_btc,
+        "blocked_by_btc_1h_trend": blocked_btc_1h_trend,
         "blocked_by_same_dir": blocked_same_dir,
         "blocked_by_rollover_blackout": blocked_rollover,
         "blocked_by_min_rr": blocked_min_rr,

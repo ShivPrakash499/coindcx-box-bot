@@ -2196,6 +2196,7 @@ def test_20_sl_prevention_suite_p0_p1_p2():
              patch.object(eng, "compute_market_regime", return_value={"regime": "RANGING_CHOP", "label": "RANGING / CHOP"}), \
              patch.object(eng, "is_in_box_rollover_blackout", return_value=False), \
              patch.dict(eng._BTC_IMPULSE_CACHE, {"ts": time.time(), "1h_up": 0.1, "1h_dn": -0.1, "4h_pct": 0.2}, clear=False), \
+             patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "NEUTRAL", "close": 60000.0, "ema50": 60000.0, "ema200": 60000.0}, clear=False), \
              patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[
                  {"pair": "B-DOGE_USDT", "direction": "SHORT", "active_pos": -100},
                  {"pair": "B-SOL_USDT", "direction": "SHORT", "active_pos": -10},
@@ -2218,6 +2219,16 @@ def test_20_sl_prevention_suite_p0_p1_p2():
             eng.save_autotrade_config({"active_trade_lock": None})
             assert "B-BTC_USDT" in eng._get_active_locks_map(), "active_trade_locks was wiped by active_trade_lock=None!"
             eng.clear_autotrade_active_lock("B-BTC_USDT")
+
+            # Variant 5: Execute gate blocks SHORT when BTC 1H trend cache is BULL
+            with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "BULL", "close": 95000.0, "ema50": 93000.0, "ema200": 90000.0}, clear=False), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]):
+                ok_b1h, msg_b1h, meta_b1h = eng.execute_autotrade_two_entry_signal(
+                    pair="B-AVAX_USDT",
+                    sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 6.50, "tp1": 6.30, "tp2": 6.10, "stop_loss": 6.68, "levels": box_lv},
+                    single_trade_margin_inr=6666.67, leverage=10,
+                )
+                assert (not ok_b1h) and ("BTC 1H Trend Gate" in msg_b1h) and meta_b1h.get("btc_1h_trend_gate"), (ok_b1h, msg_b1h, meta_b1h)
 
             # 3rd correlated SHORT MUST be blocked by Same-Direction Risk Guard
             ok_3s, msg_3s, _ = eng.execute_autotrade_two_entry_signal(
@@ -2317,7 +2328,49 @@ def test_20_sl_prevention_suite_p0_p1_p2():
                 assert not mon_opt.get("is_occupied") and len(eng._get_active_locks_map()) == 0
                 assert len(closed_ts_opt) == 1 and "6h Stagnant Box Time-Stop" in closed_ts_opt[0]["exit_reason"], closed_ts_opt
 
-    print("  -> PASS: P0/P1/P2 SL-Prevention Suite (Fixed Risk, BTC Impulse Veto, Max-2 Same-Dir, Rollover, R:R>=0.75, Paper Retry, Opt-In Time-Stop) verified!")
+    # 7. Variant 5: BTC 1H EMA50/200 Intraday Trend Gate (BULL/BEAR/NEUTRAL + closed-candle fetch + backtest arg)
+    import inspect as _inspect
+    import pandas as _pd
+    _sig_bt = _inspect.signature(eng.run_portfolio_single_slot_backtest)
+    assert "enforce_btc_1h_trend_gate" in _sig_bt.parameters and _sig_bt.parameters["enforce_btc_1h_trend_gate"].default is True
+
+    with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "BULL", "close": 95000.0, "ema50": 93000.0, "ema200": 90000.0}, clear=False):
+        b_sh, m_sh = eng.check_btc_1h_ema_trend_gate("B-SOL_USDT", "SHORT")
+        b_lg, _ = eng.check_btc_1h_ema_trend_gate("B-SOL_USDT", "LONG")
+        assert b_sh and "BTC 1H BULL" in m_sh and (not b_lg), (b_sh, m_sh, b_lg)
+
+    with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "BEAR", "close": 85000.0, "ema50": 88000.0, "ema200": 91000.0}, clear=False):
+        b_lg2, m_lg2 = eng.check_btc_1h_ema_trend_gate("B-ETH_USDT", "LONG")
+        b_sh2, _ = eng.check_btc_1h_ema_trend_gate("B-ETH_USDT", "SHORT")
+        assert b_lg2 and "BTC 1H BEAR" in m_lg2 and (not b_sh2), (b_lg2, m_lg2, b_sh2)
+
+    with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "NEUTRAL", "close": 90000.0, "ema50": 90500.0, "ema200": 90200.0}, clear=False):
+        assert not eng.check_btc_1h_ema_trend_gate("B-BTC_USDT", "LONG")[0]
+        assert not eng.check_btc_1h_ema_trend_gate("B-BTC_USDT", "SHORT")[0]
+
+    # End-to-end closed-bar computation test (last unclosed bar excluded; 220 ascending bars -> BULL)
+    _now_s = 1796200000.0
+    _base_ts = int(_now_s * 1000) - (225 * 3600_000)
+    _df_up = _pd.DataFrame({
+        "timestamp": [_base_ts + i * 3600_000 for i in range(225)],
+        "close": [80000.0 + i * 50.0 for i in range(225)],
+    })
+    _df_dn = _pd.DataFrame({
+        "timestamp": [_base_ts + i * 3600_000 for i in range(225)],
+        "close": [95000.0 - i * 50.0 for i in range(225)],
+    })
+    with patch.object(eng, "time") as _mt5:
+        _mt5.time.return_value = _now_s
+        with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": 0.0, "trend": "NEUTRAL"}, clear=False), \
+             patch.object(eng, "fetch_coindcx_candles", return_value=_df_up):
+            assert eng.check_btc_1h_ema_trend_gate("B-BTC_USDT", "SHORT")[0]
+            assert not eng.check_btc_1h_ema_trend_gate("B-BTC_USDT", "LONG")[0]
+        with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": 0.0, "trend": "NEUTRAL"}, clear=False), \
+             patch.object(eng, "fetch_coindcx_candles", return_value=_df_dn):
+            assert eng.check_btc_1h_ema_trend_gate("B-SOL_USDT", "LONG")[0]
+            assert not eng.check_btc_1h_ema_trend_gate("B-SOL_USDT", "SHORT")[0]
+
+    print("  -> PASS: P0/P1/P2 SL-Prevention Suite (Fixed Risk, BTC Impulse Veto, Max-2 Same-Dir, Rollover, R:R>=0.75, Paper Retry, Opt-In Time-Stop, BTC 1H EMA50/200 Gate) verified!")
 
 
 if __name__ == "__main__":
