@@ -2144,6 +2144,182 @@ def test_19_ab3_regime_guards_and_manual_9_21_execution():
     print("  -> PASS: AB-3 Regime Guards, Manual 15m 9/21 EMA Strategy, Manual Signals Email & Chart/Execute UI verified!")
 
 
+def test_20_sl_prevention_suite_p0_p1_p2():
+    print("[20/20] Verifying P0/P1/P2 SL-Prevention Suite (1.5% Fixed Risk, BTC Impulse Veto, Max-2 Same-Dir, Rollover, R:R>=0.75, Paper Retry)...")
+    import tempfile
+    from datetime import datetime
+    import coindcx_engine as eng
+    import sheets_logger as sl
+
+    # 1. P0-1 Fixed Fractional Risk Sizing (`compute_risk_based_margin_inr`)
+    # DOGE-style wide 3.44% SL on Rs.20,000 wallet @ 1.5% risk -> Rs.300 risk / 0.0344 = Rs.8,721 notional = Rs.872.09 margin (vs Rs.6,667 slot!)
+    m_doge, _ = eng.compute_risk_based_margin_inr(
+        wallet_inr=20000.0, entry_px=0.0582, sl_px=0.0602, leverage=10, risk_pct=1.5, max_slot_margin_inr=6666.67,
+    )
+    assert abs(m_doge - 872.09) < 1.0, f"Expected ~Rs.872.09 risk-sized margin for DOGE 3.44% SL, got {m_doge}"
+    # Tight 0.4% SL (raw = 300/0.004/10 = Rs.7,500) caps cleanly at max_slot_margin_inr (Rs.6,666.67)
+    m_tight, note_tight = eng.compute_risk_based_margin_inr(
+        wallet_inr=20000.0, entry_px=100.0, sl_px=100.4, leverage=10, risk_pct=1.5, max_slot_margin_inr=6666.67,
+    )
+    assert m_tight == 6666.67 and "capped" in note_tight, (m_tight, note_tight)
+
+    # 2. P0-2 Real-Time BTC Leader Impulse Veto
+    with patch.dict(eng._BTC_IMPULSE_CACHE, {"ts": time.time(), "1h_up": 1.42, "1h_dn": -0.10, "4h_pct": 2.10}, clear=False):
+        veto_short, msg_vs = eng.check_btc_impulse_veto("B-AVAX_USDT", "SHORT", "box_theory")
+        assert veto_short and "BTC Impulse Veto" in msg_vs, (veto_short, msg_vs)
+        veto_btc, _ = eng.check_btc_impulse_veto("B-BTC_USDT", "SHORT", "box_theory")
+        assert not veto_btc, "BTC itself must not be vetoed by BTC Impulse Veto"
+        veto_ema, _ = eng.check_btc_impulse_veto("B-AVAX_USDT", "SHORT", "ema50_200")
+        assert not veto_ema, "Trend-following EMA50/200 must not be vetoed by Box BTC Impulse Veto"
+    with patch.dict(eng._BTC_IMPULSE_CACHE, {"ts": time.time(), "1h_up": 0.15, "1h_dn": -1.35, "4h_pct": -1.90}, clear=False):
+        veto_long, msg_vl = eng.check_btc_impulse_veto("B-SOL_USDT", "LONG", "box_theory")
+        assert veto_long and "BTC Impulse Veto" in msg_vl, (veto_long, msg_vl)
+
+    # 3. P1-2 Rollover Blackout Window (04:00 - 06:30 IST)
+    assert eng.is_in_box_rollover_blackout(datetime(2026, 12, 1, 4, 1, tzinfo=eng.IST)) is True
+    assert eng.is_in_box_rollover_blackout(datetime(2026, 12, 1, 5, 0, tzinfo=eng.IST)) is True
+    assert eng.is_in_box_rollover_blackout(datetime(2026, 12, 1, 3, 59, tzinfo=eng.IST)) is False
+    assert eng.is_in_box_rollover_blackout(datetime(2026, 12, 1, 6, 30, tzinfo=eng.IST)) is False
+
+    # 4. P1-1 Max-2 Same-Direction Guard + P2-1 Inverted Box R:R>=0.75 + Opposite Direction Allowed + P2-2 Non-Wiping Lock
+    box_lv = {"RH": 7.0, "RL": 6.0, "MID": 6.5, "SH": 7.15, "SL": 5.85, "trend_bias": "NEUTRAL"}
+    safe_dt = datetime(2026, 12, 1, 14, 0, tzinfo=eng.IST)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=True), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": False, "total_inr": 20000.0, "available_inr": 20000.0}), \
+             patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False, "active_pairs": []}), \
+             patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})), \
+             patch.object(eng, "compute_market_bias", return_value={"bias": "NEUTRAL"}), \
+             patch.object(eng, "compute_market_regime", return_value={"regime": "RANGING_CHOP", "label": "RANGING / CHOP"}), \
+             patch.object(eng, "is_in_box_rollover_blackout", return_value=False), \
+             patch.dict(eng._BTC_IMPULSE_CACHE, {"ts": time.time(), "1h_up": 0.1, "1h_dn": -0.1, "4h_pct": 0.2}, clear=False), \
+             patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[
+                 {"pair": "B-DOGE_USDT", "direction": "SHORT", "active_pos": -100},
+                 {"pair": "B-SOL_USDT", "direction": "SHORT", "active_pos": -10},
+             ]), \
+             patch.object(eng, "fetch_live_ticker", return_value={"last_price": 6.50, "bid": 6.49, "ask": 6.51}), \
+             patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+             patch.object(sl, "log_trade_closed", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "paper_wallet_inr": 20000.0,
+                "single_trade_margin_inr": 6666.67,
+                "user_custom_margin": False,
+                "fixed_risk_sizing_enabled": True,
+                "fixed_risk_pct": 1.5,
+                "active_trade_locks": {
+                    "B-BTC_USDT": {"pair": "B-BTC_USDT", "direction": "SHORT", "is_live_exchange": False, "opened_ts": safe_dt.timestamp()},
+                },
+            })
+            # P2-2: Passing {"active_trade_lock": None} without "active_trade_locks" MUST NOT wipe active_trade_locks!
+            eng.save_autotrade_config({"active_trade_lock": None})
+            assert "B-BTC_USDT" in eng._get_active_locks_map(), "active_trade_locks was wiped by active_trade_lock=None!"
+            eng.clear_autotrade_active_lock("B-BTC_USDT")
+
+            # 3rd correlated SHORT MUST be blocked by Same-Direction Risk Guard
+            ok_3s, msg_3s, _ = eng.execute_autotrade_two_entry_signal(
+                pair="B-AVAX_USDT",
+                sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 6.504, "tp1": 6.4071, "tp2": 6.244, "stop_loss": 6.6853, "levels": box_lv},
+                single_trade_margin_inr=6666.67, leverage=10,
+            )
+            assert (not ok_3s) and ("Same-Direction Risk Guard" in msg_3s), (ok_3s, msg_3s)
+
+            # With only 1 SHORT open, AVAX inverted R:R = 0.53 (< 0.75) MUST be rejected by Inverted Box R:R Guard
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[{"pair": "B-DOGE_USDT", "direction": "SHORT", "active_pos": -100}]):
+                ok_rr, msg_rr, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-AVAX_USDT",
+                    sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 6.504, "tp1": 6.4071, "tp2": 6.244, "stop_loss": 6.6853, "levels": box_lv},
+                    single_trade_margin_inr=6666.67, leverage=10,
+                )
+                assert (not ok_rr) and ("Inverted Box R:R Guard" in msg_rr), (ok_rr, msg_rr)
+
+            # Opposite-direction LONG with valid R:R (>= 0.75) MUST be allowed in slot 3 when 2 SHORTs are open!
+            box_lv_long = {"RH": 7.0, "RL": 6.18, "MID": 6.58, "SH": 7.15, "SL": 6.03, "trend_bias": "NEUTRAL"}
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 6.20, "bid": 6.19, "ask": 6.21}):
+                ok_opp, msg_opp, meta_opp = eng.execute_autotrade_two_entry_signal(
+                    pair="B-AVAX_USDT",
+                    sig={"signal": "LONG", "strategy_id": "box_theory", "entry": 6.20, "tp1": 6.45, "tp2": 6.95, "stop_loss": 6.02, "levels": box_lv_long},
+                    single_trade_margin_inr=6666.67, leverage=10,
+                )
+                assert ok_opp, f"Opposite-direction LONG in 3rd slot failed unexpectedly: {msg_opp}"
+                # Also verify Fixed-Risk Margin sized down (~Rs.900-1200 instead of Rs.6,667) for ~3% SL!
+                m_used = float(meta_opp["lock"]["margin_inr"])
+                assert 800.0 <= m_used <= 1250.0, f"Expected ~Rs.1,000 risk-sized margin, got {m_used}"
+
+    # 5. P2-2: Sheet Retry on transient log_trade_closed failure (via run_portfolio mock offline)
+    calls = {"n": 0}
+    def _flaky_close(payload):
+        calls["n"] += 1
+        return calls["n"] >= 2
+    with patch.object(sl, "log_trade_closed", side_effect=_flaky_close), \
+         patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+         patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+         patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+         patch.object(eng, "fetch_live_ticker", return_value={"last_price": 6.70}), \
+         patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})), \
+         patch.object(eng, "time") as _mock_time:
+        _mock_time.time.return_value = 1796100000.0
+        _mock_time.sleep.return_value = None
+        # Verify simulate-free retry logic in _log_paper_close when paper lock hits SL
+        with tempfile.TemporaryDirectory() as tmp2:
+            t_cfg2 = os.path.join(tmp2, "autotrade_config.json")
+            with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg2), \
+                 patch.object(eng, "is_staging_environment", return_value=True):
+                eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+                eng.save_autotrade_config({
+                    "paper_wallet_inr": 18000.0,
+                    "active_trade_locks": {
+                        "B-AVAX_USDT": {
+                            "pair": "B-AVAX_USDT", "direction": "SHORT", "strategy_id": "box_theory",
+                            "entry": 6.50, "stop_loss": 6.68, "tp1": 6.30, "tp2": 6.10,
+                            "qty1": 50.0, "margin_inr": 3000.0, "leverage": 10,
+                            "opened_at": "2026-12-01 07:00:00 IST", "opened_ts": 1796099000.0,
+                            "is_live_exchange": False,
+                        }
+                    },
+                })
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert calls["n"] == 2, f"Expected 2 attempts (1 retry) on flaky log_trade_closed, got {calls['n']}"
+
+    # 6. Opt-in Box Time-Stop (default 0.0h OFF -> keeps locks open; opt-in 6.0h -> closes stagnant pre-TP1 Box lock)
+    closed_ts_opt = []
+    with patch.object(sl, "log_trade_closed", side_effect=lambda d, **kw: closed_ts_opt.append(d) or True), \
+         patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+         patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+         patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+         patch.object(eng, "fetch_live_ticker", return_value={"last_price": 6.52}), \
+         patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})), \
+         patch.object(eng, "time") as _mt:
+        _mt.time.return_value = 1796130000.0
+        _mt.sleep.return_value = None
+        with tempfile.TemporaryDirectory() as tmp3:
+            t_cfg3 = os.path.join(tmp3, "autotrade_config.json")
+            with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg3), \
+                 patch.object(eng, "is_staging_environment", return_value=True):
+                eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+                eng.save_autotrade_config({
+                    "paper_wallet_inr": 18000.0,
+                    "box_time_stop_hours": 6.0,
+                    "active_trade_locks": {
+                        "B-AVAX_USDT": {
+                            "pair": "B-AVAX_USDT", "direction": "SHORT", "strategy_id": "box_theory",
+                            "entry": 6.50, "stop_loss": 6.68, "tp1": 6.30, "tp2": 6.10,
+                            "qty1": 50.0, "margin_inr": 3000.0, "leverage": 10,
+                            "opened_at": "2026-12-01 00:00:00 IST", "opened_ts": 1796130000.0 - (7 * 3600),
+                            "is_live_exchange": False,
+                        }
+                    },
+                })
+                mon_opt = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert not mon_opt.get("is_occupied") and len(eng._get_active_locks_map()) == 0
+                assert len(closed_ts_opt) == 1 and "6h Stagnant Box Time-Stop" in closed_ts_opt[0]["exit_reason"], closed_ts_opt
+
+    print("  -> PASS: P0/P1/P2 SL-Prevention Suite (Fixed Risk, BTC Impulse Veto, Max-2 Same-Dir, Rollover, R:R>=0.75, Paper Retry, Opt-In Time-Stop) verified!")
+
+
 if __name__ == "__main__":
     test_1_syntax_and_imports()
     test_2_simulated_200_ok_wallet_and_positions_no_recursion()
@@ -2164,6 +2340,7 @@ if __name__ == "__main__":
     test_17_paper_trading_journal_fixes()
     test_18_broken_box_acceptance_guard_and_shifted_flip()
     test_19_ab3_regime_guards_and_manual_9_21_execution()
+    test_20_sl_prevention_suite_p0_p1_p2()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

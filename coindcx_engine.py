@@ -3208,6 +3208,7 @@ def run_strategy_backtest(
     strategy_id: str = "box_theory",
     wallet_inr: float = None,
     exit_mode: str = "hybrid",
+    box_time_stop_bars: int = 0,
 ) -> dict:
     """
     Executes a real-time historical simulation of any registered strategy (see strategies.py).
@@ -3531,6 +3532,18 @@ def run_strategy_backtest(
                                 active_trade["stop_loss"] = sl_p
                                 active_trade["halfway_ratcheted"] = True
 
+            if (not exit_triggered) and int(box_time_stop_bars or 0) > 0:
+                is_box_active = ("Box" in str(active_trade.get("strategy_tag", "")) or "box" in str(strategy_id).lower())
+                if (
+                    is_box_active
+                    and not active_trade.get("tp1_hit", False)
+                    and not use_full_s3_mode
+                    and (idx - int(active_trade.get("entry_idx", idx))) >= int(box_time_stop_bars)
+                ):
+                    exit_triggered = True
+                    exit_price = c_close
+                    exit_reason = f"6h Stagnant Box Time-Stop{scale_tag}"
+
             if exit_triggered:
                 if pos_dir == "LONG":
                     gross_pnl_usd = (exit_price - entry_p) * qty
@@ -3566,12 +3579,14 @@ def run_strategy_backtest(
                     "trade_id": len(trades) + 1,
                     "entry_time": active_trade["entry_time"],
                     "exit_time": c_time.strftime("%Y-%m-%d %H:%M"),
+                    "entry_ts": int(active_trade.get("entry_ts", c_ts)),
                     "pair": pair,
                     "direction": pos_dir,
                     "session": active_trade["session"],
                     "entry_price": round_asset_price(entry_p, entry_p),
                     "exit_price": round_asset_price(exit_price, entry_p),
                     "stop_loss": round_asset_price(sl_p, entry_p),
+                    "initial_stop_loss": round_asset_price(active_trade.get("initial_stop_loss", sl_p), entry_p),
                     "target_tp": round_asset_price(tp1_p, entry_p),
                     "exit_reason": exit_reason,
                     "quantity": qty,
@@ -3620,12 +3635,14 @@ def run_strategy_backtest(
                 active_trade = {
                     "direction": trade_dir,
                     "entry_time": c_time.strftime("%Y-%m-%d %H:%M"),
+                    "entry_ts": int(c_ts),
                     "entry_date": c_date,
                     "entry_idx": idx,
                     "entry_price": entry_p,
                     "entry2_sweep": entry2_p,
                     "entry2_filled": False,
                     "stop_loss": sl_p,
+                    "initial_stop_loss": sl_p,
                     "tp1": tp1_p,
                     "tp2": tp2_p,
                     "quantity": qty,
@@ -3813,6 +3830,122 @@ _raw_def_wallet = float(os.getenv("DEFAULT_WALLET_INR", 47287.18))
 DEFAULT_WALLET_INR = 47287.18 if _raw_def_wallet in (30000.0, 250000.0, 40569.80) else _raw_def_wallet
 TRADE_ALLOCATION_FRACTION = 1.0 / 3.0
 MAX_CONCURRENT_TRADES = 3  # 3 concurrent trades x ₹20k = ₹60k wallet
+MAX_SAME_DIRECTION_TRADES = 2  # P1: Cap correlated same-direction trades across altcoins
+DEFAULT_FIXED_RISK_PCT = 1.5  # P0: 1.5% wallet equity risk per trade based on SL distance
+BTC_IMPULSE_1H_PCT = 1.0  # P0: Block altcoin Box fades when BTC moves >= 1.0% on 1H
+BTC_IMPULSE_4H_PCT = 1.5  # P0: Block altcoin Box fades when BTC moves >= 1.5% over 4H
+BOX_TIME_STOP_HOURS = 6.0  # Legacy reference duration when opt-in box_time_stop_hours > 0
+DEFAULT_BOX_TIME_STOP_HOURS = 0.0  # Disabled by default after A/B showed 6h time-stop cuts 90d PF (1.30->1.09)
+BOX_MIN_TP1_RR = 0.75  # P2: Minimum TP1 reward-to-risk floor for Box fades (Arm E: 30d PF 1.32, 90d DD 14.6%)
+BOX_ROLLOVER_BLACKOUT_START_MIN = 4 * 60  # P1: 04:00 IST (22:30 UTC) pre-rollover blackout start
+BOX_ROLLOVER_BLACKOUT_END_MIN = 6 * 60 + 30  # P1: 06:30 IST (01:00 UTC) post-rollover blackout end
+
+_BTC_IMPULSE_CACHE = _PERSIST.setdefault("btc_impulse_cache", {"ts": 0.0, "1h_up": 0.0, "1h_dn": 0.0, "4h_pct": 0.0})
+
+
+def is_in_box_rollover_blackout(dt_ist: datetime = None) -> bool:
+    """Returns True during 04:00-06:30 IST (22:30-01:00 UTC) when daily Box levels reset."""
+    now_ist = dt_ist or datetime.now(IST)
+    mins = int(now_ist.hour) * 60 + int(now_ist.minute)
+    return BOX_ROLLOVER_BLACKOUT_START_MIN <= mins < BOX_ROLLOVER_BLACKOUT_END_MIN
+
+
+def compute_risk_based_margin_inr(
+    wallet_inr: float,
+    entry_px: float,
+    sl_px: float,
+    leverage: int = 10,
+    risk_pct: float = DEFAULT_FIXED_RISK_PCT,
+    max_slot_margin_inr: float | None = None,
+    min_notional_inr: float = 2448.0,
+) -> tuple[float, str]:
+    """
+    P0 Fixed Fractional Risk Sizing:
+      margin = ((wallet * risk_pct / 100) / max(sl_dist_pct, 0.0035)) / leverage
+    Capped at `max_slot_margin_inr`. Bumps to exchange minimum notional only if implied SL loss <= 2.5x risk budget.
+    """
+    if wallet_inr <= 0 or entry_px <= 0 or sl_px <= 0:
+        return 0.0, "Invalid wallet, entry, or stop-loss price for fixed-risk sizing."
+    sl_dist_pct = abs(float(entry_px) - float(sl_px)) / float(entry_px)
+    if sl_dist_pct <= 0:
+        return 0.0, "Zero stop-loss distance for fixed-risk sizing."
+    lev = max(1, int(leverage or 10))
+    risk_budget_inr = float(wallet_inr) * (max(0.1, float(risk_pct)) / 100.0)
+    raw_notional = risk_budget_inr / max(sl_dist_pct, 0.0035)
+    raw_margin = raw_notional / lev
+    note = ""
+    if max_slot_margin_inr is not None and max_slot_margin_inr > 0 and raw_margin > float(max_slot_margin_inr):
+        raw_margin = float(max_slot_margin_inr)
+        note = f"capped at slot max ₹{raw_margin:,.2f}"
+    if (raw_margin * lev) < float(min_notional_inr):
+        min_margin = float(min_notional_inr) / lev
+        implied_sl_loss = float(min_notional_inr) * sl_dist_pct
+        cap_ok = (max_slot_margin_inr is None) or (max_slot_margin_inr <= 0) or (min_margin <= float(max_slot_margin_inr))
+        if cap_ok and implied_sl_loss <= (2.5 * risk_budget_inr):
+            return round(min_margin, 2), f"bumped to CoinDCX min margin ₹{min_margin:,.2f} (SL risk ₹{implied_sl_loss:,.0f})"
+        return 0.0, (
+            f"Fixed Risk Guard ({risk_pct:.1f}% = ₹{risk_budget_inr:,.0f}): "
+            f"SL {sl_dist_pct * 100.0:.2f}% requires margin ₹{raw_margin:,.0f} (< min ₹{min_margin:,.0f}; "
+            f"min-lot SL loss ₹{implied_sl_loss:,.0f} > 2.5x budget)."
+        )
+    return round(raw_margin, 2), note
+
+
+def check_btc_impulse_veto(
+    pair: str,
+    direction: str,
+    strategy_id: str = "box_theory",
+) -> tuple[bool, str]:
+    """
+    P0 Real-Time BTC Leader Impulse Veto (60s cached, fail-open on API error):
+      - Blocks altcoin Box SHORTs when BTC 1H surge >= +1.0% OR BTC 4H surge >= +1.5%.
+      - Blocks altcoin Box LONGs when BTC 1H drop <= -1.0% OR BTC 4H drop <= -1.5%.
+    """
+    if str(pair or "") == "B-BTC_USDT" or str(strategy_id or "box_theory") != "box_theory":
+        return False, ""
+    norm_dir = "LONG" if str(direction or "").upper() in ("LONG", "BUY") else "SHORT"
+    now_t = time.time()
+    if (now_t - float(_BTC_IMPULSE_CACHE.get("ts", 0.0) or 0.0)) > 60.0:
+        try:
+            now_s = int(now_t)
+            resp = _get_public_http().get(
+                "https://public.coindcx.com/market_data/candlesticks",
+                params={"pair": "B-BTC_USDT", "from": now_s - 8 * 3600, "to": now_s + 60, "resolution": "60", "pcode": "f"},
+                timeout=5,
+            )
+            if resp.status_code == 200:
+                bars = (resp.json() or {}).get("data") or []
+                if len(bars) >= 4:
+                    bars = sorted(bars, key=lambda b: float(b.get("time", 0)))
+                    o_cur, c_cur = float(bars[-1]["open"]), float(bars[-1]["close"])
+                    o_prv, c_prv = float(bars[-2]["open"]), float(bars[-2]["close"])
+                    o_4h = float(bars[-4]["open"])
+                    chg_cur = ((c_cur - o_cur) / o_cur * 100.0) if o_cur > 0 else 0.0
+                    chg_prv = ((c_prv - o_prv) / o_prv * 100.0) if o_prv > 0 else 0.0
+                    chg_4h = ((c_cur - o_4h) / o_4h * 100.0) if o_4h > 0 else 0.0
+                    _BTC_IMPULSE_CACHE.update({
+                        "ts": now_t,
+                        "1h_up": round(max(chg_cur, chg_prv), 3),
+                        "1h_dn": round(min(chg_cur, chg_prv), 3),
+                        "4h_pct": round(chg_4h, 3),
+                    })
+        except Exception:
+            return False, ""
+
+    u1 = float(_BTC_IMPULSE_CACHE.get("1h_up", 0.0) or 0.0)
+    d1 = float(_BTC_IMPULSE_CACHE.get("1h_dn", 0.0) or 0.0)
+    c4 = float(_BTC_IMPULSE_CACHE.get("4h_pct", 0.0) or 0.0)
+    if norm_dir == "SHORT" and (u1 >= BTC_IMPULSE_1H_PCT or c4 >= BTC_IMPULSE_4H_PCT):
+        return True, (
+            f"BTC Impulse Veto: Blocking altcoin Box SHORT on {pair} "
+            f"(BTC 1H +{u1:.2f}% / 4H {c4:+.2f}% >= +{BTC_IMPULSE_1H_PCT:.1f}%/+{BTC_IMPULSE_4H_PCT:.1f}% threshold)."
+        )
+    if norm_dir == "LONG" and (d1 <= -BTC_IMPULSE_1H_PCT or c4 <= -BTC_IMPULSE_4H_PCT):
+        return True, (
+            f"BTC Impulse Veto: Blocking altcoin Box LONG on {pair} "
+            f"(BTC 1H {d1:+.2f}% / 4H {c4:+.2f}% <= -{BTC_IMPULSE_1H_PCT:.1f}%/-{BTC_IMPULSE_4H_PCT:.1f}% threshold)."
+        )
+    return False, ""
 
 # High-Volatility / High-Movement Crypto Futures Universe (Verified Profitable at 10x Leverage: 67.2% WR, +407% 30d ROI)
 HIGH_VOL_FUTURES_UNIVERSE = [
@@ -4187,6 +4320,9 @@ _DURABLE_AUTOTRADE_KEYS = (
     "email_alerts_enabled",
     "autotrade_strategy_mode",
     "regime_mode_migrated_v33",
+    "fixed_risk_sizing_enabled",
+    "fixed_risk_pct",
+    "box_time_stop_hours",
     "single_trade_margin_inr",
     "user_custom_margin",
     "leverage",
@@ -4442,6 +4578,9 @@ def get_autotrade_config() -> dict:
         "email_alerts_enabled": False if (_is_stg or _is_exp) else True,
         "paper_only": (_is_stg or _is_exp),
         "autotrade_strategy_mode": "box_plus_ema50_200_regime",
+        "fixed_risk_sizing_enabled": True,
+        "fixed_risk_pct": DEFAULT_FIXED_RISK_PCT,
+        "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
         "wallet_balance_inr": 47287.18,
         "single_trade_margin_inr": 15762.39,
         "user_custom_margin": False,
@@ -4488,12 +4627,12 @@ def save_autotrade_config(updates: dict, sync_sheet: bool = False) -> dict:
     updates = dict(updates or {})
     if "active_trade_lock" in updates and "active_trade_locks" not in updates:
         lk_upd = updates.get("active_trade_lock")
-        if lk_upd is None:
-            updates["active_trade_locks"] = {}
-        elif isinstance(lk_upd, dict) and lk_upd.get("pair"):
+        if isinstance(lk_upd, dict) and lk_upd.get("pair"):
             cur_map = dict(_get_active_locks_map(cfg))
             cur_map[str(lk_upd["pair"])] = dict(lk_upd)
             updates["active_trade_locks"] = cur_map
+        # Note: passing active_trade_lock=None without active_trade_locks must NOT wipe multi-slot active_trade_locks
+        # (use clear_autotrade_active_lock() to remove individual/all locks safely).
     durable_changed = any(k in updates and updates.get(k) != cfg.get(k) for k in _DURABLE_AUTOTRADE_KEYS)
     cfg.update(updates)
     if durable_changed:
@@ -4957,7 +5096,7 @@ def register_app_trade_lock(
                 proj_tp1 = round(abs(tp1_f - e_f) / e_f * m_f * lev_f, 2) if e_f > 0 else 0.0
                 proj_sl = round(-abs(e_f - sl_f) / e_f * m_f * lev_f, 2) if e_f > 0 else 0.0
                 _pw_snap = get_paper_wallet_snapshot(cfg) if is_paper_autotrade else {}
-                sheets_logger.log_trade_to_google_sheet({
+                _open_payload = {
                     "timestamp": now_str,
                     "pair": pair,
                     "signal": str(direction).upper(),
@@ -4976,7 +5115,12 @@ def register_app_trade_lock(
                     "is_staging_paper": bool(is_paper_autotrade),
                     "worksheet_name": "Staging_Trades" if is_paper_autotrade else "Live_Trades",
                     "paper_wallet_inr": _pw_snap.get("total_inr", "") if is_paper_autotrade else "",
-                })
+                }
+                for _attempt_o in range(2):
+                    if sheets_logger.log_trade_to_google_sheet(_open_payload):
+                        break
+                    if _attempt_o == 0:
+                        time.sleep(0.5)
             except Exception as _se:
                 print(f"[Auto Sheet Log Notice]: {_se}")
 
@@ -5726,31 +5870,40 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             _s_name_p = _strat_names_p.get(str(_lock_snap.get("strategy_id", "box_theory")), "Staging Paper AutoTrade")
                             _v_tag_c = f"v{_REQUIRED_DAEMON_VERSION}"
 
+                            _close_payload = {
+                                "entry_time": _lock_snap.get("opened_at", ""),
+                                "exit_time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+                                "pair": _l_pair,
+                                "direction": _l_dir,
+                                "entry_price": e_p,
+                                "stop_loss": _l_sl,
+                                "tp1": _l_tp1,
+                                "tp2": _l_tp2,
+                                "qty": round(float(_lock_snap.get("qty1", 0.0) or 0.0) + float(_lock_snap.get("qty2", 0.0) or 0.0), 4),
+                                "margin_inr": m_inr,
+                                "leverage": lev_v,
+                                "strategy_name": _s_name_p,
+                                "exit_price": exit_p,
+                                "exit_reason": f"[STAGING PAPER | {_v_tag_c}] {reason_str}",
+                                "net_pnl_inr": net_inr,
+                                "roe_pct": roe_v,
+                                "paper_wallet_after_inr": pw_after,
+                                "is_staging_paper": True,
+                                "update_live_sheet_status": status_cell,
+                            }
                             try:
                                 import sheets_logger
-                                sheets_logger.log_trade_closed({
-                                    "entry_time": _lock_snap.get("opened_at", ""),
-                                    "exit_time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
-                                    "pair": _l_pair,
-                                    "direction": _l_dir,
-                                    "entry_price": e_p,
-                                    "stop_loss": _l_sl,
-                                    "tp1": _l_tp1,
-                                    "tp2": _l_tp2,
-                                    "qty": round(float(_lock_snap.get("qty1", 0.0) or 0.0) + float(_lock_snap.get("qty2", 0.0) or 0.0), 4),
-                                    "margin_inr": m_inr,
-                                    "leverage": lev_v,
-                                    "strategy_name": _s_name_p,
-                                    "exit_price": exit_p,
-                                    "exit_reason": f"[STAGING PAPER | {_v_tag_c}] {reason_str}",
-                                    "net_pnl_inr": net_inr,
-                                    "roe_pct": roe_v,
-                                    "paper_wallet_after_inr": pw_after,
-                                    "is_staging_paper": True,
-                                    "update_live_sheet_status": status_cell,
-                                })
+                                for _attempt_c, _delay_c in enumerate((0.5, 1.0, 0.0)):
+                                    try:
+                                        if sheets_logger.log_trade_closed(_close_payload):
+                                            return True
+                                    except Exception as _ce_inner:
+                                        print(f"[Paper Close Log Retry {_attempt_c + 1}]: {_ce_inner}")
+                                    if _delay_c > 0:
+                                        time.sleep(_delay_c)
                             except Exception as _ce:
                                 print(f"[Paper Close Log Notice]: {_ce}")
+                            return False
 
                         # Full Exit at TP2 or Stop Loss (Catastrophe SL or Ratcheted Runner SL)
                         if hit_tp2 or hit_sl:
@@ -5870,7 +6023,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
                                     update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=next_runner_sl, pair=l_pair)
 
-                        # Pre-TP1 Stage: Early 80% TP1 Breakeven SL Ratchet
+                        # Pre-TP1 Stage: Early 80% TP1 Breakeven SL Ratchet OR 6h Stagnant Box Time-Stop
                         elif not tp1_already_hit and l_tp1 > 0 and l_entry > 0:
                             dist80 = 0.80 * abs(l_tp1 - l_entry)
                             hit_80pct = (px >= (l_entry + dist80)) if is_long else (px <= (l_entry - dist80))
@@ -5885,6 +6038,23 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
                                     if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
                                         update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=be_sl, pair=l_pair)
+                            _ts_hrs_cfg = float(cfg.get("box_time_stop_hours", DEFAULT_BOX_TIME_STOP_HOURS) or 0.0)
+                            if (
+                                _ts_hrs_cfg > 0.0
+                                and str(lock.get("strategy_id") or "box_theory") == "box_theory"
+                                and not lock.get("tp1_80pct_be_ratcheted")
+                                and l_ts > 0
+                                and (time.time() - l_ts) >= (_ts_hrs_cfg * 3600.0)
+                            ):
+                                if is_live_ex:
+                                    if matched_live_pos and matched_live_pos.get("id"):
+                                        exit_coindcx_position(matched_live_pos["id"], pair=l_pair)
+                                    cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
+                                else:
+                                    _log_paper_close(px, f"{_ts_hrs_cfg:g}h Stagnant Box Time-Stop")
+                                clear_autotrade_active_lock(l_pair, sync_sheet=not is_live_ex)
+                                closed_notes.append(f"{l_pair} closed ({_ts_hrs_cfg:g}h Stagnant Box Time-Stop)")
+                                continue
 
                 managed_locks[l_pair] = lock
             except Exception:
@@ -6240,6 +6410,51 @@ def execute_autotrade_two_entry_signal(
 
     direction = str(sig.get("signal") or sig.get("direction", "LONG")).upper()
     norm_dir = "LONG" if direction in ("LONG", "BUY") else "SHORT"
+    sig_strat_id_pre = str(sig.get("strategy_id") or "box_theory")
+    allow_mode_override_pre = bool(sig.get("manual_override", False))
+
+    if not allow_mode_override_pre:
+        # P1-1: Correlated Same-Direction Cap (max 2 simultaneous same-direction positions/orders)
+        same_dir_pairs: list[str] = []
+        for _lp in (live_ex_pos or []):
+            if not isinstance(_lp, dict) or not _lp.get("pair"):
+                continue
+            _lp_dir_raw = str(_lp.get("direction") or "").upper()
+            _lp_ap = float(_lp.get("active_pos", 0.0) or 0.0)
+            _lp_dir = _lp_dir_raw if _lp_dir_raw in ("LONG", "SHORT") else ("LONG" if _lp_ap > 0 else ("SHORT" if _lp_ap < 0 else ""))
+            if _lp_dir == norm_dir and str(_lp["pair"]) not in same_dir_pairs:
+                same_dir_pairs.append(str(_lp["pair"]))
+        for _eo in (open_entry_orders or []):
+            if not isinstance(_eo, dict) or not _eo.get("pair"):
+                continue
+            _eo_dir = "LONG" if str(_eo.get("side") or "").upper() in ("BUY", "LONG") else "SHORT"
+            if _eo_dir == norm_dir and str(_eo["pair"]) not in same_dir_pairs:
+                same_dir_pairs.append(str(_eo["pair"]))
+        for _lkp, _lkv in _get_active_locks_map(cfg).items():
+            if bool(_lkv.get("is_live_exchange")) == (not staging_paper_only):
+                if (_now_chk - float(_lkv.get("opened_ts", 0.0) or 0.0)) < ENTRY1_LIMIT_EXPIRY_SEC or (not bool(_lkv.get("entry1_pending"))):
+                    _lk_dir = str(_lkv.get("direction") or "").upper()
+                    if _lk_dir in ("LONG", "BUY", "SHORT", "SELL"):
+                        _lk_norm = "LONG" if _lk_dir in ("LONG", "BUY") else "SHORT"
+                        if _lk_norm == norm_dir and str(_lkp) not in same_dir_pairs:
+                            same_dir_pairs.append(str(_lkp))
+        if len(same_dir_pairs) >= MAX_SAME_DIRECTION_TRADES:
+            return False, (
+                f"Same-Direction Risk Guard ({len(same_dir_pairs)}/{MAX_SAME_DIRECTION_TRADES} {norm_dir} trades active: "
+                f"{', '.join(same_dir_pairs[:MAX_SAME_DIRECTION_TRADES])}): Blocking correlated {norm_dir} on {pair}."
+            ), {"same_direction_pairs": same_dir_pairs, "direction": norm_dir}
+
+        # P1-2: Pre-UTC-Rollover Box Blackout (04:00-06:30 IST / 22:30-01:00 UTC)
+        if sig_strat_id_pre == "box_theory" and is_in_box_rollover_blackout():
+            return False, (
+                f"Box Rollover Blackout Guard (04:00–06:30 IST / 22:30–01:00 UTC): "
+                f"Skipping fresh Box {norm_dir} on {pair} during daily candle reset window."
+            ), {"strategy_id": sig_strat_id_pre, "rollover_blackout": True}
+
+        # P0-2: Real-Time BTC Leader Impulse Veto on counter-impulse altcoin Box fades
+        _btc_veto, _btc_veto_msg = check_btc_impulse_veto(pair, norm_dir, sig_strat_id_pre)
+        if _btc_veto:
+            return False, _btc_veto_msg, {"btc_impulse_veto": True, "direction": norm_dir}
 
     # Hard Daily 50 & 200 EMA Bias Guard before placing any AutoTrade order
     # Always verify against fresh compute_market_bias(pair) if sig_levels is missing or to prevent stale signals
@@ -6393,6 +6608,47 @@ def execute_autotrade_two_entry_signal(
                 f"Price Drift Guard: Live Maker Limit ${entry1_px} is within {_sl_gap_pct * 100.0:.2f}% of Stop Loss ${sl_px} "
                 f"(< 0.35% minimum buffer). Aborting {pair} to prevent instant stop-out."
             ), {"entry1_px": entry1_px, "sl_px": sl_px}
+
+    # P2-1: Box TP1 R:R Floor (>= 0.75) to reject severely inverted Box sweeps (e.g. AVAX 0.53 / DOGE 0.65)
+    if (not allow_mode_override) and sig_strat_id == "box_theory" and entry1_px > 0 and sl_px > 0 and tp1_px > 0:
+        _sl_d = abs(sl_px - entry1_px)
+        _tp1_d = abs(tp1_px - entry1_px)
+        _tp1_rr = (_tp1_d / _sl_d) if _sl_d > 0 else 0.0
+        _min_rr = float(cfg.get("box_min_tp1_rr", BOX_MIN_TP1_RR) or BOX_MIN_TP1_RR)
+        if _min_rr > 0 and _tp1_rr < _min_rr:
+            return False, (
+                f"Inverted Box R:R Guard: TP1 R:R {_tp1_rr:.2f} < {_min_rr:.2f} "
+                f"(Entry ${entry1_px}, TP1 ${tp1_px}, SL ${sl_px}). Skipping poor-payoff sweep on {pair}."
+            ), {"tp1_rr": round(_tp1_rr, 2), "min_rr": _min_rr}
+
+    # P0-1: Fixed Fractional Risk Sizing (1.5% wallet equity risk per trade, capped at slot max margin)
+    _fixed_risk_on = (not allow_mode_override) and (not honor_custom_margin) and bool(cfg.get("fixed_risk_sizing_enabled", True))
+    if _fixed_risk_on and entry1_px > 0 and sl_px > 0:
+        _risk_pct = float(cfg.get("fixed_risk_pct", DEFAULT_FIXED_RISK_PCT) or DEFAULT_FIXED_RISK_PCT)
+        _w_ref = 0.0
+        if isinstance(_wallet_now, dict) and (_wallet_now.get("is_live_api") or _wallet_now.get("is_paper_wallet")):
+            _w_ref = float(_wallet_now.get("total_inr", 0.0) or 0.0)
+        if _w_ref <= 0:
+            _w_ref = float(cfg.get("paper_wallet_inr", 0.0) or 0.0) if staging_paper_only else float(cfg.get("wallet_balance_inr", 0.0) or 0.0)
+        if _w_ref <= 0:
+            _w_ref = float(margin_inr) * max(1, max_slots)
+        _risk_m, _risk_note = compute_risk_based_margin_inr(
+            wallet_inr=_w_ref,
+            entry_px=entry1_px,
+            sl_px=sl_px,
+            leverage=lev,
+            risk_pct=_risk_pct,
+            max_slot_margin_inr=margin_inr,
+        )
+        if _risk_m <= 0:
+            return False, _risk_note, {"entry1_px": entry1_px, "sl_px": sl_px}
+        if _enforce_free_margin:
+            _avail_chk = float((_wallet_now or {}).get("available_inr", _w_ref) or 0.0)
+            if _risk_m >= 2500.0 and (_avail_chk * 0.98) < (_risk_m * 0.90):
+                return False, (
+                    f"Insufficient Free Margin Guard: Free margin ₹{_avail_chk:,.2f} < 90% of risk-sized margin ₹{_risk_m:,.2f}."
+                ), {"wallet": _wallet_now, "risk_margin_inr": _risk_m}
+        margin_inr = _risk_m
 
     tranche_margin_inr = (margin_inr * 0.5) if has_second_entry else margin_inr
     tranche_notional_usd = (tranche_margin_inr * lev) / u_inr
@@ -6586,16 +6842,22 @@ def run_portfolio_single_slot_backtest(
     max_concurrent_trades: int = MAX_CONCURRENT_TRADES,
     daily_loss_stop_pct: float = None,
     enforce_free_margin_guard: bool = True,
+    use_fixed_risk_sizing: bool = True,
+    fixed_risk_pct: float = DEFAULT_FIXED_RISK_PCT,
+    enforce_btc_impulse_veto: bool = True,
+    enforce_same_dir_guard: bool = True,
+    enforce_rollover_blackout: bool = True,
+    enforce_box_time_stop: bool = False,
+    min_box_tp1_rr: float = BOX_MIN_TP1_RR,
 ) -> dict:
     """
     Simulates the exact Main Live Portfolio Engine across the High-Volatility Futures Universe
-    with full Main-Parity Guards (used on `Experiment` & `🧪 Backtest`):
-      - Scans all pairs in `pairs` (defaults to HIGH_VOL_FUTURES_UNIVERSE).
-      - Enforces Max Concurrent Portfolio Slots (default 3) & 1 active trade per coin.
-      - Enforces Max 2 Concurrent 15m 50/200 EMA Slots + 4h same-zone re-entry lock.
-      - Enforces IST Daily Loss Stop / SL Threshold (default 5.0% of IST day-start wallet equity).
-      - Enforces Main's <90% Free-Margin Anti-Crumb Guard against running wallet equity.
-      - Returns full Guard Telemetry (`guards_audit`) and chronological `equity_curve`.
+    with full Main-Parity & Arm E SL-Prevention Guards:
+      - Enforces Max Concurrent Portfolio Slots (default 3) & Max 2 Same-Direction Trades.
+      - Enforces 1.5% Fixed Fractional Risk Sizing (scaled dynamically by SL distance & wallet equity).
+      - Enforces Real-Time BTC 1H/4H Impulse Veto, 04:00-06:30 IST Box Rollover Blackout,
+        and Box TP1 >= 0.75 R:R Floor (optional `enforce_box_time_stop=False` after A/B testing).
+      - Enforces IST Daily Loss Stop / SL Threshold & <90% Free-Margin Anti-Crumb Guard.
     """
     import strategies as _strategies
     eff_wallet_inr = float(wallet_inr) if (wallet_inr and wallet_inr > 0) else (margin_inr / TRADE_ALLOCATION_FRACTION)
@@ -6608,6 +6870,7 @@ def run_portfolio_single_slot_backtest(
     universe = list(pairs or HIGH_VOL_FUTURES_UNIVERSE)
     if strategy_id == "box_plus_ema50_200_regime":
         build_historical_regime_map(pairs=universe, duration_days=duration_days)
+    ts_bars = int(BOX_TIME_STOP_HOURS * 4) if enforce_box_time_stop else 0
     all_candidates = []
     standalone_rows = []
     for rank, p in enumerate(universe):
@@ -6615,6 +6878,7 @@ def run_portfolio_single_slot_backtest(
             pair=p, duration_days=duration_days, interval="15m",
             margin_inr=margin_inr, leverage=leverage, usd_inr=usd_inr,
             strategy_id=strategy_id, wallet_inr=eff_wallet_inr, exit_mode=exit_mode,
+            box_time_stop_bars=ts_bars,
         )
         st_tot = int(res.get("total_trades", 0) or 0)
         st_wins = int(res.get("win_count", 0) or 0)
@@ -6658,6 +6922,14 @@ def run_portfolio_single_slot_backtest(
         "blocked_by_ema_cap": 0,
         "blocked_by_free_margin": 0,
         "blocked_by_4h_zone_lock": 0,
+        "blocked_by_btc_impulse": 0,
+        "blocked_by_same_dir": 0,
+        "blocked_by_rollover_blackout": 0,
+        "blocked_by_min_rr": 0,
+        "blocked_by_risk_floor": 0,
+        "time_stop_exits": 0,
+        "use_fixed_risk_sizing": bool(use_fixed_risk_sizing),
+        "fixed_risk_pct": float(fixed_risk_pct),
     }
     if not all_candidates:
         return {
@@ -6694,6 +6966,28 @@ def run_portfolio_single_slot_backtest(
     blocked_ema = 0
     blocked_margin = 0
     blocked_zone = 0
+    blocked_btc = 0
+    blocked_same_dir = 0
+    blocked_rollover = 0
+    blocked_min_rr = 0
+    blocked_risk_floor = 0
+
+    # Causal BTC 15m impulse lookup for altcoin Box fades (`entry_ts` -> (u1, d1, c4))
+    btc_impulse_by_ts: dict[int, tuple[float, float, float]] = {}
+    if enforce_btc_impulse_veto and any(str(c.get("pair", "")) != "B-BTC_USDT" and c.get("entry_ts") for c in all_candidates):
+        try:
+            df_btc_15 = fetch_historical_candles_paginated("B-BTC_USDT", "15m", duration_days=duration_days + 5)
+            if df_btc_15 is not None and len(df_btc_15) >= 16:
+                bts = df_btc_15["timestamp"].astype("int64").to_list()
+                bop = df_btc_15["open"].astype(float).to_list()
+                bcl = df_btc_15["close"].astype(float).to_list()
+                for k_i in range(15, len(bts)):
+                    c1_a = ((bcl[k_i] - bop[k_i - 3]) / bop[k_i - 3] * 100.0) if bop[k_i - 3] > 0 else 0.0
+                    c1_b = ((bcl[k_i - 4] - bop[k_i - 7]) / bop[k_i - 7] * 100.0) if bop[k_i - 7] > 0 else 0.0
+                    c4 = ((bcl[k_i] - bop[k_i - 15]) / bop[k_i - 15] * 100.0) if bop[k_i - 15] > 0 else 0.0
+                    btc_impulse_by_ts[int(bts[k_i])] = (max(c1_a, c1_b), min(c1_a, c1_b), c4)
+        except Exception:
+            btc_impulse_by_ts = {}
 
     def _settle_closed_trades(up_to_time: str):
         nonlocal active_open_trades, current_wallet_inr, peak_wallet_inr, max_drawdown_pct
@@ -6755,34 +7049,102 @@ def run_portfolio_single_slot_backtest(
         if len(active_open_trades) >= max_slots:
             blocked_slot += 1
             continue
+
+        tr_pair = str(tr["pair"])
+        tr_dir = str(tr.get("direction", "")).upper()
+        is_ema_tr = "50/200 EMA" in str(tr.get("strategy", ""))
+        is_box_tr = ("Box" in str(tr.get("strategy", ""))) or ((not is_ema_tr) and ("Strategy 1" in str(tr.get("strategy", "")) or str(strategy_id) == "box_theory"))
+
+        # P1-1: Correlated Same-Direction Cap (max 2 same-dir trades open)
+        if enforce_same_dir_guard and tr_dir in ("LONG", "SHORT"):
+            same_dir_open = sum(1 for t in active_open_trades if str(t.get("direction", "")).upper() == tr_dir)
+            if same_dir_open >= MAX_SAME_DIRECTION_TRADES:
+                blocked_same_dir += 1
+                continue
+
+        # P1-2: Box Pre-UTC-Rollover Blackout (04:00-06:30 IST / 22:30-01:00 UTC)
+        if enforce_rollover_blackout and is_box_tr and len(ent_t) >= 16:
+            _hm_str = ent_t[11:16]
+            if "04:00" <= _hm_str < "06:30":
+                blocked_rollover += 1
+                continue
+
+        # P0-2: Historical Causal BTC 1H/4H Impulse Veto on counter-impulse altcoin Box fades
+        if enforce_btc_impulse_veto and btc_impulse_by_ts and is_box_tr and tr_pair != "B-BTC_USDT":
+            _ets = tr.get("entry_ts")
+            if _ets is not None and not pd.isna(_ets):
+                _imp = btc_impulse_by_ts.get(int(_ets))
+                if _imp is not None:
+                    _u1, _d1, _c4 = _imp
+                    if tr_dir == "SHORT" and (_u1 >= BTC_IMPULSE_1H_PCT or _c4 >= BTC_IMPULSE_4H_PCT):
+                        blocked_btc += 1
+                        continue
+                    if tr_dir == "LONG" and (_d1 <= -BTC_IMPULSE_1H_PCT or _c4 <= -BTC_IMPULSE_4H_PCT):
+                        blocked_btc += 1
+                        continue
+
+        # P2-1: Box TP1 R:R Floor (>= 0.75)
+        ent_px_bt = float(tr.get("entry_price", 0.0) or 0.0)
+        init_sl_bt = float(tr.get("initial_stop_loss", tr.get("stop_loss", 0.0)) or 0.0)
+        tp1_px_bt = float(tr.get("target_tp", 0.0) or 0.0)
+        if min_box_tp1_rr > 0 and is_box_tr and ent_px_bt > 0 and init_sl_bt > 0 and tp1_px_bt > 0:
+            _sl_d_bt = abs(init_sl_bt - ent_px_bt)
+            _tp1_d_bt = abs(tp1_px_bt - ent_px_bt)
+            if _sl_d_bt > 0 and (_tp1_d_bt / _sl_d_bt) < float(min_box_tp1_rr):
+                blocked_min_rr += 1
+                continue
+
+        # Compute fixed-risk trade margin (or fixed slot margin) before free-margin & slot commit
+        eff_trade_margin = float(margin_inr)
+        if use_fixed_risk_sizing and ent_px_bt > 0 and init_sl_bt > 0 and current_wallet_inr > 0:
+            slot_cap_bt = max(float(margin_inr), round(current_wallet_inr / max(1, max_slots), 2)) if float(wallet_inr or 0.0) > 0 else float(margin_inr)
+            slot_cap_bt = min(float(margin_inr), slot_cap_bt) if float(margin_inr) > 0 else slot_cap_bt
+            _rm, _ = compute_risk_based_margin_inr(
+                wallet_inr=current_wallet_inr,
+                entry_px=ent_px_bt,
+                sl_px=init_sl_bt,
+                leverage=leverage,
+                risk_pct=fixed_risk_pct,
+                max_slot_margin_inr=slot_cap_bt,
+            )
+            if _rm <= 0:
+                blocked_risk_floor += 1
+                continue
+            eff_trade_margin = _rm
+
         # Main-Parity <90% Free-Margin Anti-Crumb Guard against running wallet equity
-        if enforce_free_margin_guard and margin_inr >= 2500.0:
+        if enforce_free_margin_guard and eff_trade_margin >= 2500.0:
             locked_m = sum(float(t.get("_bt_margin_inr", margin_inr) or margin_inr) for t in active_open_trades)
             avail_m = max(0.0, current_wallet_inr - locked_m)
-            if (avail_m * 0.98) < (margin_inr * 0.90):
+            if (avail_m * 0.98) < (eff_trade_margin * 0.90):
                 blocked_margin += 1
                 continue
-        is_ema_tr = "50/200 EMA" in str(tr.get("strategy", ""))
         if is_ema_tr:
             open_ema_bt = sum(1 for t in active_open_trades if "50/200 EMA" in str(t.get("strategy", "")))
             if open_ema_bt >= MAX_EMA_CONCURRENT_TRADES:
                 blocked_ema += 1
                 continue
-            prev_z = last_ema_zone_by_pair.get(str(tr["pair"]))
+            prev_z = last_ema_zone_by_pair.get(tr_pair)
             cur_ep = float(tr.get("entry_price", 0.0) or 0.0)
             cur_dt = pd.to_datetime(ent_t)
             if prev_z and cur_ep > 0:
                 prev_dt, prev_dir, prev_ep, prev_win = prev_z
                 zone_lock_sec = 3600 if prev_win else (4 * 3600)
                 if (
-                    prev_dir == str(tr.get("direction", ""))
+                    prev_dir == tr_dir
                     and (cur_dt - prev_dt).total_seconds() < zone_lock_sec
                     and abs(cur_ep - prev_ep) / cur_ep < 0.008
                 ):
                     blocked_zone += 1
                     continue
         tr_dict = tr.to_dict()
-        tr_dict["_bt_margin_inr"] = float(margin_inr)
+        if margin_inr > 0 and eff_trade_margin != float(margin_inr):
+            _scale = eff_trade_margin / float(margin_inr)
+            tr_dict["net_pnl_inr"] = round(float(tr_dict.get("net_pnl_inr", 0.0) or 0.0) * _scale, 2)
+            tr_dict["gross_pnl_inr"] = round(float(tr_dict.get("gross_pnl_inr", 0.0) or 0.0) * _scale, 2)
+            tr_dict["fees_inr"] = round(float(tr_dict.get("fees_inr", 0.0) or 0.0) * _scale, 2)
+            tr_dict["quantity"] = round(float(tr_dict.get("quantity", 0.0) or 0.0) * _scale, 6)
+        tr_dict["_bt_margin_inr"] = float(eff_trade_margin)
         if is_ema_tr:
             last_ema_zone_by_pair[str(tr["pair"])] = (
                 pd.to_datetime(ent_t),
@@ -6798,6 +7160,7 @@ def run_portfolio_single_slot_backtest(
     _settle_closed_trades("9999-12-31 23:59:59")
 
     wallet_roi_pct = round(((current_wallet_inr - eff_wallet_inr) / eff_wallet_inr) * 100.0, 2) if eff_wallet_inr > 0 else 0.0
+    time_stop_exits = sum(1 for t in accepted if "Time-Stop" in str(t.get("exit_reason", "")))
     guards_audit = {
         "starting_wallet_inr": round(eff_wallet_inr, 2),
         "ending_wallet_inr": round(current_wallet_inr, 2),
@@ -6812,6 +7175,14 @@ def run_portfolio_single_slot_backtest(
         "blocked_by_ema_cap": blocked_ema,
         "blocked_by_free_margin": blocked_margin,
         "blocked_by_4h_zone_lock": blocked_zone,
+        "blocked_by_btc_impulse": blocked_btc,
+        "blocked_by_same_dir": blocked_same_dir,
+        "blocked_by_rollover_blackout": blocked_rollover,
+        "blocked_by_min_rr": blocked_min_rr,
+        "blocked_by_risk_floor": blocked_risk_floor,
+        "time_stop_exits": time_stop_exits,
+        "use_fixed_risk_sizing": bool(use_fixed_risk_sizing),
+        "fixed_risk_pct": float(fixed_risk_pct),
     }
 
     if not accepted:
