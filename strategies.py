@@ -126,6 +126,31 @@ def _closed_5m(pair: str, limit: int) -> pd.DataFrame:
     return closed.iloc[-limit:].reset_index(drop=True) if len(closed) > limit else closed
 
 
+def _closed_4h(pair: str, limit: int = 240) -> pd.DataFrame:
+    """Fetches strictly closed 4H candles for Option A (Regime 4H Master)."""
+    fetch_limit = max(int(limit) + 5, 220)
+    df = eng.fetch_coindcx_candles(pair=pair, interval="4h", limit=fetch_limit, sync_live_price=False)
+    if df is None or df.empty:
+        return pd.DataFrame()
+    df = df.sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
+    now_ms = int(time.time() * 1000)
+    closed = df[df["timestamp"].astype("int64") + 14_400_000 <= now_ms].reset_index(drop=True)
+    if closed.empty and len(df) > 1:
+        closed = df.iloc[:-1].reset_index(drop=True)
+    if not closed.empty:
+        c = closed["close"].astype(float)
+        h = closed["high"].astype(float)
+        l = closed["low"].astype(float)
+        pc = c.shift(1).fillna(c)
+        tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+        closed["EMA9"] = c.ewm(span=9, adjust=False).mean()
+        closed["EMA20"] = c.ewm(span=20, adjust=False).mean()
+        closed["EMA21"] = c.ewm(span=21, adjust=False).mean()
+        closed["EMA50"] = c.ewm(span=50, adjust=False).mean()
+        closed["ATR14"] = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    return closed.iloc[-limit:].reset_index(drop=True) if len(closed) > limit else closed
+
+
 def classify_daily_ema_bias(close_val: float, ema50_val: float, ema200_val: float) -> str:
     """
     Strict Daily Trend Bias Rule:
@@ -3171,14 +3196,271 @@ class BoxPlusEma50200Strategy(Strategy):
         return self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
 
 
+# ----------------------------------------------------------------------------------------------
+# Strategy 6 (Option A — BP8): Regime 4H Master (4H 20/50 EMA Cross + Regime-Gated 4H 9 EMA/Wk-VWAP)
+# ----------------------------------------------------------------------------------------------
+def _compute_4h_master_signals_df(df_4h: pd.DataFrame) -> pd.DataFrame:
+    """Computes causal 4H EMA 9/20/21/50, ATR14, and Monday 00:00 UTC Weekly VWAP ±0.5σ on closed 4H bars."""
+    d = df_4h.copy().sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
+    c = d["close"].astype(float)
+    h = d["high"].astype(float)
+    l = d["low"].astype(float)
+    pc = c.shift(1).fillna(c)
+    tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
+    d["EMA9"] = c.ewm(span=9, adjust=False).mean()
+    d["EMA20"] = c.ewm(span=20, adjust=False).mean()
+    d["EMA21"] = c.ewm(span=21, adjust=False).mean()
+    d["EMA50"] = c.ewm(span=50, adjust=False).mean()
+    d["ATR14"] = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    vw, std, bsr = _compute_weekly_vwap_and_std(d)
+    d["VWAP_W"] = vw
+    d["VWAP_U05"] = vw + 0.50 * std
+    d["VWAP_L05"] = vw - 0.50 * std
+    d["VWAP_BSR"] = bsr
+    return d
+
+
+def evaluate_4h_master_bar(d4: pd.DataFrame, idx: int, regime: str = "RANGING_CHOP") -> dict | None:
+    """
+    Evaluates closed 4H bar `idx` under Option A (BP8 — Regime 4H Master):
+      - Priority 1: 4H 20/50 EMA Crossover (LONG & SHORT in ALL 3 Regimes; SL = 2.5x ATR14).
+      - Priority 2: 4H 9 EMA + Weekly VWAP ±0.5σ Breakout:
+          * LONG: ONLY in STRONG_UPTREND / STRONG_DOWNTREND (paused in RANGING_CHOP!).
+          * SHORT: Active in ALL 3 Regimes.
+          * SL = 2.0x ATR14.
+      - TP1 = 1.5R (arms breakeven + 2.5x ATR14 4H Chandelier trail); TP2 = 4.0R ceiling.
+    """
+    if d4 is None or d4.empty or idx < 52 or idx >= len(d4):
+        return None
+    cur = d4.iloc[idx]
+    prev = d4.iloc[idx - 1]
+    ep = float(cur["close"])
+    atr = float(cur["ATR14"])
+    if ep <= 0 or atr <= 0:
+        return None
+
+    e20, pe20 = float(cur["EMA20"]), float(prev["EMA20"])
+    e50, pe50 = float(cur["EMA50"]), float(prev["EMA50"])
+    e9 = float(cur["EMA9"])
+    vw, pvw = float(cur["VWAP_W"]), float(prev["VWAP_W"])
+    u05, pu05 = float(cur["VWAP_U05"]), float(prev["VWAP_U05"])
+    l05, pl05 = float(cur["VWAP_L05"]), float(prev["VWAP_L05"])
+    pc = float(prev["close"])
+    bsr = int(cur["VWAP_BSR"])
+    reg = str(regime or "RANGING_CHOP").upper()
+
+    sig_dir = None
+    sub_kind = None
+    atr_mult = 2.5
+    reason = ""
+
+    # Engine 1: 4H 20/50 EMA Crossover (L+S in all regimes)
+    if pe20 <= pe50 and e20 > e50:
+        sig_dir, sub_kind, atr_mult = "LONG", "4H_EMA20_50_CROSS", 2.5
+        reason = f"4H 20/50 EMA Bullish Cross (EMA20 ${e20:,.4f} > EMA50 ${e50:,.4f}) [{reg}]"
+    elif pe20 >= pe50 and e20 < e50:
+        sig_dir, sub_kind, atr_mult = "SHORT", "4H_EMA20_50_CROSS", 2.5
+        reason = f"4H 20/50 EMA Bearish Cross (EMA20 ${e20:,.4f} < EMA50 ${e50:,.4f}) [{reg}]"
+
+    # Engine 2: 4H 9 EMA + Weekly VWAP ±0.5σ Breakout (Chop pauses LONGs)
+    if sig_dir is None and bsr >= 2:
+        if reg != "RANGING_CHOP" and ep > u05 and pc <= pu05 and e9 > vw and vw >= pvw:
+            sig_dir, sub_kind, atr_mult = "LONG", "4H_WKVWAP_EMA9", 2.0
+            reason = f"4H Weekly VWAP +0.5σ Breakout LONG (Close > ${u05:,.4f}, EMA9 > VWAP ${vw:,.4f}) [{reg}]"
+        elif ep < l05 and pc >= pl05 and e9 < vw and vw <= pvw:
+            sig_dir, sub_kind, atr_mult = "SHORT", "4H_WKVWAP_EMA9", 2.0
+            reason = f"4H Weekly VWAP -0.5σ Breakdown SHORT (Close < ${l05:,.4f}, EMA9 < VWAP ${vw:,.4f}) [{reg}]"
+
+    if sig_dir is None:
+        return None
+
+    rdist = atr_mult * atr
+    sld = rdist / ep
+    if not (0.004 <= sld <= 0.15):
+        return None
+
+    if sig_dir == "LONG":
+        sl_px = ep - rdist
+        tp1_px = ep + 1.5 * rdist
+        tp2_px = ep + 4.0 * rdist
+    else:
+        sl_px = ep + rdist
+        tp1_px = ep - 1.5 * rdist
+        tp2_px = ep - 4.0 * rdist
+
+    return {
+        "direction": sig_dir,
+        "signal_kind": sub_kind,
+        "entry": ep,
+        "entry2_sweep": 0.0,
+        "stop": sl_px,
+        "tp1": tp1_px,
+        "tp2": tp2_px,
+        "tp1_label": "1.5R Profit-Trail Arm (BE + 2.5x 4H ATR)",
+        "tp2_label": "4.0R Ceiling / 4H Reverse Exit",
+        "reason": reason,
+        "strategy_tag": f"Regime 4H Master ({sub_kind})",
+        "atr_4h": atr,
+        "candle_ts": int(cur["timestamp"]),
+    }
+
+
+class Regime4hMasterStrategy(Strategy):
+    id = "regime_4h_master"
+    name = "Regime 4H Master (4H 20/50 EMA + 4H 9 EMA/Wk-VWAP)"
+    short = "4H Master (BP8)"
+    timeframe = "4H Closed Candles — Regime-Adaptive 20/50 EMA + Weekly VWAP"
+    description = (
+        "Option A (BP8) Regime 4H Master (15m-verified 3Y PF 1.25, +397% ROI after 18% GST): "
+        "Runs 4H 20/50 EMA Crossover (L+S in all regimes) + 4H 9 EMA / Weekly VWAP ±0.5σ Breakout "
+        "(L+S in Strong Trends, SHORT ONLY in Ranging/Chop). Uses 2.0x-2.5x 4H ATR SL, 1.5R profit trail, "
+        "and closed-4H reverse-cross / VWAP+EMA21 exits."
+    )
+    daily_warmup_days = 60
+    tp1_name, tp2_name = "1.5R Trail Activation", "4H Reverse-Cross / 2.5x ATR Trail (4R Ceiling)"
+    uses_live_price = True
+
+    def compute_levels(self, pair):
+        lv = eng.calculate_daily_box_levels(pair) or {}
+        d4 = _closed_4h(pair, limit=240)
+        if d4 is not None and not d4.empty and len(d4) >= 52:
+            d4 = _compute_4h_master_signals_df(d4)
+            last = d4.iloc[-1]
+            ep = float(last["close"])
+            prec = _price_precision(ep)
+            lv = {
+                **lv,
+                "EMA9_4H": round(float(last["EMA9"]), prec),
+                "EMA20_4H": round(float(last["EMA20"]), prec),
+                "EMA21_4H": round(float(last["EMA21"]), prec),
+                "EMA50_4H": round(float(last["EMA50"]), prec),
+                "ATR14_4H": round(float(last["ATR14"]), prec),
+                "VWAP_4H_W": round(float(last["VWAP_W"]), prec),
+                "VWAP_4H_U05": round(float(last["VWAP_U05"]), prec),
+                "VWAP_4H_L05": round(float(last["VWAP_L05"]), prec),
+            }
+        return lv
+
+    def evaluate_signal(
+        self,
+        pair,
+        levels=None,
+        margin_inr=100000,
+        leverage=DEFAULT_LEVERAGE,
+        usd_inr=85.0,
+        allow_box_flip: bool = False,
+    ):
+        levels = levels or self.compute_levels(pair)
+        d4 = _closed_4h(pair, limit=240)
+        if d4 is None or d4.empty or len(d4) < 55:
+            return {"signal": "NEUTRAL", "strategy_id": self.id, "strategy_name": self.name}
+        d4 = _compute_4h_master_signals_df(d4)
+        reg = str((eng.compute_market_regime() or {}).get("regime", "RANGING_CHOP"))
+        hit = evaluate_4h_master_bar(d4, len(d4) - 1, regime=reg)
+        if not hit:
+            return {"signal": "NEUTRAL", "strategy_id": self.id, "strategy_name": self.name, "levels": levels}
+
+        ep = eng.round_asset_price(hit["entry"], hit["entry"])
+        sl = eng.round_asset_price(hit["stop"], ep)
+        tp1 = eng.round_asset_price(hit["tp1"], ep)
+        tp2 = eng.round_asset_price(hit["tp2"], ep)
+        d_lbl = hit["direction"]
+        out = {
+            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "pair": pair,
+            "signal": d_lbl,
+            "signal_kind": hit["signal_kind"],
+            "trigger_zone": f"4H {hit['signal_kind']} ({reg})",
+            "trigger_reason": hit["reason"],
+            "setup": f"{'BUY (Long)' if d_lbl == 'LONG' else 'SELL (Short)'}: {hit['strategy_tag']}",
+            "entry": ep,
+            "entry2_sweep": 0.0,
+            "stop_loss": sl,
+            "tp1": tp1,
+            "tp2": tp2,
+            "candle_ts": hit["candle_ts"],
+            "levels": levels,
+            "atr_4h": hit["atr_4h"],
+            "strategy_id": self.id,
+            "strategy_name": self.name,
+        }
+        out.update(position_metrics(pair, ep, sl, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+        return self._stamp(out)
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        levels = levels or self.compute_levels(pair)
+        ep = float(live_price or (levels or {}).get("daily_close") or 0.0)
+        atr = float((levels or {}).get("ATR14_4H") or (ep * 0.015))
+        if ep <= 0 or atr <= 0:
+            return {"BUY": None, "SELL": None, "note": ""}
+        rd = max(min(2.5 * atr, ep * 0.15), ep * 0.004)
+        b_sl, b_t1, b_t2 = eng.round_asset_price(ep - rd, ep), eng.round_asset_price(ep + 1.5 * rd, ep), eng.round_asset_price(ep + 4.0 * rd, ep)
+        s_sl, s_t1, s_t2 = eng.round_asset_price(ep + rd, ep), eng.round_asset_price(ep - 1.5 * rd, ep), eng.round_asset_price(ep - 4.0 * rd, ep)
+        return {
+            "BUY": {"direction": "BUY", "entry": ep, "stop_loss": b_sl, "tp1": b_t1, "tp2": b_t2, **position_metrics(pair, ep, b_sl, b_t1, b_t2, margin_inr, leverage, usd_inr)},
+            "SELL": {"direction": "SELL", "entry": ep, "stop_loss": s_sl, "tp1": s_t1, "tp2": s_t2, **position_metrics(pair, ep, s_sl, s_t1, s_t2, margin_inr, leverage, usd_inr)},
+            "note": "Option A (BP8): 4H 20/50 EMA Cross + Regime-Gated 4H Weekly VWAP ±0.5σ",
+        }
+
+    def chart_lines(self, levels, plan=None):
+        return BoxTheorySweep().chart_lines(levels, plan)
+
+    def metric_badges(self, levels):
+        if not levels:
+            return []
+        badges = []
+        if levels.get("EMA20_4H") and levels.get("EMA50_4H"):
+            badges.append(("4H 20/50 EMA", f"${levels['EMA20_4H']} / ${levels['EMA50_4H']}"))
+        if levels.get("VWAP_4H_W"):
+            badges.append(("4H Weekly VWAP", f"${levels['VWAP_4H_W']}"))
+        return badges
+
+    def level_rows(self, levels, live_price):
+        return BoxTheorySweep().level_rows(levels, live_price)
+
+    def prepare_backtest(self, df, df_daily):
+        df_src = df.attrs.get("df_full_15m") if (hasattr(df, "attrs") and isinstance(df.attrs.get("df_full_15m"), pd.DataFrame)) else df
+        tmp = df_src.copy().sort_values("timestamp").drop_duplicates("timestamp").reset_index(drop=True)
+        tmp["h4_ts"] = (tmp["timestamp"].astype("int64") // 14_400_000) * 14_400_000
+        d4 = (
+            tmp.groupby("h4_ts", as_index=False, sort=True)
+            .agg(
+                open=("open", "first"),
+                high=("high", "max"),
+                low=("low", "min"),
+                close=("close", "last"),
+                volume=("volume", "sum"),
+                cnt=("close", "count"),
+            )
+            .rename(columns={"h4_ts": "timestamp"})
+        )
+        d4 = d4[d4["cnt"] >= 15].drop(columns=["cnt"]).reset_index(drop=True)
+        d4 = _compute_4h_master_signals_df(d4)
+        # Map 15m bar timestamp that completes a 4H candle (`h4_open + 13_500_000`) -> 4H row index
+        close_15m_to_idx4 = {int(ts_4h) + 13_500_000: int(i4) for i4, ts_4h in enumerate(d4["timestamp"].tolist())}
+        reg_map = dict(eng._PERSIST.get("backtest_regime_map") or {})
+        return {"d4": d4, "close_15m_to_idx4": close_15m_to_idx4, "regime_map": reg_map, "boxes": {}}
+
+    def backtest_has_context(self, candle, ctx):
+        return bool(ctx and ctx.get("d4") is not None and len(ctx["d4"]) >= 55)
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        i4 = (ctx.get("close_15m_to_idx4") or {}).get(int(candle["timestamp"]))
+        if i4 is None:
+            return None
+        reg = (ctx.get("regime_map") or {}).get(candle["date_str"], "RANGING_CHOP")
+        return evaluate_4h_master_bar(ctx["d4"], i4, regime=reg)
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
-    ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive AB-3 [Bull: EMA-L • Bear: Box-S+EMA-S • Chop: Box L+S] (Recommended)"),
+    ("regime_4h_master", "Option A (BP8): Regime 4H Master [4H 20/50 EMA + 4H Wk-VWAP, Chop Shorts] (Recommended)"),
+    ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive AB-3 [Bull: EMA-L • Bear: Box-S+EMA-S • Chop: Box L+S]"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),
     ("box_theory", "Box Theory Sweep Only (v27)"),
     ("ema50_200", "15m 50/200 EMA Pullback Only"),
 ]
-DEFAULT_AUTOTRADE_MODE = "box_plus_ema50_200_regime"
+DEFAULT_AUTOTRADE_MODE = "regime_4h_master"
 
 
 def resolve_autotrade_mode(mode: str | None) -> str:
@@ -3195,6 +3477,8 @@ def autotrade_mode_label(mode: str | None) -> str:
 def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
     """Ordered component strategies for live scanning under a given AutoTrade/Backtest mode."""
     m = resolve_autotrade_mode(mode)
+    if m == "regime_4h_master":
+        return ["regime_4h_master"]
     if m == "box_theory":
         return ["box_theory"]
     if m == "ema50_200":
@@ -3215,6 +3499,7 @@ def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
 # Registry
 # ----------------------------------------------------------------------------------------------
 STRATEGY_REGISTRY: dict[str, Strategy] = {
+    Regime4hMasterStrategy.id: Regime4hMasterStrategy(),
     BoxTheorySweep.id: BoxTheorySweep(),
     AtrReversal.id: AtrReversal(),
     Ema9RetestStrategy.id: Ema9RetestStrategy(),
@@ -3250,6 +3535,7 @@ def get_strategy(strategy_id: str | None) -> Strategy:
 
 def list_strategies() -> list[Strategy]:
     return [
+        STRATEGY_REGISTRY[Regime4hMasterStrategy.id],
         STRATEGY_REGISTRY[BoxTheorySweep.id],
         STRATEGY_REGISTRY[Ema50200PullbackStrategy.id],
         STRATEGY_REGISTRY[Ema9Vwap15mStrategy.id],

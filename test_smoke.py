@@ -256,6 +256,7 @@ def test_5_daily_bias_enforcement():
 
     with patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}), \
          patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+         patch.object(eng, "get_autotrade_config", return_value={"autotrade_strategy_mode": "box_plus_ema50_200_regime", "fixed_risk_sizing_enabled": False}), \
          patch.object(eng, "compute_market_regime", return_value={"regime": "RANGING_CHOP", "label": "RANGING / CHOP", "median_2d_pct": 0.0}), \
          patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")):
         bear_levels = {**neutral_levels, "EMA50": 1.73, "EMA200": 1.72, "daily_close": 1.51, "trend_bias": "BEARISH"}
@@ -964,7 +965,7 @@ def test_10_strategy3_four_improvements_and_staging_paper_autotrade():
         )
 
     # Staging Paper-Only AutoTrade Guard: verify place_coindcx_futures_order is NEVER called on staging
-    with patch.object(eng, "is_staging_environment", return_value=True),          patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}),          patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]),          patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}),          patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")),          patch.object(eng, "place_coindcx_futures_order") as mock_live_order,          patch.object(eng, "save_autotrade_config", return_value={}),          patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
+    with patch.object(eng, "is_staging_environment", return_value=True),          patch.object(eng, "get_autotrade_config", return_value={"autotrade_strategy_mode": "box_plus_ema50_200_regime", "fixed_risk_sizing_enabled": False, "paper_wallet_inr": 60000.0}),          patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}),          patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]),          patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}),          patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")),          patch.object(eng, "place_coindcx_futures_order") as mock_live_order,          patch.object(eng, "save_autotrade_config", return_value={}),          patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
         ok_stg, msg_stg, meta_stg = eng.execute_autotrade_two_entry_signal(
             pair="B-AVAX_USDT",
             sig={
@@ -1095,6 +1096,7 @@ def test_10_strategy3_four_improvements_and_staging_paper_autotrade():
              patch.object(eng.time, "sleep", return_value=None), \
              patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({"autotrade_strategy_mode": "box_plus_ema50_200_regime"})
             with patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}):
                 ok_lim, msg_lim, meta_lim = eng.execute_autotrade_two_entry_signal(
                     pair="B-INJ_USDT",
@@ -1176,7 +1178,7 @@ def test_11_ema50_200_pullback_and_combo_modes():
     assert "box_plus_ema50_200_bear" in strat.STRATEGY_REGISTRY
     assert "box_plus_ema50_200_both" in strat.STRATEGY_REGISTRY
     assert any(s.id == "ema50_200" for s in strat.list_strategies())
-    assert strat.resolve_autotrade_mode(None) == "box_plus_ema50_200_regime"
+    assert strat.resolve_autotrade_mode(None) == "regime_4h_master"
     assert strat.autotrade_mode_strategy_ids("box_plus_ema50_200_bear") == ["box_theory", "ema50_200"]
 
     # 2. Bearish Daily Bias -> SHORT @ 15m 50/200 EMA Pullback with SL > 15m 200 EMA -> TP2 = RL
@@ -1884,6 +1886,7 @@ def test_17_paper_trading_journal_fixes():
              patch.object(sl, "log_trade_closed", side_effect=lambda d, **kw: closed_payloads.append(d) or True):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
             eng.save_autotrade_config({
+                "autotrade_strategy_mode": "box_plus_ema50_200_regime",
                 "paper_wallet_inr": 20000.0,
                 "paper_starting_wallet_inr": 20000.0,
                 "paper_realized_pnl_inr": 0.0,
@@ -2262,6 +2265,7 @@ def test_20_sl_prevention_suite_p0_p1_p2():
              patch.object(sl, "log_trade_closed", return_value=True):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
             eng.save_autotrade_config({
+                "autotrade_strategy_mode": "box_plus_ema50_200_regime",
                 "paper_wallet_inr": 20000.0,
                 "single_trade_margin_inr": 6666.67,
                 "user_custom_margin": False,
@@ -2478,6 +2482,144 @@ def test_21_backtest_box_day_utc_keying_no_lookahead():
     print("  -> PASS: Backtest 15m candles keyed to UTC box day (05:30 AM IST rollover, no forming-candle lookahead).")
 
 
+def test_22_regime_4h_master_option_a():
+    print("[22/22] Verifying Option A (BP8 — Regime 4H Master) signals, Chop-Long gate, 4H trail/reverse exits & execution...")
+    import tempfile
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as strat
+    import signal_monitor as sm
+
+    # 1. Registry, resolver & signal_monitor eligibility
+    assert "regime_4h_master" in strat.STRATEGY_REGISTRY
+    assert strat.DEFAULT_AUTOTRADE_MODE == "regime_4h_master"
+    assert strat.resolve_autotrade_mode(None) == "regime_4h_master"
+    assert strat.autotrade_mode_strategy_ids("regime_4h_master") == ["regime_4h_master"]
+    assert sm._autotrade_signal_eligible("regime_4h_master", "LONG", "regime_4h_master") is True
+    assert sm._autotrade_signal_eligible("regime_4h_master", "SHORT", "regime_4h_master") is True
+    assert sm._autotrade_signal_eligible("box_theory", "SHORT", "regime_4h_master") is False
+
+    # 2. Synthetic 4H bars: verify 4H 20/50 EMA crossover L+S in all regimes, and VWAP LONG blocked in RANGING_CHOP
+    base_ts = int(eng.datetime(2026, 11, 2, 0, 0, tzinfo=eng.timezone.utc).timestamp() * 1000)  # Monday 00:00 UTC
+    n = 60
+    rows = []
+    for i in range(n):
+        rows.append({
+            "timestamp": base_ts + i * 14_400_000,
+            "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000.0,
+        })
+    df_base = strat._compute_4h_master_signals_df(pd.DataFrame(rows))
+
+    # Case A: 4H 20/50 EMA Bullish Crossover fires in RANGING_CHOP with 2.5x ATR14 SL, 1.5R TP1, 4.0R TP2
+    d_ema = df_base.copy()
+    d_ema.loc[58, ["EMA20", "EMA50"]] = [99.5, 100.0]
+    d_ema.loc[59, ["EMA20", "EMA50", "close", "ATR14"]] = [100.5, 100.0, 102.0, 1.5]
+    sig_ema = strat.evaluate_4h_master_bar(d_ema, 59, regime="RANGING_CHOP")
+    assert sig_ema is not None and sig_ema["direction"] == "LONG" and sig_ema["signal_kind"] == "4H_EMA20_50_CROSS", sig_ema
+    assert abs(sig_ema["stop"] - (102.0 - 2.5 * 1.5)) < 1e-6
+    assert abs(sig_ema["tp1"] - (102.0 + 1.5 * 2.5 * 1.5)) < 1e-6
+    assert abs(sig_ema["tp2"] - (102.0 + 4.0 * 2.5 * 1.5)) < 1e-6
+
+    # Case B: 4H 9 EMA + Weekly VWAP +0.5σ Breakout LONG -> ALLOWED in STRONG_UPTREND & STRONG_DOWNTREND, BLOCKED in RANGING_CHOP
+    d_vw_l = df_base.copy()
+    d_vw_l.loc[58, ["EMA20", "EMA50", "close", "VWAP_W", "VWAP_U05", "VWAP_BSR"]] = [100.2, 100.0, 100.5, 100.0, 101.0, 4]
+    d_vw_l.loc[59, ["EMA20", "EMA50", "EMA9", "close", "VWAP_W", "VWAP_U05", "VWAP_BSR", "ATR14"]] = [100.4, 100.0, 101.5, 102.0, 100.4, 101.2, 5, 1.2]
+    assert strat.evaluate_4h_master_bar(d_vw_l, 59, regime="RANGING_CHOP") is None, "Chop VWAP LONG must be paused!"
+    sig_vw_up = strat.evaluate_4h_master_bar(d_vw_l, 59, regime="STRONG_UPTREND")
+    assert sig_vw_up is not None and sig_vw_up["direction"] == "LONG" and sig_vw_up["signal_kind"] == "4H_WKVWAP_EMA9", sig_vw_up
+    assert abs(sig_vw_up["stop"] - (102.0 - 2.0 * 1.2)) < 1e-6
+
+    # Case C: 4H 9 EMA + Weekly VWAP -0.5σ Breakdown SHORT -> ALLOWED in RANGING_CHOP
+    d_vw_s = df_base.copy()
+    d_vw_s.loc[58, ["EMA20", "EMA50", "close", "VWAP_W", "VWAP_L05", "VWAP_BSR"]] = [99.8, 100.0, 99.5, 100.0, 99.0, 4]
+    d_vw_s.loc[59, ["EMA20", "EMA50", "EMA9", "close", "VWAP_W", "VWAP_L05", "VWAP_BSR", "ATR14"]] = [99.6, 100.0, 98.5, 98.0, 99.6, 98.8, 5, 1.2]
+    sig_vw_ch = strat.evaluate_4h_master_bar(d_vw_s, 59, regime="RANGING_CHOP")
+    assert sig_vw_ch is not None and sig_vw_ch["direction"] == "SHORT" and sig_vw_ch["signal_kind"] == "4H_WKVWAP_EMA9", sig_vw_ch
+
+    # 3. _evaluate_smart_hybrid_runner_step for regime_4h_master: 1.5R Profit-Trail & Closed-4H Reverse Exit
+    now_s = time.time()
+    t0_ms = int((now_s - 65 * 14400) * 1000)
+    open_s = (t0_ms + 58 * 14_400_000) / 1000.0 + 10.0  # opened 10s after bar 57 closed (inside bar 58)
+    run_rows = []
+    for i in range(62):
+        p = 100.0 + (i * 0.2 if i >= 55 else 0.0)
+        run_rows.append({"timestamp": t0_ms + i * 14_400_000, "open": p, "high": p + 1.0, "low": p - 1.0, "close": p, "volume": 1000.0})
+    # Push post-entry peak well above 1.5R (tp1=105.0) while EMA20 > EMA50 stays bullish
+    run_rows[60]["high"] = 112.0
+    run_rows[60]["close"] = 111.0
+    run_rows[61]["high"] = 111.5
+    run_rows[61]["close"] = 110.5
+    df_trail = pd.DataFrame(run_rows)
+    with patch.object(eng, "fetch_coindcx_candles", return_value=df_trail):
+        should_ex, new_sl, _ = eng._evaluate_smart_hybrid_runner_step(
+            pair="B-SOL_USDT", is_long=True, entry_p=100.0, tp1_p=105.0, cur_sl=96.0,
+            opened_ts=open_s, strategy_id="regime_4h_master", signal_kind="4H_EMA20_50_CROSS",
+        )
+        assert not should_ex and new_sl >= 100.0 and new_sl < 110.5, f"Expected 4H profit trail >= entry 100, got {(should_ex, new_sl)}"
+
+    # Now simulate reverse crash on last closed 4H bar (close < EMA21 and close < VWAP_W)
+    rev_rows = [dict(r) for r in run_rows]
+    rev_rows[61]["open"] = 101.0
+    rev_rows[61]["high"] = 101.5
+    rev_rows[61]["low"] = 90.0
+    rev_rows[61]["close"] = 91.0
+    with patch.object(eng, "fetch_coindcx_candles", return_value=pd.DataFrame(rev_rows)):
+        should_ex_v, _, rev_rsn = eng._evaluate_smart_hybrid_runner_step(
+            pair="B-SOL_USDT", is_long=True, entry_p=100.0, tp1_p=105.0, cur_sl=96.0,
+            opened_ts=open_s, strategy_id="regime_4h_master", signal_kind="4H_WKVWAP_EMA9",
+        )
+        assert should_ex_v and "Weekly VWAP" in rev_rsn, f"Expected 4H VWAP+EMA21 reverse exit, got {(should_ex_v, rev_rsn)}"
+
+    # 4. execute_autotrade_two_entry_signal enforcement: rejects box_theory in Option A mode; executes regime_4h_master
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=True), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}), \
+             patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+             patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+             patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(True, "BTC 1H BEAR")), \
+             patch.object(eng, "fetch_live_ticker", return_value={"last_price": 102.0, "bid": 101.9, "ask": 102.1}), \
+             patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "autotrade_strategy_mode": "regime_4h_master",
+                "paper_wallet_inr": 300000.0,
+                "single_trade_margin_inr": 100000.0,
+                "user_custom_margin": False,
+                "fixed_risk_sizing_enabled": True,
+                "fixed_risk_pct": 1.5,
+            })
+            # Box Theory signal must be rejected by Option A Mode Guard while Option A mode is active
+            with patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")):
+                ok_box_blk, msg_box_blk, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-SOL_USDT",
+                    sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 102.0, "tp1": 100.0, "tp2": 97.0, "stop_loss": 103.5},
+                    single_trade_margin_inr=100000.0, leverage=10,
+                )
+            assert not ok_box_blk and "Option A (Regime 4H Master)" in msg_box_blk, (ok_box_blk, msg_box_blk)
+
+            # Option A LONG signal MUST execute even when Daily Bias is BEARISH & BTC 1H is BEAR (bidirectional 4H inflection!)
+            ok_opt_a, msg_opt_a, meta_opt_a = eng.execute_autotrade_two_entry_signal(
+                pair="B-SOL_USDT",
+                sig={
+                    "signal": "LONG", "strategy_id": "regime_4h_master", "signal_kind": "4H_EMA20_50_CROSS",
+                    "entry": 102.0, "entry2_sweep": 0.0, "stop_loss": 98.25, "tp1": 107.625, "tp2": 117.0,
+                },
+                single_trade_margin_inr=100000.0, leverage=10,
+            )
+            assert ok_opt_a, f"Expected Option A LONG execution success, got: {ok_opt_a} {msg_opt_a}"
+            lk_a = meta_opt_a["lock"]
+            assert lk_a["strategy_id"] == "regime_4h_master"
+            assert lk_a["signal_kind"] == "4H_EMA20_50_CROSS"
+            assert lk_a["tp1_order_id"] == "REGIME4H_FULL_RUNNER_SL_RATCHET"
+            # Verify 1.5% Fixed Risk sizing (~Rs.4,500 risk / 3.68% SL / 10x lev = ~Rs.12,200 margin)
+            assert 10000.0 <= float(lk_a["margin_inr"]) <= 14000.0, f"Unexpected risk-sized margin: {lk_a['margin_inr']}"
+
+    print("  -> PASS: Option A (BP8 — Regime 4H Master) signals, Chop-Long gate, 4H trail/reverse exits & risk-sized execution verified!")
+
+
 if __name__ == "__main__":
     # Deterministic default: unit tests must not depend on the LIVE universe regime (tests that need a
     # specific regime patch compute_market_regime locally, which overrides this default).
@@ -2507,6 +2649,7 @@ if __name__ == "__main__":
     test_19_ab3_regime_guards_and_manual_9ema_vwap_execution()
     test_20_sl_prevention_suite_p0_p1_p2()
     test_21_backtest_box_day_utc_keying_no_lookahead()
+    test_22_regime_4h_master_option_a()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

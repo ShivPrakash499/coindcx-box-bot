@@ -94,6 +94,8 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str)
         return False
     m = strat_registry.resolve_autotrade_mode(auto_mode)
     d = str(direction or "").upper()
+    if m == "regime_4h_master":
+        return strategy_id == "regime_4h_master"
     if m == "box_theory":
         return strategy_id == "box_theory"
     if m == "ema50_200":

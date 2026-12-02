@@ -3333,11 +3333,12 @@ def run_strategy_backtest(
                 "Strategy 3" in str(active_trade.get("strategy", ""))
                 or strategy_id == "ema9_retest"
             )
+            is_4h_master_active = (strategy_id == "regime_4h_master")
             use_full_s3_mode = (exit_mode == "strategy3_full") or (exit_mode == "smart_hybrid" and is_s3_active)
 
             # Trailing 15m Candle High/Low Stop Loss is used only in Strategy 3 full-runner mode;
             # Strategy 1 & 2 use Profit-Locked SL + Halfway-to-TP2 SL Ratchet + Fixed TP2 (no early runner choke).
-            if use_full_s3_mode and idx > active_trade["entry_idx"]:
+            if use_full_s3_mode and (not is_4h_master_active) and idx > active_trade["entry_idx"]:
                 prev_15m = df_records[idx - 1]
                 prev_15m_l = float(prev_15m["low"])
                 prev_15m_h = float(prev_15m["high"])
@@ -3382,117 +3383,210 @@ def run_strategy_backtest(
             has_e2 = float(active_trade.get("entry2_sweep", 0.0) or 0.0) > 0
             scale_tag = " [2-Entry Averaged]" if active_trade.get("entry2_filled") else (" [Entry 1]" if has_e2 else " [Single Entry]")
 
-            sub5_list = sub5_by_15m_ts.get((c_ts // 900000) * 900000) or [
-                {"open": c_open, "high": c_high, "low": c_low, "close": c_close, "EMA9": c_close}
-            ]
-
-            for s5 in sub5_list:
-                s5_open = float(s5.get("open", c_open))
-                s5_high = float(s5["high"])
-                s5_low = float(s5["low"])
-                s5_close = float(s5["close"])
-                s5_ema9 = float(s5.get("EMA9", s5_close))
-                s5_range = s5_high - s5_low
-
-                is_s3_trade = (
-                    "Strategy 3" in str(active_trade.get("strategy", ""))
-                    or strategy_id == "ema9_retest"
-                )
-                use_full_s3_runner = (exit_mode == "strategy3_full") or (exit_mode == "smart_hybrid" and is_s3_trade)
-                if use_full_s3_runner:
-                    # Variant 1: 100% of trade managed by Trailing 15m SL + Strategy 3 (20% ATR 30% Pullback / Confirmed 9 EMA Cross)
-                    if (pos_dir == "LONG" and s5_low <= sl_p) or (pos_dir == "SHORT" and s5_high >= sl_p):
-                        exit_triggered = True
-                        exit_price = sl_p
-                        r_lbl = (
-                            "20% ATR 30% Pullback SL"
-                            if active_trade.get("atr20_pb_armed")
-                            else ("Trailing 15m SL" if active_trade.get("tp1_hit") else "Catastrophe Stop Loss")
-                        )
-                        exit_reason = f"100% {r_lbl}{scale_tag}"
-                        break
-
-                    if not active_trade.get("tp1_hit", False):
-                        if (pos_dir == "LONG" and s5_high >= tp1_p) or (pos_dir == "SHORT" and s5_low <= tp1_p):
-                            active_trade["tp1_hit"] = True
-                            prev_c = df_records[idx - 1] if idx > 0 else candle
-                            new_sl = compute_tp1_profit_lock_sl(
-                                pair, pos_dir, entry_p, tp1_p,
-                                prev_candle_high=float(prev_c["high"]), prev_candle_low=float(prev_c["low"]),
-                            )
-                            if (pos_dir == "LONG" and new_sl > sl_p) or (pos_dir == "SHORT" and new_sl < sl_p):
-                                sl_p = new_sl
-                                active_trade["stop_loss"] = sl_p
-
-                    # Strategy 3 Rule A: >=20% Daily ATR 5m candle in our favour -> exit on 30% pullback
-                    if daily_atr > 0 and s5_range >= 0.20 * daily_atr:
-                        if pos_dir == "LONG" and s5_close > s5_open:
-                            pb_lvl = s5_high - 0.30 * s5_range
-                            if (s5_high - s5_close) >= 0.30 * s5_range and s5_close > entry_p:
-                                exit_triggered = True
-                                exit_price = max(s5_close, pb_lvl)
-                                exit_reason = f"100% Exit: 5m >=20% ATR 30% Pullback{scale_tag}"
-                                break
-                            if pb_lvl > sl_p:
-                                sl_p = pb_lvl
-                                active_trade["stop_loss"] = sl_p
-                                active_trade["atr20_pb_armed"] = True
-                        elif pos_dir == "SHORT" and s5_close < s5_open:
-                            pb_lvl = s5_low + 0.30 * s5_range
-                            if (s5_close - s5_low) >= 0.30 * s5_range and s5_close < entry_p:
-                                exit_triggered = True
-                                exit_price = min(s5_close, pb_lvl)
-                                exit_reason = f"100% Exit: 5m >=20% ATR 30% Pullback{scale_tag}"
-                                break
-                            if pb_lvl < sl_p:
-                                sl_p = pb_lvl
-                                active_trade["stop_loss"] = sl_p
-                                active_trade["atr20_pb_armed"] = True
-
-                    # Strategy 3 Rule B: Confirmed 5m 9 EMA cross (once price has reached TP1 profit zone)
-                    if active_trade.get("tp1_hit", False):
-                        if pos_dir == "LONG":
-                            if s5_close > s5_ema9 and s5_close >= tp1_p:
-                                active_trade["ema9_armed"] = True
-                                active_trade["wrong_ema9_streak"] = 0
-                            elif active_trade.get("ema9_armed", False) and s5_close < s5_ema9:
-                                active_trade["wrong_ema9_streak"] = int(active_trade.get("wrong_ema9_streak", 0)) + 1
-                                if active_trade["wrong_ema9_streak"] >= 2:
-                                    exit_triggered = True
-                                    exit_price = max(s5_close, sl_p)
-                                    exit_reason = f"100% Exit: Confirmed 5m 9 EMA Cross{scale_tag}"
-                                    break
-                        else:
-                            if s5_close < s5_ema9 and s5_close <= tp1_p:
-                                active_trade["ema9_armed"] = True
-                                active_trade["wrong_ema9_streak"] = 0
-                            elif active_trade.get("ema9_armed", False) and s5_close > s5_ema9:
-                                active_trade["wrong_ema9_streak"] = int(active_trade.get("wrong_ema9_streak", 0)) + 1
-                                if active_trade["wrong_ema9_streak"] >= 2:
-                                    exit_triggered = True
-                                    exit_price = min(s5_close, sl_p)
-                                    exit_reason = f"100% Exit: Confirmed 5m 9 EMA Cross{scale_tag}"
-                                    break
-
+            if is_4h_master_active:
+                # Option A (BP8) Exact 15m-Bar Full-Runner Replay:
+                # 1. Conservative SL-first check on each 15m bar
+                # 2. 1.5R (tp1_p) profit-trail activation + peak - 2.5x 4H ATR trail
+                # 3. 4.0R (tp2_p) ceiling exit
+                # 4. Closed 4H reverse exit (EMA20/50 cross back OR close across BOTH EMA21 & Weekly VWAP)
+                if (pos_dir == "LONG" and c_low <= sl_p) or (pos_dir == "SHORT" and c_high >= sl_p):
+                    exit_triggered = True
+                    exit_price = sl_p
+                    exit_reason = "100% 4H Trailing SL [Single Entry]" if active_trade.get("tp1_hit") else "100% 4H ATR Stop Loss [Single Entry]"
                 else:
-                    # Variant 2 (Default Structural Runner): Book 50% at TP1, lock runner SL in profit
-                    # (`compute_tp1_profit_lock_sl`), ratchet SL to TP1 halfway to TP2, and hold 50% runner for TP2
-                    # (5m 9 EMA Cross & 20% ATR early runner chokes removed).
-                    if not active_trade.get("tp1_hit", False):
+                    if pos_dir == "LONG":
+                        active_trade["peak_px"] = max(float(active_trade.get("peak_px", entry_p) or entry_p), c_high)
+                        if (not active_trade.get("tp1_hit", False)) and tp1_p > 0 and c_high >= tp1_p:
+                            active_trade["tp1_hit"] = True
+                            if entry_p > sl_p:
+                                sl_p = entry_p
+                                active_trade["stop_loss"] = sl_p
+                        if tp2_p > 0 and c_high >= tp2_p:
+                            exit_triggered = True
+                            exit_price = tp2_p
+                            active_trade["tp2_hit"] = True
+                            exit_reason = "100% 4H Master 4R Target Hit [Single Entry]"
+                    else:
+                        active_trade["peak_px"] = min(float(active_trade.get("peak_px", entry_p) or entry_p), c_low)
+                        if (not active_trade.get("tp1_hit", False)) and tp1_p > 0 and c_low <= tp1_p:
+                            active_trade["tp1_hit"] = True
+                            if entry_p < sl_p:
+                                sl_p = entry_p
+                                active_trade["stop_loss"] = sl_p
+                        if tp2_p > 0 and c_low <= tp2_p:
+                            exit_triggered = True
+                            exit_price = tp2_p
+                            active_trade["tp2_hit"] = True
+                            exit_reason = "100% 4H Master 4R Target Hit [Single Entry]"
+
+                    i4_chk = (strat_ctx.get("close_15m_to_idx4") or {}).get(int(c_ts))
+                    if (not exit_triggered) and i4_chk is not None:
+                        r4 = strat_ctx["d4"].iloc[i4_chk]
+                        if active_trade.get("tp1_hit", False):
+                            a4 = float(r4["ATR14"] or active_trade.get("atr_4h", 0.0) or 0.0)
+                            if a4 > 0:
+                                if pos_dir == "LONG":
+                                    tr_sl = max(entry_p, float(active_trade["peak_px"]) - 2.5 * a4)
+                                    if tr_sl > sl_p:
+                                        sl_p = tr_sl
+                                        active_trade["stop_loss"] = sl_p
+                                else:
+                                    tr_sl = min(entry_p, float(active_trade["peak_px"]) + 2.5 * a4)
+                                    if tr_sl < sl_p:
+                                        sl_p = tr_sl
+                                        active_trade["stop_loss"] = sl_p
+                        sk_4h = str(active_trade.get("signal_kind") or "")
+                        if sk_4h == "4H_WKVWAP_EMA9":
+                            rev_hit = (
+                                (pos_dir == "LONG" and float(r4["close"]) < float(r4["EMA21"]) and float(r4["close"]) < float(r4["VWAP_W"]))
+                                or (pos_dir == "SHORT" and float(r4["close"]) > float(r4["EMA21"]) and float(r4["close"]) > float(r4["VWAP_W"]))
+                            )
+                        else:
+                            rev_hit = (
+                                (pos_dir == "LONG" and float(r4["EMA20"]) < float(r4["EMA50"]))
+                                or (pos_dir == "SHORT" and float(r4["EMA20"]) > float(r4["EMA50"]))
+                            )
+                        if rev_hit:
+                            exit_triggered = True
+                            exit_price = c_close
+                            exit_reason = f"100% 4H Reverse Exit ({sk_4h or 'EMA20/50'}) [Single Entry]"
+            else:
+                sub5_list = sub5_by_15m_ts.get((c_ts // 900000) * 900000) or [
+                    {"open": c_open, "high": c_high, "low": c_low, "close": c_close, "EMA9": c_close}
+                ]
+
+                for s5 in sub5_list:
+                    s5_open = float(s5.get("open", c_open))
+                    s5_high = float(s5["high"])
+                    s5_low = float(s5["low"])
+                    s5_close = float(s5["close"])
+                    s5_ema9 = float(s5.get("EMA9", s5_close))
+                    s5_range = s5_high - s5_low
+
+                    is_s3_trade = (
+                        "Strategy 3" in str(active_trade.get("strategy", ""))
+                        or strategy_id == "ema9_retest"
+                    )
+                    use_full_s3_runner = (exit_mode == "strategy3_full") or (exit_mode == "smart_hybrid" and is_s3_trade)
+                    if use_full_s3_runner:
+                        # Variant 1: 100% of trade managed by Trailing 15m SL + Strategy 3 (20% ATR 30% Pullback / Confirmed 9 EMA Cross)
                         if (pos_dir == "LONG" and s5_low <= sl_p) or (pos_dir == "SHORT" and s5_high >= sl_p):
                             exit_triggered = True
                             exit_price = sl_p
-                            exit_reason = f"Catastrophe Stop Loss{scale_tag}"
-                            break
-                        if (pos_dir == "LONG" and s5_high >= tp1_p) or (pos_dir == "SHORT" and s5_low <= tp1_p):
-                            active_trade["tp1_hit"] = True
-                            prev_c = df_records[idx - 1] if idx > 0 else candle
-                            new_sl = compute_tp1_profit_lock_sl(
-                                pair, pos_dir, entry_p, tp1_p,
-                                prev_candle_high=float(prev_c["high"]), prev_candle_low=float(prev_c["low"]),
+                            r_lbl = (
+                                "20% ATR 30% Pullback SL"
+                                if active_trade.get("atr20_pb_armed")
+                                else ("Trailing 15m SL" if active_trade.get("tp1_hit") else "Catastrophe Stop Loss")
                             )
-                            sl_p = new_sl
-                            active_trade["stop_loss"] = sl_p
+                            exit_reason = f"100% {r_lbl}{scale_tag}"
+                            break
+
+                        if not active_trade.get("tp1_hit", False):
+                            if (pos_dir == "LONG" and s5_high >= tp1_p) or (pos_dir == "SHORT" and s5_low <= tp1_p):
+                                active_trade["tp1_hit"] = True
+                                prev_c = df_records[idx - 1] if idx > 0 else candle
+                                new_sl = compute_tp1_profit_lock_sl(
+                                    pair, pos_dir, entry_p, tp1_p,
+                                    prev_candle_high=float(prev_c["high"]), prev_candle_low=float(prev_c["low"]),
+                                )
+                                if (pos_dir == "LONG" and new_sl > sl_p) or (pos_dir == "SHORT" and new_sl < sl_p):
+                                    sl_p = new_sl
+                                    active_trade["stop_loss"] = sl_p
+
+                        # Strategy 3 Rule A: >=20% Daily ATR 5m candle in our favour -> exit on 30% pullback
+                        if daily_atr > 0 and s5_range >= 0.20 * daily_atr:
+                            if pos_dir == "LONG" and s5_close > s5_open:
+                                pb_lvl = s5_high - 0.30 * s5_range
+                                if (s5_high - s5_close) >= 0.30 * s5_range and s5_close > entry_p:
+                                    exit_triggered = True
+                                    exit_price = max(s5_close, pb_lvl)
+                                    exit_reason = f"100% Exit: 5m >=20% ATR 30% Pullback{scale_tag}"
+                                    break
+                                if pb_lvl > sl_p:
+                                    sl_p = pb_lvl
+                                    active_trade["stop_loss"] = sl_p
+                                    active_trade["atr20_pb_armed"] = True
+                            elif pos_dir == "SHORT" and s5_close < s5_open:
+                                pb_lvl = s5_low + 0.30 * s5_range
+                                if (s5_close - s5_low) >= 0.30 * s5_range and s5_close < entry_p:
+                                    exit_triggered = True
+                                    exit_price = min(s5_close, pb_lvl)
+                                    exit_reason = f"100% Exit: 5m >=20% ATR 30% Pullback{scale_tag}"
+                                    break
+                                if pb_lvl < sl_p:
+                                    sl_p = pb_lvl
+                                    active_trade["stop_loss"] = sl_p
+                                    active_trade["atr20_pb_armed"] = True
+
+                        # Strategy 3 Rule B: Confirmed 5m 9 EMA cross (once price has reached TP1 profit zone)
+                        if active_trade.get("tp1_hit", False):
+                            if pos_dir == "LONG":
+                                if s5_close > s5_ema9 and s5_close >= tp1_p:
+                                    active_trade["ema9_armed"] = True
+                                    active_trade["wrong_ema9_streak"] = 0
+                                elif active_trade.get("ema9_armed", False) and s5_close < s5_ema9:
+                                    active_trade["wrong_ema9_streak"] = int(active_trade.get("wrong_ema9_streak", 0)) + 1
+                                    if active_trade["wrong_ema9_streak"] >= 2:
+                                        exit_triggered = True
+                                        exit_price = max(s5_close, sl_p)
+                                        exit_reason = f"100% Exit: Confirmed 5m 9 EMA Cross{scale_tag}"
+                                        break
+                            else:
+                                if s5_close < s5_ema9 and s5_close <= tp1_p:
+                                    active_trade["ema9_armed"] = True
+                                    active_trade["wrong_ema9_streak"] = 0
+                                elif active_trade.get("ema9_armed", False) and s5_close > s5_ema9:
+                                    active_trade["wrong_ema9_streak"] = int(active_trade.get("wrong_ema9_streak", 0)) + 1
+                                    if active_trade["wrong_ema9_streak"] >= 2:
+                                        exit_triggered = True
+                                        exit_price = min(s5_close, sl_p)
+                                        exit_reason = f"100% Exit: Confirmed 5m 9 EMA Cross{scale_tag}"
+                                        break
+
+                    else:
+                        # Variant 2 (Default Structural Runner): Book 50% at TP1, lock runner SL in profit
+                        # (`compute_tp1_profit_lock_sl`), ratchet SL to TP1 halfway to TP2, and hold 50% runner for TP2
+                        # (5m 9 EMA Cross & 20% ATR early runner chokes removed).
+                        if not active_trade.get("tp1_hit", False):
+                            if (pos_dir == "LONG" and s5_low <= sl_p) or (pos_dir == "SHORT" and s5_high >= sl_p):
+                                exit_triggered = True
+                                exit_price = sl_p
+                                exit_reason = f"Catastrophe Stop Loss{scale_tag}"
+                                break
+                            if (pos_dir == "LONG" and s5_high >= tp1_p) or (pos_dir == "SHORT" and s5_low <= tp1_p):
+                                active_trade["tp1_hit"] = True
+                                prev_c = df_records[idx - 1] if idx > 0 else candle
+                                new_sl = compute_tp1_profit_lock_sl(
+                                    pair, pos_dir, entry_p, tp1_p,
+                                    prev_candle_high=float(prev_c["high"]), prev_candle_low=float(prev_c["low"]),
+                                )
+                                sl_p = new_sl
+                                active_trade["stop_loss"] = sl_p
+                                if (pos_dir == "LONG" and tp2_p > 0 and s5_high >= tp2_p) or (pos_dir == "SHORT" and tp2_p > 0 and s5_low <= tp2_p):
+                                    exit_triggered = True
+                                    exit_price = 0.5 * tp1_p + 0.5 * tp2_p
+                                    active_trade["tp2_hit"] = True
+                                    exit_reason = f"TP1 (50% Booked) + 50% TP2 Target Hit{scale_tag}"
+                                    break
+                                if tp2_p > 0:
+                                    half_tp2 = 0.5 * (tp1_p + tp2_p)
+                                    if pos_dir == "LONG" and s5_high >= half_tp2 and tp1_p > sl_p:
+                                        sl_p = tp1_p
+                                        active_trade["stop_loss"] = sl_p
+                                        active_trade["halfway_ratcheted"] = True
+                                    elif pos_dir == "SHORT" and s5_low <= half_tp2 and tp1_p < sl_p:
+                                        sl_p = tp1_p
+                                        active_trade["stop_loss"] = sl_p
+                                        active_trade["halfway_ratcheted"] = True
+                                continue
+                        else:
+                            # TP1 (50%) already booked; managing the remaining 50% Structural Runner
+                            if (pos_dir == "LONG" and s5_low <= sl_p) or (pos_dir == "SHORT" and s5_high >= sl_p):
+                                exit_triggered = True
+                                exit_price = 0.5 * tp1_p + 0.5 * sl_p
+                                r_lbl = "Runner Halfway-Ratchet SL" if active_trade.get("halfway_ratcheted") else "Runner Profit-Locked SL"
+                                exit_reason = f"TP1 (50% Booked) + 50% {r_lbl}{scale_tag}"
+                                break
                             if (pos_dir == "LONG" and tp2_p > 0 and s5_high >= tp2_p) or (pos_dir == "SHORT" and tp2_p > 0 and s5_low <= tp2_p):
                                 exit_triggered = True
                                 exit_price = 0.5 * tp1_p + 0.5 * tp2_p
@@ -3509,31 +3603,6 @@ def run_strategy_backtest(
                                     sl_p = tp1_p
                                     active_trade["stop_loss"] = sl_p
                                     active_trade["halfway_ratcheted"] = True
-                            continue
-                    else:
-                        # TP1 (50%) already booked; managing the remaining 50% Structural Runner
-                        if (pos_dir == "LONG" and s5_low <= sl_p) or (pos_dir == "SHORT" and s5_high >= sl_p):
-                            exit_triggered = True
-                            exit_price = 0.5 * tp1_p + 0.5 * sl_p
-                            r_lbl = "Runner Halfway-Ratchet SL" if active_trade.get("halfway_ratcheted") else "Runner Profit-Locked SL"
-                            exit_reason = f"TP1 (50% Booked) + 50% {r_lbl}{scale_tag}"
-                            break
-                        if (pos_dir == "LONG" and tp2_p > 0 and s5_high >= tp2_p) or (pos_dir == "SHORT" and tp2_p > 0 and s5_low <= tp2_p):
-                            exit_triggered = True
-                            exit_price = 0.5 * tp1_p + 0.5 * tp2_p
-                            active_trade["tp2_hit"] = True
-                            exit_reason = f"TP1 (50% Booked) + 50% TP2 Target Hit{scale_tag}"
-                            break
-                        if tp2_p > 0:
-                            half_tp2 = 0.5 * (tp1_p + tp2_p)
-                            if pos_dir == "LONG" and s5_high >= half_tp2 and tp1_p > sl_p:
-                                sl_p = tp1_p
-                                active_trade["stop_loss"] = sl_p
-                                active_trade["halfway_ratcheted"] = True
-                            elif pos_dir == "SHORT" and s5_low <= half_tp2 and tp1_p < sl_p:
-                                sl_p = tp1_p
-                                active_trade["stop_loss"] = sl_p
-                                active_trade["halfway_ratcheted"] = True
 
             if (not exit_triggered) and int(box_time_stop_bars or 0) > 0:
                 is_box_active = ("Box" in str(active_trade.get("strategy_tag", "")) or "box" in str(strategy_id).lower())
@@ -3556,7 +3625,7 @@ def run_strategy_backtest(
                 gross_pnl_inr = gross_pnl_usd * usd_inr
                 entry_fee_inr = notional_inr * maker_fee_rate
                 exit_notional_inr = (qty * exit_price) * usd_inr
-                if active_trade.get("tp1_hit", False) and not use_full_s3_mode:
+                if active_trade.get("tp1_hit", False) and (not use_full_s3_mode) and (not is_4h_master_active):
                     tp1_notional_inr = (0.5 * qty * tp1_p) * usd_inr
                     exit_fee_inr = (tp1_notional_inr * maker_fee_rate) + (max(0.0, exit_notional_inr - tp1_notional_inr) * taker_fee_rate)
                 else:
@@ -3661,6 +3730,9 @@ def run_strategy_backtest(
                     "tp2_label": entry_sig.get("tp2_label", "50% Runner"),
                     "reason": entry_sig.get("reason", ""),
                     "strategy_tag": entry_sig.get("strategy_tag", strat.name),
+                    "signal_kind": entry_sig.get("signal_kind", ""),
+                    "atr_4h": float(entry_sig.get("atr_4h", 0.0) or 0.0),
+                    "peak_px": entry_p,
                 }
                 day_trade_count[c_date] = day_trade_count.get(c_date, 0) + 1
 
@@ -4546,7 +4618,7 @@ def sync_setup_from_main(reset_paper_wallet: bool = False) -> tuple[bool, str, d
         m_margin = float(main_setup.get("single_trade_margin_inr", 0.0) or 0.0)
         m_custom = bool(main_setup.get("user_custom_margin", False))
         m_lev = int(main_setup.get("leverage", 10) or 10)
-        m_mode = str(main_setup.get("autotrade_strategy_mode") or "box_plus_ema50_200_regime")
+        m_mode = str(main_setup.get("autotrade_strategy_mode") or "regime_4h_master")
 
         updates = {
             "autotrade_strategy_mode": m_mode,
@@ -4660,7 +4732,7 @@ def get_autotrade_config() -> dict:
         "paper_autotrade_enabled": True if _is_stg else False,
         "email_alerts_enabled": False if (_is_stg or _is_exp) else True,
         "paper_only": (_is_stg or _is_exp),
-        "autotrade_strategy_mode": "box_plus_ema50_200_regime",
+        "autotrade_strategy_mode": "regime_4h_master",
         "fixed_risk_sizing_enabled": True,
         "fixed_risk_pct": DEFAULT_FIXED_RISK_PCT,
         "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
@@ -4909,6 +4981,7 @@ def sync_full_2entry_runner_to_position(
     leverage: int = 10,
     usd_inr: float = None,
     strategy_id: str = "box_theory",
+    signal_kind: str = "",
 ) -> tuple[bool, str, dict]:
     """
     Synchronizes all components of the Smart Hybrid setup onto an active CoinDCX position:
@@ -4937,7 +5010,7 @@ def sync_full_2entry_runner_to_position(
 
     strat_id = str(strategy_id or "box_theory").strip() or "box_theory"
     has_second_entry = (strat_id == "box_theory") and (entry2_px is not None and float(entry2_px or 0.0) > 0.0)
-    use_full_s3_runner = (strat_id == "ema9_retest")
+    use_full_s3_runner = strat_id in ("ema9_retest", "regime_4h_master")
 
     levels = None
     if strat_id == "box_theory":
@@ -4991,8 +5064,12 @@ def sync_full_2entry_runner_to_position(
         tp1_qty = min(pos_qty, format_order_quantity(pair, (2500.0 / u_inr) / tp1_val))
 
     if use_full_s3_runner:
-        tp1_order_id = "STRATEGY3_FULL_RUNNER_SL_RATCHET"
-        status_parts.append(f"TP1 SL-Ratchet Armed @ ${tp1_val} (100% S3 Runner)")
+        if strat_id == "regime_4h_master":
+            tp1_order_id = "REGIME4H_FULL_RUNNER_SL_RATCHET"
+            status_parts.append(f"TP1 1.5R Trail-Arm @ ${tp1_val} (100% 4H Master Runner)")
+        else:
+            tp1_order_id = "STRATEGY3_FULL_RUNNER_SL_RATCHET"
+            status_parts.append(f"TP1 SL-Ratchet Armed @ ${tp1_val} (100% S3 Runner)")
     elif existing_opp_side_limit:
         tp1_order_id = str(existing_opp_side_limit.get("id", ""))
         status_parts.append(f"TP1 Limit ({existing_opp_side_limit.get('total_quantity')} @ ${existing_opp_side_limit.get('price')}): Already Open")
@@ -5074,6 +5151,7 @@ def sync_full_2entry_runner_to_position(
         strategy_id=strat_id,
         entry1_pending=False,
         entry2_filled=already_full_2entry_sized,
+        signal_kind=signal_kind,
     )
     details["lock"] = lock_info
     _ACTIVE_POSITIONS_CACHE["data"] = None
@@ -5100,6 +5178,7 @@ def register_app_trade_lock(
     entry1_order_id: str = "",
     entry1_pending: bool = False,
     entry2_filled: bool = False,
+    signal_kind: str = "",
 ) -> dict:
     """
     Registers an active 1-Crypto-at-a-Time lock strictly for trades executed via our App/API.
@@ -5110,6 +5189,7 @@ def register_app_trade_lock(
         "pair": pair,
         "direction": str(direction).upper(),
         "strategy_id": str(strategy_id or "box_theory"),
+        "signal_kind": str(signal_kind or ""),
         "entry": float(entry or 0.0),
         "entry1_order_id": str(entry1_order_id or ""),
         "entry1_pending": bool(entry1_pending),
@@ -5157,6 +5237,7 @@ def register_app_trade_lock(
 
     if should_log_sheet:
         _strat_map = {
+            "regime_4h_master": "Option A (BP8): Regime 4H Master",
             "box_theory": "Strategy 1: Box Theory Sweep",
             "atr_reversal": "Strategy 2: 1-Candle 25% ATR Reversal",
             "ema9_retest": "Strategy 3: 9 EMA Touch & Confirm",
@@ -5291,13 +5372,15 @@ def _evaluate_smart_hybrid_runner_step(
     cur_sl: float,
     opened_ts: float = 0.0,
     strategy_id: str = "box_theory",
+    signal_kind: str = "",
 ) -> tuple[bool, float, str]:
     """
-    Evaluates post-TP1 runner rules (matching `run_strategy_backtest`):
+    Evaluates post-TP1 (and 4H closed-candle) runner rules (matching `run_strategy_backtest`):
       - For Strategy 1 (`box_theory`) and Strategy 2 (`atr_reversal`):
-        5m 9 EMA Cross & 20% ATR early runner chokes are REMOVED (proven +24.1% higher 30d net profit,
-        PF 1.33 -> 1.49, TP2 hits 10 -> 19). The 50% runner holds with Profit-Locked SL + Halfway-to-TP2
-        SL Ratchet (`SL -> TP1`) + Fixed CoinDCX `TP2` Target.
+        5m 9 EMA Cross & 20% ATR early runner chokes are REMOVED.
+      - For Option A (`regime_4h_master` 100% Full Runner):
+        Evaluates closed 4H candles for 1.5R Profit-Trail (`max(entry, peak_hi - 2.5*ATR14_4H)` for LONG;
+        mirror for SHORT) and closed-4H reverse exit (EMA20/50 cross back OR close across BOTH EMA21 & Weekly VWAP).
       - For Strategy 3 (`ema9_retest` 100% Full Runner):
         Evaluates 15m Closed-Candle Low/High Trail + 20% Daily ATR 30% Pullback + Confirmed 5m 9 EMA Cross.
     Returns `(should_market_exit, tightened_sl, reason)`.
@@ -5305,10 +5388,58 @@ def _evaluate_smart_hybrid_runner_step(
     new_sl = float(cur_sl or 0.0)
     if entry_p <= 0 or opened_ts <= 0:
         return False, new_sl, ""
-    if str(strategy_id or "box_theory").strip() != "ema9_retest":
-        return False, new_sl, ""
+    sid_norm = str(strategy_id or "box_theory").strip()
     now_ms = int(time.time() * 1000)
     cutoff_ms = float(opened_ts) * 1000.0
+
+    if sid_norm == "regime_4h_master":
+        try:
+            df4 = fetch_coindcx_candles(pair, interval="4h", limit=120, sync_live_price=False)
+            if df4 is not None and not df4.empty:
+                c4 = df4[df4["timestamp"] + 14_400_000 <= now_ms].copy()
+                if len(c4) >= 52:
+                    import strategies as _strat_mod
+                    d4 = _strat_mod._compute_4h_master_signals_df(c4)
+                    # Include every closed 4H candle whose close time is strictly after trade entry (+5m skew buffer)
+                    post_4h = d4[(d4["timestamp"] + 14_400_000) >= (cutoff_ms + 300_000)]
+                    if not post_4h.empty:
+                        last4 = post_4h.iloc[-1]
+                        l4_c = float(last4["close"])
+                        l4_atr = float(last4["ATR14"])
+                        # 1.5R Profit-Trail Stop Update (strictly post-entry closed 4H candles)
+                        if tp1_p > 0 and l4_atr > 0:
+                            if is_long and float(post_4h["high"].max()) >= tp1_p:
+                                peak_hi = float(post_4h["high"].max())
+                                tr_sl = format_order_price(pair, max(entry_p, peak_hi - 2.5 * l4_atr))
+                                if tr_sl > 0 and tr_sl < l4_c and (new_sl <= 0 or tr_sl > new_sl):
+                                    new_sl = tr_sl
+                            elif (not is_long) and float(post_4h["low"].min()) <= tp1_p:
+                                peak_lo = float(post_4h["low"].min())
+                                tr_sl = format_order_price(pair, min(entry_p, peak_lo + 2.5 * l4_atr))
+                                if tr_sl > 0 and tr_sl > l4_c and (new_sl <= 0 or tr_sl < new_sl):
+                                    new_sl = tr_sl
+                        # Closed-4H Reverse Exit (applies even before TP1)
+                        sk = str(signal_kind or "").strip()
+                        if sk == "4H_WKVWAP_EMA9":
+                            rev_hit = (
+                                (is_long and l4_c < float(last4["EMA21"]) and l4_c < float(last4["VWAP_W"]))
+                                or ((not is_long) and l4_c > float(last4["EMA21"]) and l4_c > float(last4["VWAP_W"]))
+                            )
+                            if rev_hit:
+                                return True, new_sl, "4H Master Reverse Exit (Close across EMA21 & Weekly VWAP)"
+                        else:
+                            rev_hit = (
+                                (is_long and float(last4["EMA20"]) < float(last4["EMA50"]))
+                                or ((not is_long) and float(last4["EMA20"]) > float(last4["EMA50"]))
+                            )
+                            if rev_hit:
+                                return True, new_sl, "4H Master Reverse Exit (4H EMA20/50 Cross Back)"
+        except Exception:
+            pass
+        return False, new_sl, ""
+
+    if sid_norm != "ema9_retest":
+        return False, new_sl, ""
     min_long_profit_sl = entry_p * 1.0018
     max_short_profit_sl = entry_p * 0.9982
 
@@ -5720,6 +5851,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     total_margin_inr=float(lock.get("margin_inr", 20000.0) or 20000.0),
                                     leverage=int(lock.get("leverage", 10) or 10),
                                     strategy_id=str(lock.get("strategy_id", "box_theory") or "box_theory"),
+                                    signal_kind=str(lock.get("signal_kind", "") or ""),
                                 )
                                 if _sync_ok_p and isinstance((_sync_det_p or {}).get("lock"), dict):
                                     lock = _sync_det_p["lock"]
@@ -5734,10 +5866,10 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                         elif not tp1_already_hit:
                             _pos_qty_now2 = float(matched_live_pos.get("quantity", 0.0) or 0.0)
                             _synced_q1 = float(lock.get("qty1", 0.0) or 0.0)
-                            if _synced_q1 > 0 and _pos_qty_now2 > (_synced_q1 * 1.35) and str(lock.get("strategy_id", "box_theory")) != "ema9_retest":
+                            if _synced_q1 > 0 and _pos_qty_now2 > (_synced_q1 * 1.35) and str(lock.get("strategy_id", "box_theory")) not in ("ema9_retest", "regime_4h_master"):
                                 _opp_r = "SELL" if l_dir in ("LONG", "BUY") else "BUY"
                                 _old_tp1_oid = str(lock.get("tp1_order_id", "") or "")
-                                if _old_tp1_oid and not _old_tp1_oid.startswith(("DAEMON_", "FULL_", "STRATEGY")):
+                                if _old_tp1_oid and not _old_tp1_oid.startswith(("DAEMON_", "FULL_", "STRATEGY", "REGIME4H_")):
                                     cancel_coindcx_open_entry_orders(l_pair, _old_tp1_oid, side=_opp_r.lower())
                                 _new_tp1_q = format_order_quantity(l_pair, _pos_qty_now2 * 0.5)
                                 _r_lev = int(round(float(matched_live_pos.get("leverage") or lock.get("leverage", 10) or 10)))
@@ -5756,8 +5888,9 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
 
                         # Auto-heal too-near TP1 (<0.59% from Entry 1) OR attach resting TP1 limit order once a Limit Entry 1 fills
                         _cur_tp1_oid = str(lock.get("tp1_order_id", "") or "")
-                        _needs_tp1_limit_attach = (_cur_tp1_oid in ("", "DAEMON_50PCT_REDUCE_AT_TP1")) and (str(lock.get("strategy_id", "box_theory")) != "ema9_retest")
-                        _tp1_too_near = (l_entry > 0 and abs(l_tp1 - l_entry) / l_entry < 0.0059)
+                        _is_full_runner_lk = str(lock.get("strategy_id", "box_theory")) in ("ema9_retest", "regime_4h_master")
+                        _needs_tp1_limit_attach = (_cur_tp1_oid in ("", "DAEMON_50PCT_REDUCE_AT_TP1")) and (not _is_full_runner_lk)
+                        _tp1_too_near = (l_entry > 0 and abs(l_tp1 - l_entry) / l_entry < 0.0059) and (not _is_full_runner_lk)
                         if not tp1_already_hit and (_tp1_too_near or _needs_tp1_limit_attach):
                             try:
                                 _box_lvls = calculate_daily_box_levels(l_pair)
@@ -5913,7 +6046,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             lev_v = int(_lock_snap.get("leverage", 10) or 10)
                             raw_pct = ((exit_p - e_p) / e_p) if (_is_long and e_p > 0) else (((e_p - exit_p) / e_p) if e_p > 0 else 0.0)
                             # If TP1 was already hit on a 50/50 strategy, blend 50% at TP1 + 50% at exit_p
-                            is_s3_p = (str(_lock_snap.get("strategy_id", "")) == "ema9_retest")
+                            is_s3_p = str(_lock_snap.get("strategy_id", "")) in ("ema9_retest", "regime_4h_master")
                             if _lock_snap.get("tp1_hit") and not is_s3_p and _l_tp1 > 0 and e_p > 0:
                                 tp1_pct = ((_l_tp1 - e_p) / e_p) if _is_long else ((e_p - _l_tp1) / e_p)
                                 raw_pct = 0.5 * tp1_pct + 0.5 * raw_pct
@@ -5946,6 +6079,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             sign_s = "+" if net_inr >= 0 else "-"
                             status_cell = f"{outcome_lbl} ({'+' if roe_v >= 0 else ''}{roe_v:.2f}% ROE | {sign_s}Rs.{abs(net_inr):,.0f} @ ${exit_p})"
                             _strat_names_p = {
+                                "regime_4h_master": "Option A (BP8): Regime 4H Master (Staging Paper AutoTrade)",
                                 "box_theory": "Strategy 1: Box Theory Sweep (Staging Paper AutoTrade)",
                                 "ema50_200": "Strategy 4: 15m 50/200 EMA Pullback (Staging Paper AutoTrade)",
                                 "ema9_retest": "Strategy 3: 9 EMA Touch & Confirm (Staging Paper AutoTrade)",
@@ -6020,7 +6154,9 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""), side=entry_side)
                                 lock["entry2_cancelled"] = True
 
-                            is_s3_lock = (str(lock.get("strategy_id", "")) == "ema9_retest") or (str(lock.get("tp1_order_id", "")) == "STRATEGY3_FULL_RUNNER_SL_RATCHET")
+                            _lk_strat_id = str(lock.get("strategy_id", ""))
+                            is_4h_master_lock = (_lk_strat_id == "regime_4h_master")
+                            is_s3_lock = (_lk_strat_id in ("ema9_retest", "regime_4h_master")) or (str(lock.get("tp1_order_id", "")) in ("STRATEGY3_FULL_RUNNER_SL_RATCHET", "REGIME4H_FULL_RUNNER_SL_RATCHET"))
                             if is_live_ex and matched_live_pos and not is_s3_lock:
                                 open_pos_qty = float(matched_live_pos.get("quantity", 0.0) or 0.0)
                                 init_qty1 = float(lock.get("qty1", open_pos_qty) or open_pos_qty)
@@ -6041,17 +6177,23 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                             margin_currency="INR",
                                         )
 
-                            ratcheted_sl = compute_tp1_profit_lock_sl(
-                                pair=l_pair,
-                                direction=l_dir,
-                                entry_px=l_entry,
-                                tp1_px=l_tp1,
-                                prev_candle_high=prev_15m_h,
-                                prev_candle_low=prev_15m_l,
-                            )
-                            lock["tp1_hit"] = True
-                            lock["stop_loss"] = ratcheted_sl
-                            lock["mode"] = f"{lock.get('mode', 'App Trade')} [TP1 50% Booked -> SL Profit-Locked @ ${ratcheted_sl}]"
+                            if is_4h_master_lock:
+                                ratcheted_sl = format_order_price(l_pair, l_entry)
+                                lock["tp1_hit"] = True
+                                lock["stop_loss"] = ratcheted_sl
+                                lock["mode"] = f"{lock.get('mode', 'App Trade')} [1.5R Trail Armed -> BE SL @ ${ratcheted_sl}]"
+                            else:
+                                ratcheted_sl = compute_tp1_profit_lock_sl(
+                                    pair=l_pair,
+                                    direction=l_dir,
+                                    entry_px=l_entry,
+                                    tp1_px=l_tp1,
+                                    prev_candle_high=prev_15m_h,
+                                    prev_candle_low=prev_15m_l,
+                                )
+                                lock["tp1_hit"] = True
+                                lock["stop_loss"] = ratcheted_sl
+                                lock["mode"] = f"{lock.get('mode', 'App Trade')} [TP1 50% Booked -> SL Profit-Locked @ ${ratcheted_sl}]"
                             l_sl = ratcheted_sl
                             _hist_tp1 = list(cfg.get("history") or [])
                             for _hh in _hist_tp1:
@@ -6059,33 +6201,35 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     _hh["tp1_hit"] = True
                             save_autotrade_config({"active_trade_lock": lock, "history": _hist_tp1[:30]}, sync_sheet=not is_live_ex)
 
-                            min_prof_sl = round_asset_price(l_entry * (1.0018 if is_long else 0.9982), l_entry)
+                            min_prof_sl = round_asset_price(l_entry * (1.0 if is_4h_master_lock else (1.0018 if is_long else 0.9982)), l_entry)
                             r_in_prof = (ratcheted_sl >= min_prof_sl) if is_long else (ratcheted_sl <= min_prof_sl)
                             r_valid_px = (ratcheted_sl < px * 0.999) if is_long else (ratcheted_sl > px * 1.001)
                             if is_live_ex and matched_live_pos and matched_live_pos.get("id") and r_in_prof and r_valid_px:
                                 update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=ratcheted_sl, pair=l_pair)
 
-                        # Stage 2 (Structural Runner): Halfway-to-TP2 SL Ratchet -> TP2 Target
+                        # Stage 2 (Structural Runner): Halfway-to-TP2 SL Ratchet -> TP2 Target (or 4H Master 2.5x ATR Trail + Reverse Exit)
                         elif tp1_already_hit and l_tp1 > 0:
-                            should_exit_r, next_runner_sl, _ = _evaluate_smart_hybrid_runner_step(
+                            _lk_strat_s2 = str(lock.get("strategy_id") or "box_theory")
+                            should_exit_r, next_runner_sl, exit_r_reason = _evaluate_smart_hybrid_runner_step(
                                 pair=l_pair,
                                 is_long=is_long,
                                 entry_p=l_entry,
                                 tp1_p=l_tp1,
                                 cur_sl=l_sl,
                                 opened_ts=l_ts,
-                                strategy_id=str(lock.get("strategy_id") or "box_theory"),
+                                strategy_id=_lk_strat_s2,
+                                signal_kind=str(lock.get("signal_kind") or ""),
                             )
                             if should_exit_r:
                                 if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
                                     exit_coindcx_position(matched_live_pos["id"], pair=l_pair)
                                 elif not is_live_ex:
-                                    _log_paper_close(px, "Smart Hybrid Runner Exit (9 EMA / 20% ATR Pullback)")
+                                    _log_paper_close(px, exit_r_reason or "Smart Hybrid Runner Exit (9 EMA / 20% ATR Pullback)")
                                 clear_autotrade_active_lock(l_pair, sync_sheet=not is_live_ex)
                                 closed_notes.append(f"{l_pair} runner exited")
                                 continue
 
-                            if l_tp2 > 0:
+                            if l_tp2 > 0 and _lk_strat_s2 != "regime_4h_master":
                                 mid_runner = 0.5 * (l_tp1 + l_tp2)
                                 hit_mid_runner = (px >= mid_runner) if is_long else (px <= mid_runner)
                                 if hit_mid_runner:
@@ -6095,7 +6239,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     elif (not is_long) and (next_runner_sl <= 0 or next_runner_sl > l_tp1):
                                         next_runner_sl = l_tp1
 
-                            min_prof_sl = round_asset_price(l_entry * (1.0018 if is_long else 0.9982), l_entry)
+                            min_prof_sl = round_asset_price(l_entry * (1.0 if _lk_strat_s2 == "regime_4h_master" else (1.0018 if is_long else 0.9982)), l_entry)
                             nr_in_prof = (next_runner_sl >= min_prof_sl) if is_long else (next_runner_sl <= min_prof_sl)
                             nr_valid_px = (next_runner_sl < px * 0.999) if is_long else (next_runner_sl > px * 1.001)
                             sl_improved = (l_sl <= 0) or ((next_runner_sl > l_sl) if is_long else (next_runner_sl < l_sl))
@@ -6106,38 +6250,59 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
                                     update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=next_runner_sl, pair=l_pair)
 
-                        # Pre-TP1 Stage: Early 80% TP1 Breakeven SL Ratchet OR 6h Stagnant Box Time-Stop
+                        # Pre-TP1 Stage: 4H Master Closed-4H Reverse Exit OR Box Early 80% TP1 BE Ratchet / 6h Time-Stop
                         elif not tp1_already_hit and l_tp1 > 0 and l_entry > 0:
-                            dist80 = 0.80 * abs(l_tp1 - l_entry)
-                            hit_80pct = (px >= (l_entry + dist80)) if is_long else (px <= (l_entry - dist80))
-                            if hit_80pct and not lock.get("tp1_80pct_be_ratcheted"):
-                                be_sl = round_asset_price(l_entry * (1.0018 if is_long else 0.9982), l_entry)
-                                be_valid_px = (be_sl < px * 0.999) if is_long else (be_sl > px * 1.001)
-                                be_improved = (l_sl <= 0) or ((be_sl > l_sl) if is_long else (be_sl < l_sl))
-                                if be_valid_px and be_improved and be_sl > 0:
-                                    lock["stop_loss"] = be_sl
-                                    lock["tp1_80pct_be_ratcheted"] = True
-                                    l_sl = be_sl
-                                    save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
+                            _lk_strat_pre = str(lock.get("strategy_id") or "box_theory")
+                            if _lk_strat_pre == "regime_4h_master":
+                                _rev_exit, _, _rev_reason = _evaluate_smart_hybrid_runner_step(
+                                    pair=l_pair,
+                                    is_long=is_long,
+                                    entry_p=l_entry,
+                                    tp1_p=l_tp1,
+                                    cur_sl=l_sl,
+                                    opened_ts=l_ts,
+                                    strategy_id=_lk_strat_pre,
+                                    signal_kind=str(lock.get("signal_kind") or ""),
+                                )
+                                if _rev_exit:
                                     if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
-                                        update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=be_sl, pair=l_pair)
-                            _ts_hrs_cfg = float(cfg.get("box_time_stop_hours", DEFAULT_BOX_TIME_STOP_HOURS) or 0.0)
-                            if (
-                                _ts_hrs_cfg > 0.0
-                                and str(lock.get("strategy_id") or "box_theory") == "box_theory"
-                                and not lock.get("tp1_80pct_be_ratcheted")
-                                and l_ts > 0
-                                and (time.time() - l_ts) >= (_ts_hrs_cfg * 3600.0)
-                            ):
-                                if is_live_ex:
-                                    if matched_live_pos and matched_live_pos.get("id"):
                                         exit_coindcx_position(matched_live_pos["id"], pair=l_pair)
-                                    cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
-                                else:
-                                    _log_paper_close(px, f"{_ts_hrs_cfg:g}h Stagnant Box Time-Stop")
-                                clear_autotrade_active_lock(l_pair, sync_sheet=not is_live_ex)
-                                closed_notes.append(f"{l_pair} closed ({_ts_hrs_cfg:g}h Stagnant Box Time-Stop)")
-                                continue
+                                    elif not is_live_ex:
+                                        _log_paper_close(px, _rev_reason or "4H Master Reverse Exit")
+                                    clear_autotrade_active_lock(l_pair, sync_sheet=not is_live_ex)
+                                    closed_notes.append(f"{l_pair} 4H reverse exited")
+                                    continue
+                            else:
+                                dist80 = 0.80 * abs(l_tp1 - l_entry)
+                                hit_80pct = (px >= (l_entry + dist80)) if is_long else (px <= (l_entry - dist80))
+                                if hit_80pct and not lock.get("tp1_80pct_be_ratcheted"):
+                                    be_sl = round_asset_price(l_entry * (1.0018 if is_long else 0.9982), l_entry)
+                                    be_valid_px = (be_sl < px * 0.999) if is_long else (be_sl > px * 1.001)
+                                    be_improved = (l_sl <= 0) or ((be_sl > l_sl) if is_long else (be_sl < l_sl))
+                                    if be_valid_px and be_improved and be_sl > 0:
+                                        lock["stop_loss"] = be_sl
+                                        lock["tp1_80pct_be_ratcheted"] = True
+                                        l_sl = be_sl
+                                        save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
+                                        if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                            update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=be_sl, pair=l_pair)
+                                _ts_hrs_cfg = float(cfg.get("box_time_stop_hours", DEFAULT_BOX_TIME_STOP_HOURS) or 0.0)
+                                if (
+                                    _ts_hrs_cfg > 0.0
+                                    and _lk_strat_pre == "box_theory"
+                                    and not lock.get("tp1_80pct_be_ratcheted")
+                                    and l_ts > 0
+                                    and (time.time() - l_ts) >= (_ts_hrs_cfg * 3600.0)
+                                ):
+                                    if is_live_ex:
+                                        if matched_live_pos and matched_live_pos.get("id"):
+                                            exit_coindcx_position(matched_live_pos["id"], pair=l_pair)
+                                        cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
+                                    else:
+                                        _log_paper_close(px, f"{_ts_hrs_cfg:g}h Stagnant Box Time-Stop")
+                                    clear_autotrade_active_lock(l_pair, sync_sheet=not is_live_ex)
+                                    closed_notes.append(f"{l_pair} closed ({_ts_hrs_cfg:g}h Stagnant Box Time-Stop)")
+                                    continue
 
                 managed_locks[l_pair] = lock
             except Exception:
@@ -6520,7 +6685,7 @@ def execute_autotrade_two_entry_signal(
     sig_strat_id_pre = str(sig.get("strategy_id") or "box_theory")
     allow_mode_override_pre = bool(sig.get("manual_override", False))
 
-    if not allow_mode_override_pre:
+    if (not allow_mode_override_pre) and sig_strat_id_pre != "regime_4h_master":
         # P1-1: Correlated Same-Direction Cap (max 2 simultaneous same-direction positions/orders)
         same_dir_pairs: list[str] = []
         for _lp in (live_ex_pos or []):
@@ -6587,21 +6752,29 @@ def execute_autotrade_two_entry_signal(
     else:
         daily_bias = "NEUTRAL"
 
-    # AutoTrade Strategy Enforcement: supports `box_theory` (Strategy 1) and `ema50_200` (Strategy 4)
-    # per the configured `autotrade_strategy_mode` (default: `box_plus_ema50_200_regime` — AB-3).
+    # AutoTrade Strategy Enforcement: supports `regime_4h_master` (Option A — BP8), `box_theory`, and `ema50_200`
+    # per the configured `autotrade_strategy_mode`.
     # Manual-only strategies (e.g. `ema9_vwap_15m`) are strictly blocked for AutoTrade and allowed
     # ONLY when `manual_override=True` (explicit manual click from UI).
     import strategies as _strat_mod
     auto_mode = _strat_mod.resolve_autotrade_mode(cfg.get("autotrade_strategy_mode"))
     sig_strat_id = str(sig.get("strategy_id") or "box_theory")
     allow_mode_override = bool(sig.get("manual_override", False))
-    _allowed_exec_strats = ("box_theory", "ema50_200", "ema9_vwap_15m") if allow_mode_override else ("box_theory", "ema50_200")
+    _allowed_exec_strats = (
+        ("regime_4h_master", "box_theory", "ema50_200", "ema9_vwap_15m")
+        if allow_mode_override
+        else ("regime_4h_master", "box_theory", "ema50_200")
+    )
     if sig_strat_id not in _allowed_exec_strats:
         return False, (
-            f"AutoTrade Strategy Guard: AutoTrade only executes Box Theory Sweep or 15m 50/200 EMA Pullback; "
+            f"AutoTrade Strategy Guard: AutoTrade only executes Regime 4H Master, Box Theory Sweep, or 15m 50/200 EMA Pullback; "
             f"skipping {sig_strat_id} on {pair}."
         ), {"strategy_id": sig_strat_id}
     if not allow_mode_override:
+        if auto_mode == "regime_4h_master" and sig_strat_id != "regime_4h_master":
+            return False, (
+                f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is Option A (Regime 4H Master); skipping {sig_strat_id} on {pair}."
+            ), {"strategy_id": sig_strat_id, "mode": auto_mode}
         if auto_mode == "box_theory" and sig_strat_id != "box_theory":
             return False, (
                 f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is Box Sweep Only; skipping {sig_strat_id} on {pair}."
@@ -6656,7 +6829,7 @@ def execute_autotrade_two_entry_signal(
                     f"EMA Slot Cap ({open_ema_cnt}/{MAX_EMA_CONCURRENT_TRADES} EMA slots active): "
                     f"Reserving final portfolio slot for Box Theory Sweep; skipping correlated EMA trade on {pair}."
                 ), {"strategy_id": sig_strat_id, "open_ema_slots": open_ema_cnt}
-    if (daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG"):
+    if sig_strat_id != "regime_4h_master" and ((daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG")):
         return False, (
             f"Daily Bias Guard: {pair} Daily Bias is {daily_bias}, blocking counter-trend {norm_dir} AutoTrade."
         ), {"daily_bias": daily_bias, "direction": norm_dir}
@@ -6774,15 +6947,22 @@ def execute_autotrade_two_entry_signal(
     # 50% of Entry 1 quantity to book at TP1 (remaining 50% of Entry 1 rides to TP2)
     qty1_tp1_half = format_order_quantity(pair, qty1 * 0.5)
 
+    sig_kind_str = str(sig.get("signal_kind") or "")
     if staging_paper_only:
         # Staging Environment: NEVER place live CoinDCX orders; execute strictly as Live-Market Paper AutoTrade!
+        _paper_tp1_oid = (
+            "REGIME4H_FULL_RUNNER_SL_RATCHET"
+            if sig_strat_id == "regime_4h_master"
+            else ("STRATEGY3_FULL_RUNNER_SL_RATCHET" if sig_strat_id == "ema9_retest" else "DAEMON_50PCT_REDUCE_AT_TP1")
+        )
         lock_info = register_app_trade_lock(
             pair=pair, direction=direction, entry=entry1_px, stop_loss=sl_px,
             tp1=tp1_px, tp2=tp2_px, entry2_sweep=entry2_px, margin_inr=margin_inr,
             leverage=lev, qty1=qty1, qty2=qty2,
             mode="Staging Paper AutoTrade (Live Market)", is_live_exchange=False,
-            tp1_order_id="STRATEGY3_FULL_RUNNER_SL_RATCHET" if sig_strat_id == "ema9_retest" else "DAEMON_50PCT_REDUCE_AT_TP1",
+            tp1_order_id=_paper_tp1_oid,
             strategy_id=sig_strat_id,
+            signal_kind=sig_kind_str,
         )
         return True, (
             f"Staging Paper AutoTrade Executed: {norm_dir} {pair} ({sig_strat_id}) | "
@@ -6861,6 +7041,7 @@ def execute_autotrade_two_entry_signal(
                 leverage=lev,
                 usd_inr=u_inr,
                 strategy_id=sig_strat_id,
+                signal_kind=sig_kind_str,
             )
             if not sync_ok:
                 time.sleep(0.6)
@@ -6876,6 +7057,7 @@ def execute_autotrade_two_entry_signal(
                     leverage=lev,
                     usd_inr=u_inr,
                     strategy_id=sig_strat_id,
+                    signal_kind=sig_kind_str,
                 )
             lock_obj = (sync_details or {}).get("lock")
             if not lock_obj:
@@ -6916,6 +7098,7 @@ def execute_autotrade_two_entry_signal(
                     strategy_id=sig_strat_id,
                     entry1_order_id=e1_order_id,
                     entry1_pending=True,
+                    signal_kind=sig_kind_str,
                 )
                 sync_msg = f"Entry 1 Maker Limit Resting{e2_note} -> Auto-Attaches TP1/TP2/SL on Fill"
             return True, (
@@ -6934,7 +7117,9 @@ def execute_autotrade_two_entry_signal(
             tp1=tp1_px, tp2=tp2_px, entry2_sweep=entry2_px, margin_inr=margin_inr,
             leverage=lev, qty1=qty1, qty2=qty2,
             mode="App/API Simulated AutoTrade (100% Maker Limit Armed)", is_live_exchange=False,
+            tp1_order_id="REGIME4H_FULL_RUNNER_SL_RATCHET" if sig_strat_id == "regime_4h_master" else "",
             strategy_id=sig_strat_id,
+            signal_kind=sig_kind_str,
         )
         return True, (
             f"AutoTrade Armed (Simulated): {direction} {pair} | "
@@ -6981,8 +7166,15 @@ def run_portfolio_single_slot_backtest(
     )
 
     universe = list(pairs or HIGH_VOL_FUTURES_UNIVERSE)
-    if strategy_id == "box_plus_ema50_200_regime":
+    if strategy_id in ("box_plus_ema50_200_regime", "regime_4h_master"):
         build_historical_regime_map(pairs=universe, duration_days=duration_days)
+    is_4h_master_bt = (strategy_id == "regime_4h_master")
+    if is_4h_master_bt:
+        enforce_same_dir_guard = False
+        enforce_rollover_blackout = False
+        enforce_btc_impulse_veto = False
+        enforce_btc_1h_trend_gate = False
+        min_box_tp1_rr = 0.0
     ts_bars = int(BOX_TIME_STOP_HOURS * 4) if enforce_box_time_stop else 0
     all_candidates = []
     standalone_rows = []

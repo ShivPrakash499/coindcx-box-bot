@@ -922,6 +922,11 @@ if not _auto_cfg.get("regime_mode_migrated_v33"):
         st.session_state.pop("sidebar_autotrade_strategy_mode", None)
         st.session_state.pop("monitor_strategies", None)
     _auto_cfg = coindcx_engine.save_autotrade_config(_mig_updates)
+if not _auto_cfg.get("regime_4h_migrated_v36"):
+    _mig4_updates = {"regime_4h_migrated_v36": True, "autotrade_strategy_mode": "regime_4h_master"}
+    st.session_state.pop("sidebar_autotrade_strategy_mode", None)
+    st.session_state.pop("monitor_strategies", None)
+    _auto_cfg = coindcx_engine.save_autotrade_config(_mig4_updates)
 _saved_auto_mode = strategy_registry.resolve_autotrade_mode(_auto_cfg.get("autotrade_strategy_mode"))
 if st.session_state.get("sidebar_autotrade_strategy_mode") not in _auto_mode_keys:
     st.session_state["sidebar_autotrade_strategy_mode"] = _saved_auto_mode
@@ -940,7 +945,7 @@ selected_autotrade_mode = st.sidebar.selectbox(
     format_func=lambda k: _auto_mode_labels.get(k, k),
     key="sidebar_autotrade_strategy_mode",
     on_change=_on_sidebar_autotrade_strategy_change,
-    help="Select what 24/7 AutoTrade & the default Scanner run: Regime-Adaptive (Box Sweep in all markets + Auto Bull/Bear 15m 50/200 EMA in Strong Trends, paused in Chop), Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
+    help="Select what 24/7 AutoTrade & the default Scanner run: Option A (BP8) Regime 4H Master (4H 20/50 EMA Cross + Regime-Gated 4H 9 EMA/Weekly VWAP, Chop Shorts Only), Legacy Regime-Adaptive AB-3, Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
 )
 _live_regime_info = get_cached_market_regime()
 _active_mode_strats = strategy_registry.autotrade_mode_strategy_ids(selected_autotrade_mode)
