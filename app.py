@@ -994,7 +994,7 @@ if st.sidebar.button(
     key="btn_sidebar_unlock_autotrade",
     type="primary" if _dl_blocked_sb else "secondary",
     use_container_width=True,
-    help="Unlocks AutoTrade when blocked by the 5% Daily Loss Stop (e.g. after transferring funds from Futures Wallet to INR Wallet) by syncing today's start balance to your current Futures Wallet.",
+    help="Unlocks AutoTrade when blocked until the 05:30 AM IST Box refresh (00:00 UTC) by the 5% Daily Loss Stop (e.g. after transferring funds from Futures Wallet to INR Wallet) by syncing the current Box day's start balance to your current Futures Wallet.",
 ):
     _new_ds = coindcx_engine.unlock_autotrade_daily_loss_stop(wallet_data)
     st.session_state["_sb_autotrade_unlocked_msg"] = f"✅ Unlocked! Start wallet synced to ₹{float(_new_ds['inr']):,.2f}"
@@ -3959,7 +3959,7 @@ elif active_section == "🧪 Backtest":
         step=0.5,
         format="%.1f",
         key="bt_daily_loss_stop_pct",
-        help="Locks new trades for the rest of the IST day when realized daily loss reaches this % of day-start wallet (Main = 5.0%; set 0.0 to A/B test without guard).",
+        help="Locks new trades until the 05:30 AM IST Box refresh (00:00 UTC) when realized daily loss reaches this % of day-start wallet (Main = 5.0%; set 0.0 to A/B test without guard).",
     )
     bt_max_slots = bg3.selectbox("Max Slots", [1, 2, 3, 4], index=2, key="bt_max_slots")
     with bg4:

@@ -257,7 +257,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
         except Exception:
             pass
 
-        # Live & Staging-Paper 5% Daily Loss Stop (SL Threshold): if hit, keep scanning/alerting but lock new AutoTrades for the IST day!
+        # Live & Staging-Paper 5% Daily Loss Stop (SL Threshold): if hit, keep scanning/alerting but lock new AutoTrades until 05:30 AM IST Box refresh (00:00 UTC)!
         daily_stop_hit, daily_stop_msg = False, ""
         if autotrade and not eng.is_experiment_environment():
             try:

@@ -255,7 +255,9 @@ def test_5_daily_bias_enforcement():
     }
 
     with patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}), \
-         patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]):
+         patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+         patch.object(eng, "compute_market_regime", return_value={"regime": "RANGING_CHOP", "label": "RANGING / CHOP", "median_2d_pct": 0.0}), \
+         patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")):
         bear_levels = {**neutral_levels, "EMA50": 1.73, "EMA200": 1.72, "daily_close": 1.51, "trend_bias": "BEARISH"}
         with patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}):
             ok_b, msg_b, _ = eng.execute_autotrade_two_entry_signal(
@@ -343,7 +345,7 @@ def test_5_daily_bias_enforcement():
     assert unv_m == 20000.0 and unv_note == ""
 
     # Live 5% daily loss stop: day-start Rs.5,500 -> Rs.5,200 (-Rs.300 >= Rs.275 limit) blocks; Rs.5,300 does not
-    today_s = eng.datetime.now(eng.IST).strftime("%Y-%m-%d")
+    today_s = eng.get_box_trading_day_str()
     cfg_ds = {"enabled": True, "daily_start_wallet": {"date": today_s, "inr": 5500.0}}
     with patch.object(eng, "get_autotrade_config", return_value=dict(cfg_ds)), \
          patch.object(eng, "save_autotrade_config", return_value={}):
@@ -962,7 +964,7 @@ def test_10_strategy3_four_improvements_and_staging_paper_autotrade():
         )
 
     # Staging Paper-Only AutoTrade Guard: verify place_coindcx_futures_order is NEVER called on staging
-    with patch.object(eng, "is_staging_environment", return_value=True),          patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}),          patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]),          patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}),          patch.object(eng, "place_coindcx_futures_order") as mock_live_order,          patch.object(eng, "save_autotrade_config", return_value={}),          patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
+    with patch.object(eng, "is_staging_environment", return_value=True),          patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}),          patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]),          patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}),          patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")),          patch.object(eng, "place_coindcx_futures_order") as mock_live_order,          patch.object(eng, "save_autotrade_config", return_value={}),          patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
         ok_stg, msg_stg, meta_stg = eng.execute_autotrade_two_entry_signal(
             pair="B-AVAX_USDT",
             sig={
@@ -1087,6 +1089,7 @@ def test_10_strategy3_four_improvements_and_staging_paper_autotrade():
              patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": True, "total_inr": 60000.0, "available_inr": 60000.0}), \
              patch.object(eng, "_get_coindcx_credentials", return_value=("k1", "s1")), \
              patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+             patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")), \
              patch.object(eng, "fetch_live_ticker", return_value={"last_price": 7.300, "bid": 7.299, "ask": 7.301}), \
              patch.object(eng, "place_coindcx_futures_order", side_effect=_fake_place_limit), \
              patch.object(eng.time, "sleep", return_value=None), \
@@ -1241,6 +1244,7 @@ def test_11_ema50_200_pullback_and_combo_modes():
              patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": False, "total_inr": 60000.0, "available_inr": 60000.0}), \
              patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}), \
              patch.object(eng, "fetch_live_ticker", return_value={"last_price": 7.090}), \
+             patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")), \
              patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
             eng.save_autotrade_config({"autotrade_strategy_mode": "box_plus_ema50_200_bear"})
@@ -1272,7 +1276,7 @@ def test_12_sidebar_unlock_autotrade():
         app_src = f_app.read()
     assert '"🔓 Unlock AutoTrade"' in app_src and "unlock_autotrade_daily_loss_stop" in app_src
 
-    today_s = eng.datetime.now(eng.IST).strftime("%Y-%m-%d")
+    today_s = eng.get_box_trading_day_str()
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
         with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg):
@@ -1358,6 +1362,7 @@ def test_13_regime_adaptive_routing_and_structure_tp1():
              patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}), \
              patch.object(eng, "fetch_live_ticker", return_value={"last_price": 7.090}), \
              patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+             patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")), \
              patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
             eng.save_autotrade_config({
@@ -1525,6 +1530,7 @@ def test_14_v34_three_fixes_slot_margin_and_apt_box_floor():
                  patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False}), \
                  patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
                  patch.object(eng, "compute_market_regime", return_value={"regime": "STRONG_DOWNTREND", "label": "STRONG DOWNTREND", "median_2d_pct": -4.0}), \
+                 patch.object(eng, "check_btc_1h_ema_trend_gate", return_value=(False, "")), \
                  patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1.4079, "bid": 1.4078, "ask": 1.4080}):
                 ok_dr, msg_dr, _ = eng.execute_autotrade_two_entry_signal(
                     pair="B-RENDER_USDT",
@@ -1679,7 +1685,7 @@ def test_16_three_tier_main_staging_experiment_parity():
     assert sl._is_staging_paper_record({"exit_reason": "[STAGING PAPER] Stop Loss Hit"}) is True
     assert sl._is_staging_paper_record({"status": "LOGGED_PENDING", "strategy_name": "Box Theory Sweep (App Live Order)"}) is False
 
-    today_s = eng.datetime.now(eng.IST).strftime("%Y-%m-%d")
+    today_s = eng.get_box_trading_day_str()
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
         with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
@@ -1770,6 +1776,33 @@ def test_16_three_tier_main_staging_experiment_parity():
         assert ga_bt["locked_dates"] == ["2026-11-10"], ga_bt
         assert abs(bt_res["ending_wallet_inr"] - 24500.0) < 0.01, bt_res["ending_wallet_inr"]
         assert len(bt_res["equity_curve"]) == 2
+
+    # 4. Verify Daily SL Lock resets at 05:30 AM IST (00:00 UTC Box refresh), NOT 12:00 AM IST midnight
+    assert eng.get_box_trading_day_str(eng.IST.localize(eng.datetime(2026, 12, 1, 23, 59))) == "2026-12-01"
+    assert eng.get_box_trading_day_str(eng.IST.localize(eng.datetime(2026, 12, 2, 0, 1))) == "2026-12-01"
+    assert eng.get_box_trading_day_str(eng.IST.localize(eng.datetime(2026, 12, 2, 5, 29))) == "2026-12-01"
+    assert eng.get_box_trading_day_str(eng.IST.localize(eng.datetime(2026, 12, 2, 5, 30))) == "2026-12-02"
+
+    # Cross-midnight rollover portfolio test: loss at 23:00 IST must still block at 01:30 IST, unlock at 06:00 IST
+    roll_trades = pd.DataFrame([
+        {"pair": "B-BTC_USDT", "strategy": "Box Theory Sweep", "direction": "SHORT", "entry_time": "2026-11-10 22:00", "exit_time": "2026-11-10 23:00", "entry_price": 60000.0, "exit_price": 61200.0, "roe_pct": -18.75, "net_pnl_inr": -1500.0, "fees_inr": 40.0, "is_win": False, "exit_reason": "SL"},
+        {"pair": "B-ETH_USDT", "strategy": "Box Theory Sweep", "direction": "SHORT", "entry_time": "2026-11-11 01:30", "exit_time": "2026-11-11 03:00", "entry_price": 1700.0, "exit_price": 1650.0, "roe_pct": 25.0, "net_pnl_inr": 2000.0, "fees_inr": 40.0, "is_win": True, "exit_reason": "TP2"},
+        {"pair": "B-SOL_USDT", "strategy": "Box Theory Sweep", "direction": "SHORT", "entry_time": "2026-11-11 07:00", "exit_time": "2026-11-11 09:00", "entry_price": 70.0, "exit_price": 68.0, "roe_pct": 25.0, "net_pnl_inr": 2000.0, "fees_inr": 40.0, "is_win": True, "exit_reason": "TP2"},
+    ])
+    def _mock_roll_bt(pair, **kwargs):
+        sub = roll_trades[roll_trades["pair"] == pair].copy()
+        return {"total_trades": len(sub), "win_count": int((sub["is_win"] == True).sum()), "loss_count": int((sub["is_win"] == False).sum()), "win_rate_pct": 50.0, "net_profit_inr": float(sub["net_pnl_inr"].sum()), "profit_factor": 1.0, "trades_df": sub}
+
+    with patch.object(eng, "run_strategy_backtest", side_effect=_mock_roll_bt):
+        bt_roll = eng.run_portfolio_single_slot_backtest(
+            pairs=["B-BTC_USDT", "B-ETH_USDT", "B-SOL_USDT"],
+            duration_days=30, margin_inr=8000.0, leverage=10, wallet_inr=24000.0,
+            daily_loss_stop_pct=5.0, enforce_free_margin_guard=True,
+        )
+        ga_roll = bt_roll["guards_audit"]
+        assert bt_roll["total_trades"] == 2 and ga_roll["blocked_by_sl_threshold"] == 1, ga_roll
+        assert ga_roll["locked_dates"] == ["2026-11-10"], ga_roll
+        assert [str(x) for x in bt_roll["trades_df"]["pair"].tolist()] == ["B-BTC_USDT", "B-SOL_USDT"]
 
     print("  -> PASS: 3-Tier Architecture (Main Live / Staging Paper + Staging_Trades / Experiment Parity Backtest) verified!")
 
@@ -2396,7 +2429,63 @@ def test_20_sl_prevention_suite_p0_p1_p2():
     print("  -> PASS: P0/P1/P2 SL-Prevention Suite (Fixed Risk, BTC Impulse Veto, Max-2 Same-Dir, Rollover, R:R>=0.75, Paper Retry, Opt-In Time-Stop, BTC 1H EMA50/200 Gate) verified!")
 
 
+def test_21_backtest_box_day_utc_keying_no_lookahead():
+    print("[21/21] Verifying backtest daily-context keying uses UTC box day (no 00:00-05:29 IST lookahead)...")
+    import coindcx_engine as eng
+    import pandas as pd
+
+    base_ms = int(eng.datetime(2026, 11, 1, tzinfo=eng.timezone.utc).timestamp() * 1000)
+    df_15 = pd.DataFrame({
+        "timestamp": [base_ms + i * 900_000 for i in range(30 * 96)],
+        "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0,
+    })
+    df_1d = pd.DataFrame({
+        "timestamp": [base_ms - 40 * 86_400_000 + i * 86_400_000 for i in range(71)],
+        "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1.0,
+    })
+    captured = {}
+
+    class _Probe:
+        daily_warmup_days = 40
+        name = "probe"
+        id = "probe"
+
+        def prepare_backtest(self, df, df_daily):
+            captured["df"] = df.copy()
+            captured["daily"] = df_daily.copy()
+            return {}
+
+        def backtest_has_context(self, candle, ctx):
+            return False
+
+    def _fake_fetch(pair, interval="15m", duration_days=30, progress_callback=None):
+        return df_1d.copy() if interval == "1d" else (df_15.copy() if interval == "15m" else pd.DataFrame())
+
+    import strategies as strat
+    with patch.object(eng, "fetch_historical_candles_paginated", side_effect=_fake_fetch), \
+         patch.object(strat, "get_strategy", return_value=_Probe()):
+        eng.run_strategy_backtest(pair="B-BTC_USDT", duration_days=20, margin_inr=10000.0, leverage=10, usd_inr=85.0)
+
+    d15 = captured["df"]
+    ist = d15["dt_ist"].dt.strftime("%Y-%m-%d %H:%M")
+    row_0200 = d15[ist == "2026-11-15 02:00"].iloc[0]
+    row_0530 = d15[ist == "2026-11-15 05:30"].iloc[0]
+    # 02:00 IST on Nov 15 is still the Nov 14 UTC daily candle -> must use the Nov 14 box (built from Nov 13 close)
+    assert row_0200["date_str"] == "2026-11-14", row_0200["date_str"]
+    assert row_0530["date_str"] == "2026-11-15", row_0530["date_str"]
+    # Daily candle (opens 00:00 UTC) keyed by its UTC date
+    assert set(captured["daily"]["date_str"]) >= {"2026-11-14", "2026-11-15"}
+    print("  -> PASS: Backtest 15m candles keyed to UTC box day (05:30 AM IST rollover, no forming-candle lookahead).")
+
+
 if __name__ == "__main__":
+    # Deterministic default: unit tests must not depend on the LIVE universe regime (tests that need a
+    # specific regime patch compute_market_regime locally, which overrides this default).
+    import coindcx_engine as _eng_default
+    patch.object(
+        _eng_default, "compute_market_regime",
+        return_value={"regime": "RANGING_CHOP", "label": "RANGING / CHOP", "median_2d_pct": 0.0},
+    ).start()
     test_1_syntax_and_imports()
     test_2_simulated_200_ok_wallet_and_positions_no_recursion()
     test_3_ui_non_blocking_latency_gate()
@@ -2417,6 +2506,7 @@ if __name__ == "__main__":
     test_18_broken_box_acceptance_guard_and_shifted_flip()
     test_19_ab3_regime_guards_and_manual_9ema_vwap_execution()
     test_20_sl_prevention_suite_p0_p1_p2()
+    test_21_backtest_box_day_utc_keying_no_lookahead()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

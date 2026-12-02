@@ -3126,8 +3126,7 @@ class BoxPlusEma50200Strategy(Strategy):
             if not reg_map and df_daily is not None and len(df_daily) >= 18:
                 d = df_daily.copy().reset_index(drop=True)
                 if "date_str" not in d.columns:
-                    d["dt_ist"] = pd.to_datetime(d["timestamp"], unit="ms").dt.tz_localize("UTC").dt.tz_convert(IST)
-                    d["date_str"] = d["dt_ist"].dt.strftime("%Y-%m-%d")
+                    d["date_str"] = pd.to_datetime(d["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d")
                 e50_s = d["close"].ewm(span=50, adjust=False).mean().tolist()
                 e200_s = d["close"].ewm(span=200, adjust=False).mean().tolist()
                 closes = d["close"].tolist()

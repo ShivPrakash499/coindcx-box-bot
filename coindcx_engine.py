@@ -3274,10 +3274,12 @@ def run_strategy_backtest(
         df.attrs["df_5m"] = df_5m
 
     df['dt_ist'] = pd.to_datetime(df['timestamp'], unit='ms').dt.tz_localize('UTC').dt.tz_convert(IST)
-    df['date_str'] = df['dt_ist'].dt.strftime('%Y-%m-%d')
+    # Box / daily-context day key = UTC date (daily candles open & close at 00:00 UTC = 05:30 AM IST).
+    # Keying 15m candles by IST date leaked the still-forming daily candle into 00:00-05:29 IST entries.
+    df['date_str'] = pd.to_datetime(df['timestamp'], unit='ms', utc=True).dt.strftime('%Y-%m-%d')
 
     df_daily['dt_ist'] = pd.to_datetime(df_daily['timestamp'], unit='ms').dt.tz_localize('UTC').dt.tz_convert(IST)
-    df_daily['date_str'] = df_daily['dt_ist'].dt.strftime('%Y-%m-%d')
+    df_daily['date_str'] = pd.to_datetime(df_daily['timestamp'], unit='ms', utc=True).dt.strftime('%Y-%m-%d')
 
     strat_ctx = strat.prepare_backtest(df, df_daily)
 
@@ -3299,6 +3301,7 @@ def run_strategy_backtest(
     for idx, candle in enumerate(df_records):
         c_date = candle['date_str']
         c_time = candle['dt_ist']
+        c_box_day = get_box_trading_day_str(c_time)
         c_high = float(candle['high'])
         c_low = float(candle['low'])
         c_close = float(candle['close'])
@@ -3564,16 +3567,16 @@ def run_strategy_backtest(
 
                 current_equity += net_pnl_inr
 
-                entry_day = active_trade.get("entry_date", c_date)
-                day_realized_pnl[entry_day] = day_realized_pnl.get(entry_day, 0.0) + net_pnl_inr
-                if c_date != entry_day:
-                    day_realized_pnl[c_date] = day_realized_pnl.get(c_date, 0.0) + net_pnl_inr
+                entry_box_day = active_trade.get("entry_box_day", c_box_day)
+                day_realized_pnl[entry_box_day] = day_realized_pnl.get(entry_box_day, 0.0) + net_pnl_inr
+                if c_box_day != entry_box_day:
+                    day_realized_pnl[c_box_day] = day_realized_pnl.get(c_box_day, 0.0) + net_pnl_inr
 
-                # New Discipline Rule: STOP Trading for the day if 5% of total futures wallet is lost including fees
-                if day_realized_pnl.get(entry_day, 0.0) <= -max_daily_loss_inr:
-                    day_locked.add(entry_day)
-                if day_realized_pnl.get(c_date, 0.0) <= -max_daily_loss_inr:
-                    day_locked.add(c_date)
+                # Daily Loss Stop resets with the 05:30 AM IST (00:00 UTC) Box refresh, not at midnight IST
+                if day_realized_pnl.get(entry_box_day, 0.0) <= -max_daily_loss_inr:
+                    day_locked.add(entry_box_day)
+                if day_realized_pnl.get(c_box_day, 0.0) <= -max_daily_loss_inr:
+                    day_locked.add(c_box_day)
 
                 trades.append({
                     "trade_id": len(trades) + 1,
@@ -3609,8 +3612,8 @@ def run_strategy_backtest(
                 active_trade = None
                 last_exit_idx = idx
 
-        # Daily Discipline Gate: Only stop trading for the day if 5% of total futures wallet is lost including fees
-        if c_date in day_locked:
+        # Daily Discipline Gate: Lock until 05:30 AM IST Box refresh (00:00 UTC)
+        if c_box_day in day_locked:
             continue
 
         # If no active trade, ask the strategy whether this closed candle is an entry
@@ -3637,6 +3640,7 @@ def run_strategy_backtest(
                     "entry_time": c_time.strftime("%Y-%m-%d %H:%M"),
                     "entry_ts": int(c_ts),
                     "entry_date": c_date,
+                    "entry_box_day": c_box_day,
                     "entry_idx": idx,
                     "entry_price": entry_p,
                     "entry2_sweep": entry2_p,
@@ -4236,7 +4240,7 @@ def build_historical_regime_map(pairs: list[str] = None, duration_days: int = 30
     r14_by_d: dict[str, list[float]] = {}
     r5_by_d: dict[str, list[float]] = {}
     r2_by_d: dict[str, list[float]] = {}
-    today_str = datetime.now(IST).strftime("%Y-%m-%d")
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
     for p in pool:
         try:
@@ -4245,7 +4249,7 @@ def build_historical_regime_map(pairs: list[str] = None, duration_days: int = 30
                 continue
             df_d = df_d.copy().reset_index(drop=True)
             df_d["dt_ist"] = pd.to_datetime(df_d["timestamp"], unit="ms").dt.tz_localize("UTC").dt.tz_convert(IST)
-            df_d["date_str"] = df_d["dt_ist"].dt.strftime("%Y-%m-%d")
+            df_d["date_str"] = pd.to_datetime(df_d["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d")
             if str(df_d["date_str"].iloc[-1]) < today_str:
                 nxt = df_d.iloc[[-1]].copy()
                 nxt["timestamp"] = int(df_d["timestamp"].iloc[-1]) + 86400000
@@ -4536,7 +4540,7 @@ def sync_setup_from_main(reset_paper_wallet: bool = False) -> tuple[bool, str, d
         if not isinstance(main_setup, dict):
             return False, "Could not load Main live setup from Google Sheet (`_AutoTrade_State` / `_Live_Account_Sync`).", {}
         cfg = get_autotrade_config()
-        today = datetime.now(IST).strftime("%Y-%m-%d")
+        today = get_box_trading_day_str()
         now_s = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
         m_wallet = float(main_setup.get("wallet_balance_inr", 0.0) or 0.0)
         m_margin = float(main_setup.get("single_trade_margin_inr", 0.0) or 0.0)
@@ -5924,7 +5928,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 cur_pw = float(pw_snap_before.get("total_inr", 0.0) or 0.0)
                                 pw_after = round(max(0.0, cur_pw + net_inr), 2)
                                 tot_real_pnl = round(float(cur_cfg_p.get("paper_realized_pnl_inr", 0.0) or 0.0) + net_inr, 2)
-                                today_p = datetime.now(IST).strftime("%Y-%m-%d")
+                                today_p = get_box_trading_day_str()
                                 p_ds = cur_cfg_p.get("paper_daily_start_wallet")
                                 if not (isinstance(p_ds, dict) and p_ds.get("date") == today_p and float(p_ds.get("inr", 0.0) or 0.0) > 0):
                                     p_ds = {"date": today_p, "inr": round(cur_pw, 2)}
@@ -6218,13 +6222,37 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
     return {"is_occupied": False, "has_active_trade": False, "active_pair": None, "active_pairs": [], "count": 0, "max_slots": MAX_CONCURRENT_TRADES, "source": f"Slots Free (0/{MAX_CONCURRENT_TRADES} Active)"}
 
 
+def get_box_trading_day_str(dt: datetime | None = None) -> str:
+    """
+    Returns the UTC trading day key (`YYYY-MM-DD`) aligned with the 05:30 AM IST (00:00 UTC)
+    Daily Box refresh so the Daily Loss Stop does not reset prematurely at 12:00 AM IST.
+    """
+    if dt is None:
+        return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    if dt.tzinfo is None:
+        dt = IST.localize(dt)
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def box_trading_day_from_ist_str(ts_str: str) -> str:
+    """Maps an IST timestamp string (`YYYY-MM-DD HH:MM[ IST]`) to its 05:30 AM IST Box trading day key."""
+    s = str(ts_str or "").replace(" IST", "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+        try:
+            dt_naive = datetime.strptime(s[:19], fmt)
+            return IST.localize(dt_naive).astimezone(timezone.utc).strftime("%Y-%m-%d")
+        except Exception:
+            pass
+    return s[:10]
+
+
 def unlock_autotrade_daily_loss_stop(wallet: dict | None = None) -> dict:
     """
     Unlocks AutoTrade from the Sidebar when blocked by the 5% Daily Loss Stop (for example after
     transferring funds from the Futures Wallet to the INR Wallet, or resetting Staging Paper stop)
     by syncing today's start-wallet baseline to the current wallet balance and clearing `daily_loss_stop_hit`.
     """
-    today = datetime.now(IST).strftime("%Y-%m-%d")
+    today = get_box_trading_day_str()
     is_stg = is_staging_environment()
     if is_stg and not (isinstance(wallet, dict) and wallet.get("is_live_api") and not wallet.get("is_paper_wallet")):
         w = wallet if isinstance(wallet, dict) else get_paper_wallet_snapshot()
@@ -6246,17 +6274,17 @@ def unlock_autotrade_daily_loss_stop(wallet: dict | None = None) -> dict:
 
 def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, dict]:
     """
-    Live & Staging-Paper 5% Daily Loss Stop (IST day — SL Threshold AutoTrade Lock):
-      - On `main`: Day-start baseline = first verified live futures wallet balance after 00:00 IST.
+    Live & Staging-Paper 5% Daily Loss Stop (Box trading day 05:30 AM IST -> 05:30 AM IST / 00:00 UTC):
+      - On `main`: Day-start baseline = first verified live futures wallet balance after 05:30 AM IST (00:00 UTC Box refresh).
       - On `staging`: Enforces the EXACT SAME 5% Daily Loss Stop against Staging's mirrored virtual
         Paper Wallet (`paper_wallet_inr` vs `paper_daily_start_wallet`) so hitting SL thresholds locks
         Staging Paper AutoTrade identically to Main!
       - If (baseline - current) >= DAILY_WALLET_LOSS_STOP_PCT% of baseline -> block new trades until
-        next IST day (or until unlocked via `unlock_autotrade_daily_loss_stop` from the Sidebar).
+        05:30 AM IST Box refresh (00:00 UTC) (or until unlocked via `unlock_autotrade_daily_loss_stop` from the Sidebar).
     """
     import strategies as _strategies
     pct = float(getattr(_strategies, "DAILY_WALLET_LOSS_STOP_PCT", 5.0) or 5.0)
-    today = datetime.now(IST).strftime("%Y-%m-%d")
+    today = get_box_trading_day_str()
     cfg = get_autotrade_config()
     is_stg_paper = (
         isinstance(wallet, dict) and bool(wallet.get("is_paper_wallet"))
@@ -6288,7 +6316,7 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
             return True, (
                 f"5% Daily Loss Stop (Staging Paper): paper wallet down ₹{loss:,.2f} today "
                 f"(start ₹{start:,.2f} -> now ₹{cur:,.2f}, limit ₹{limit:,.2f}). "
-                f"Paper AutoTrade is locked until next IST day (or click 'Unlock AutoTrade' in sidebar)."
+                f"Paper AutoTrade is locked until 05:30 AM IST Box refresh (00:00 UTC) (or click 'Unlock AutoTrade' in sidebar)."
             ), info
         if cfg.get("daily_loss_stop_hit") == today:
             save_autotrade_config({"daily_loss_stop_hit": ""})
@@ -6313,7 +6341,7 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
             save_autotrade_config({"daily_loss_stop_hit": today})
         return True, (
             f"5% Daily Loss Stop: wallet down ₹{loss:,.2f} today (start ₹{start:,.2f} -> now ₹{cur:,.2f}, "
-            f"limit ₹{limit:,.2f}). Click 'Unlock AutoTrade' in the sidebar if you transferred funds out."
+            f"limit ₹{limit:,.2f}). Locked until 05:30 AM IST Box refresh (00:00 UTC) — click 'Unlock AutoTrade' in the sidebar if you transferred funds out."
         ), info
     if cfg.get("daily_loss_stop_hit") == today:
         save_autotrade_config({"daily_loss_stop_hit": ""})
@@ -7109,8 +7137,8 @@ def run_portfolio_single_slot_backtest(
                 still_open.append(t)
         closing.sort(key=lambda x: str(x["exit_time"]))
         for t in closing:
-            t_ent_day = str(t["entry_time"])[:10]
-            t_ext_day = str(t["exit_time"])[:10]
+            t_ent_day = box_trading_day_from_ist_str(str(t["entry_time"]))
+            t_ext_day = box_trading_day_from_ist_str(str(t["exit_time"]))
             if t_ext_day not in day_start_wallet:
                 day_start_wallet[t_ext_day] = max(1.0, current_wallet_inr)
             if t_ent_day not in day_start_wallet:
@@ -7145,7 +7173,7 @@ def run_portfolio_single_slot_backtest(
     last_ema_zone_by_pair: dict[str, tuple] = {}
     for _, tr in df_all.iterrows():
         ent_t = str(tr["entry_time"])
-        day_str = ent_t[:10]
+        day_str = box_trading_day_from_ist_str(ent_t)
         _settle_closed_trades(ent_t)
         if day_str not in day_start_wallet:
             day_start_wallet[day_str] = max(1.0, current_wallet_inr)
@@ -7781,6 +7809,9 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "_evaluate_smart_hybrid_runner_step": _evaluate_smart_hybrid_runner_step,
             "_find_matching_app_trade_record": _find_matching_app_trade_record,
             "_auto_protect_live_position_tp1_sl": _auto_protect_live_position_tp1_sl,
+            "get_box_trading_day_str": get_box_trading_day_str,
+            "box_trading_day_from_ist_str": box_trading_day_from_ist_str,
+            "sync_setup_from_main": sync_setup_from_main,
             "check_live_daily_loss_stop": check_live_daily_loss_stop,
             "unlock_autotrade_daily_loss_stop": unlock_autotrade_daily_loss_stop,
             "classify_universe_regime_from_stats": classify_universe_regime_from_stats,
