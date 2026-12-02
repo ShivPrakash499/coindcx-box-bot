@@ -4661,7 +4661,7 @@ def get_autotrade_config() -> dict:
         "email_alerts_enabled": False if (_is_stg or _is_exp) else True,
         "paper_only": (_is_stg or _is_exp),
         "autotrade_strategy_mode": "box_plus_ema50_200_regime",
-        "fixed_risk_sizing_enabled": True,
+        "fixed_risk_sizing_enabled": False,
         "fixed_risk_pct": DEFAULT_FIXED_RISK_PCT,
         "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
         "wallet_balance_inr": 47287.18,
@@ -6517,56 +6517,6 @@ def execute_autotrade_two_entry_signal(
 
     direction = str(sig.get("signal") or sig.get("direction", "LONG")).upper()
     norm_dir = "LONG" if direction in ("LONG", "BUY") else "SHORT"
-    sig_strat_id_pre = str(sig.get("strategy_id") or "box_theory")
-    allow_mode_override_pre = bool(sig.get("manual_override", False))
-
-    if not allow_mode_override_pre:
-        # P1-1: Correlated Same-Direction Cap (max 2 simultaneous same-direction positions/orders)
-        same_dir_pairs: list[str] = []
-        for _lp in (live_ex_pos or []):
-            if not isinstance(_lp, dict) or not _lp.get("pair"):
-                continue
-            _lp_dir_raw = str(_lp.get("direction") or "").upper()
-            _lp_ap = float(_lp.get("active_pos", 0.0) or 0.0)
-            _lp_dir = _lp_dir_raw if _lp_dir_raw in ("LONG", "SHORT") else ("LONG" if _lp_ap > 0 else ("SHORT" if _lp_ap < 0 else ""))
-            if _lp_dir == norm_dir and str(_lp["pair"]) not in same_dir_pairs:
-                same_dir_pairs.append(str(_lp["pair"]))
-        for _eo in (open_entry_orders or []):
-            if not isinstance(_eo, dict) or not _eo.get("pair"):
-                continue
-            _eo_dir = "LONG" if str(_eo.get("side") or "").upper() in ("BUY", "LONG") else "SHORT"
-            if _eo_dir == norm_dir and str(_eo["pair"]) not in same_dir_pairs:
-                same_dir_pairs.append(str(_eo["pair"]))
-        for _lkp, _lkv in _get_active_locks_map(cfg).items():
-            if bool(_lkv.get("is_live_exchange")) == (not staging_paper_only):
-                if (_now_chk - float(_lkv.get("opened_ts", 0.0) or 0.0)) < ENTRY1_LIMIT_EXPIRY_SEC or (not bool(_lkv.get("entry1_pending"))):
-                    _lk_dir = str(_lkv.get("direction") or "").upper()
-                    if _lk_dir in ("LONG", "BUY", "SHORT", "SELL"):
-                        _lk_norm = "LONG" if _lk_dir in ("LONG", "BUY") else "SHORT"
-                        if _lk_norm == norm_dir and str(_lkp) not in same_dir_pairs:
-                            same_dir_pairs.append(str(_lkp))
-        if len(same_dir_pairs) >= MAX_SAME_DIRECTION_TRADES:
-            return False, (
-                f"Same-Direction Risk Guard ({len(same_dir_pairs)}/{MAX_SAME_DIRECTION_TRADES} {norm_dir} trades active: "
-                f"{', '.join(same_dir_pairs[:MAX_SAME_DIRECTION_TRADES])}): Blocking correlated {norm_dir} on {pair}."
-            ), {"same_direction_pairs": same_dir_pairs, "direction": norm_dir}
-
-        # P1-2: Pre-UTC-Rollover Box Blackout (04:00-06:30 IST / 22:30-01:00 UTC)
-        if sig_strat_id_pre == "box_theory" and is_in_box_rollover_blackout():
-            return False, (
-                f"Box Rollover Blackout Guard (04:00–06:30 IST / 22:30–01:00 UTC): "
-                f"Skipping fresh Box {norm_dir} on {pair} during daily candle reset window."
-            ), {"strategy_id": sig_strat_id_pre, "rollover_blackout": True}
-
-        # P0-2: Real-Time BTC Leader Impulse Veto on counter-impulse altcoin Box fades
-        _btc_veto, _btc_veto_msg = check_btc_impulse_veto(pair, norm_dir, sig_strat_id_pre)
-        if _btc_veto:
-            return False, _btc_veto_msg, {"btc_impulse_veto": True, "direction": norm_dir}
-
-        # Variant 5: BTC 1H EMA50/200 Intraday Trend Gate (blocks counter-trend entries vs BTC 1H)
-        _btc_1h_blk, _btc_1h_msg = check_btc_1h_ema_trend_gate(pair, norm_dir)
-        if _btc_1h_blk:
-            return False, _btc_1h_msg, {"btc_1h_trend_gate": True, "direction": norm_dir}
 
     # Hard Daily 50 & 200 EMA Bias Guard before placing any AutoTrade order
     # Always verify against fresh compute_market_bias(pair) if sig_levels is missing or to prevent stale signals
@@ -6615,36 +6565,24 @@ def execute_autotrade_two_entry_signal(
                 f"AutoTrade Mode Guard: Bear-Only 15m 50/200 EMA mode skips {norm_dir} EMA entries on {pair} "
                 f"(switch to Combo: Regime-Adaptive or Bull & Bear EMA to enable Bullish EMA Longs)."
             ), {"strategy_id": sig_strat_id, "mode": auto_mode, "direction": norm_dir}
-        if auto_mode == "box_plus_ema50_200_regime":
+        if auto_mode == "box_plus_ema50_200_regime" and sig_strat_id == "ema50_200":
+            # Daemon v33 Regime-Adaptive: Box Sweep active in all 3 regimes; 15m 50/200 EMA gated by regime
             reg_info = compute_market_regime()
             cur_reg = str(reg_info.get("regime", "RANGING_CHOP"))
-            # AB-3 Regime Guards on Box Theory Sweep:
-            if sig_strat_id == "box_theory":
-                if cur_reg == "STRONG_UPTREND":
-                    return False, (
-                        f"AB-3 Regime Guard (STRONG UPTREND): Box Sweep is paused in strong uptrends "
-                        f"(running 15m 50/200 EMA LONGs only); skipping Box {norm_dir} on {pair}."
-                    ), {"strategy_id": sig_strat_id, "mode": auto_mode, "regime": cur_reg, "direction": norm_dir}
-                if cur_reg == "STRONG_DOWNTREND" and norm_dir == "LONG":
-                    return False, (
-                        f"AB-3 No-Bear-Long Guard (STRONG DOWNTREND): Blocking counter-regime Box LONG on {pair} "
-                        f"(Box SHORTs & 15m 50/200 EMA SHORTs active)."
-                    ), {"strategy_id": sig_strat_id, "mode": auto_mode, "regime": cur_reg, "direction": norm_dir}
-            if sig_strat_id == "ema50_200":
-                if cur_reg == "RANGING_CHOP":
-                    return False, (
-                        f"Market Regime Guard ({reg_info.get('label', 'RANGING / CHOP')}): Market is ranging "
-                        f"(2d median {reg_info.get('median_2d_pct', 0.0):+.2f}%), auto-pausing 15m 50/200 EMA on {pair} "
-                        f"and trading Box Theory Sweep only."
-                    ), {"strategy_id": sig_strat_id, "mode": auto_mode, "regime": cur_reg}
-                if cur_reg == "STRONG_DOWNTREND" and norm_dir != "SHORT":
-                    return False, (
-                        f"Market Regime Guard (STRONG DOWNTREND): Blocking counter-regime {norm_dir} EMA entry on {pair}."
-                    ), {"strategy_id": sig_strat_id, "mode": auto_mode, "regime": cur_reg}
-                if cur_reg == "STRONG_UPTREND" and norm_dir != "LONG":
-                    return False, (
-                        f"Market Regime Guard (STRONG UPTREND): Blocking counter-regime {norm_dir} EMA entry on {pair}."
-                    ), {"strategy_id": sig_strat_id, "mode": auto_mode, "regime": cur_reg}
+            if cur_reg == "RANGING_CHOP":
+                return False, (
+                    f"Market Regime Guard ({reg_info.get('label', 'RANGING / CHOP')}): Market is ranging "
+                    f"(2d median {reg_info.get('median_2d_pct', 0.0):+.2f}%), auto-pausing 15m 50/200 EMA on {pair} "
+                    f"and trading Box Theory Sweep only."
+                ), {"strategy_id": sig_strat_id, "mode": auto_mode, "regime": cur_reg}
+            if cur_reg == "STRONG_DOWNTREND" and norm_dir != "SHORT":
+                return False, (
+                    f"Market Regime Guard (STRONG DOWNTREND): Blocking counter-regime {norm_dir} EMA entry on {pair}."
+                ), {"strategy_id": sig_strat_id, "mode": auto_mode, "regime": cur_reg}
+            if cur_reg == "STRONG_UPTREND" and norm_dir != "LONG":
+                return False, (
+                    f"Market Regime Guard (STRONG UPTREND): Blocking counter-regime {norm_dir} EMA entry on {pair}."
+                ), {"strategy_id": sig_strat_id, "mode": auto_mode, "regime": cur_reg}
         if sig_strat_id == "ema50_200":
             open_ema_cnt = count_open_ema50_200_slots(
                 live_positions=live_ex_pos if live_ex_pos is not None else [],
@@ -6721,47 +6659,8 @@ def execute_autotrade_two_entry_signal(
                 f"(< 0.35% minimum buffer). Aborting {pair} to prevent instant stop-out."
             ), {"entry1_px": entry1_px, "sl_px": sl_px}
 
-    # P2-1: Box TP1 R:R Floor (>= 0.75) to reject severely inverted Box sweeps (e.g. AVAX 0.53 / DOGE 0.65)
-    if (not allow_mode_override) and sig_strat_id == "box_theory" and entry1_px > 0 and sl_px > 0 and tp1_px > 0:
-        _sl_d = abs(sl_px - entry1_px)
-        _tp1_d = abs(tp1_px - entry1_px)
-        _tp1_rr = (_tp1_d / _sl_d) if _sl_d > 0 else 0.0
-        _min_rr = float(cfg.get("box_min_tp1_rr", BOX_MIN_TP1_RR) or BOX_MIN_TP1_RR)
-        if _min_rr > 0 and _tp1_rr < _min_rr:
-            return False, (
-                f"Inverted Box R:R Guard: TP1 R:R {_tp1_rr:.2f} < {_min_rr:.2f} "
-                f"(Entry ${entry1_px}, TP1 ${tp1_px}, SL ${sl_px}). Skipping poor-payoff sweep on {pair}."
-            ), {"tp1_rr": round(_tp1_rr, 2), "min_rr": _min_rr}
-
-    # P0-1: Fixed Fractional Risk Sizing (1.5% wallet equity risk per trade, capped at slot max margin)
-    _fixed_risk_on = (not allow_mode_override) and (not honor_custom_margin) and bool(cfg.get("fixed_risk_sizing_enabled", True))
-    if _fixed_risk_on and entry1_px > 0 and sl_px > 0:
-        _risk_pct = float(cfg.get("fixed_risk_pct", DEFAULT_FIXED_RISK_PCT) or DEFAULT_FIXED_RISK_PCT)
-        _w_ref = 0.0
-        if isinstance(_wallet_now, dict) and (_wallet_now.get("is_live_api") or _wallet_now.get("is_paper_wallet")):
-            _w_ref = float(_wallet_now.get("total_inr", 0.0) or 0.0)
-        if _w_ref <= 0:
-            _w_ref = float(cfg.get("paper_wallet_inr", 0.0) or 0.0) if staging_paper_only else float(cfg.get("wallet_balance_inr", 0.0) or 0.0)
-        if _w_ref <= 0:
-            _w_ref = float(margin_inr) * max(1, max_slots)
-        _risk_m, _risk_note = compute_risk_based_margin_inr(
-            wallet_inr=_w_ref,
-            entry_px=entry1_px,
-            sl_px=sl_px,
-            leverage=lev,
-            risk_pct=_risk_pct,
-            max_slot_margin_inr=margin_inr,
-        )
-        if _risk_m <= 0:
-            return False, _risk_note, {"entry1_px": entry1_px, "sl_px": sl_px}
-        if _enforce_free_margin:
-            _avail_chk = float((_wallet_now or {}).get("available_inr", _w_ref) or 0.0)
-            if _risk_m >= 2500.0 and (_avail_chk * 0.98) < (_risk_m * 0.90):
-                return False, (
-                    f"Insufficient Free Margin Guard: Free margin ₹{_avail_chk:,.2f} < 90% of risk-sized margin ₹{_risk_m:,.2f}."
-                ), {"wallet": _wallet_now, "risk_margin_inr": _risk_m}
-        margin_inr = _risk_m
-
+    # Daemon v33 Sizing: 100% Single-Slot Maker Limit margin (full 1/3 wallet or Sidebar margin;
+    # Arm E 1.5% risk shrink and Box R:R>=0.75 filter reverted to v33).
     tranche_margin_inr = (margin_inr * 0.5) if has_second_entry else margin_inr
     tranche_notional_usd = (tranche_margin_inr * lev) / u_inr
     qty1 = format_order_quantity(pair, tranche_notional_usd / entry1_px) if entry1_px > 0 else 0.0
@@ -6954,23 +6853,21 @@ def run_portfolio_single_slot_backtest(
     max_concurrent_trades: int = MAX_CONCURRENT_TRADES,
     daily_loss_stop_pct: float = None,
     enforce_free_margin_guard: bool = True,
-    use_fixed_risk_sizing: bool = True,
+    use_fixed_risk_sizing: bool = False,
     fixed_risk_pct: float = DEFAULT_FIXED_RISK_PCT,
-    enforce_btc_impulse_veto: bool = True,
-    enforce_same_dir_guard: bool = True,
-    enforce_rollover_blackout: bool = True,
+    enforce_btc_impulse_veto: bool = False,
+    enforce_same_dir_guard: bool = False,
+    enforce_rollover_blackout: bool = False,
     enforce_box_time_stop: bool = False,
-    min_box_tp1_rr: float = BOX_MIN_TP1_RR,
-    enforce_btc_1h_trend_gate: bool = True,
+    min_box_tp1_rr: float = 0.0,
+    enforce_btc_1h_trend_gate: bool = False,
+    enforce_4h_ema_zone_lock: bool = False,
 ) -> dict:
     """
-    Simulates the exact Main Live Portfolio Engine across the High-Volatility Futures Universe
-    with full Main-Parity & Arm E SL-Prevention Guards:
-      - Enforces Max Concurrent Portfolio Slots (default 3) & Max 2 Same-Direction Trades.
-      - Enforces 1.5% Fixed Fractional Risk Sizing (scaled dynamically by SL distance & wallet equity).
-      - Enforces Real-Time BTC 1H/4H Impulse Veto, 04:00-06:30 IST Box Rollover Blackout,
-        and Box TP1 >= 0.75 R:R Floor (optional `enforce_box_time_stop=False` after A/B testing).
-      - Enforces IST Daily Loss Stop / SL Threshold & <90% Free-Margin Anti-Crumb Guard.
+    Simulates the exact Daemon v33 Main Live Portfolio Engine across the High-Volatility Futures Universe:
+      - Enforces Max Concurrent Portfolio Slots (default 3, 1 per coin) & Max 2 EMA Slots.
+      - Uses full v33 Single-Slot Margin by default (optional Arm E / Variant 5 guards remain opt-in).
+      - Enforces 05:30 AM IST Daily 5% Loss Stop & <90% Free-Margin Anti-Crumb Guard.
     """
     import strategies as _strategies
     eff_wallet_inr = float(wallet_inr) if (wallet_inr and wallet_inr > 0) else (margin_inr / TRADE_ALLOCATION_FRACTION)
@@ -7273,7 +7170,7 @@ def run_portfolio_single_slot_backtest(
             if open_ema_bt >= MAX_EMA_CONCURRENT_TRADES:
                 blocked_ema += 1
                 continue
-            prev_z = last_ema_zone_by_pair.get(tr_pair)
+            prev_z = last_ema_zone_by_pair.get(tr_pair) if enforce_4h_ema_zone_lock else None
             cur_ep = float(tr.get("entry_price", 0.0) or 0.0)
             cur_dt = pd.to_datetime(ent_t)
             if prev_z and cur_ep > 0:

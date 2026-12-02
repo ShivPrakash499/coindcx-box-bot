@@ -448,14 +448,13 @@ def _check_box_breakout_state(
     lookback: int = 16,
 ) -> dict:
     """
-    Inspects the prior `lookback` closed 15m candles (default 16 candles = 4 hours) before `idx` to
-    distinguish a brief Liquidity Sweep (1-2 candles) from genuine Acceptance / Broken Box:
-      - `sh_broken` / `sl_broken`: >= 2 consecutive closes (or >= 3 total) beyond outer `SH` / `SL`.
-      - `rh_accepted` / `rl_accepted`: >= 4 consecutive closes (1 full hour) or >= 6 of last 8 closes
-        beyond `RH` / `RL` (prevents shorting `RH` after sustained acceptance above it, e.g. SOL/DOGE).
-      - Computes a Hybrid Reconfigured Box (`reconfig`: `SHIFTED_UP` / `SHIFTED_DOWN`) using Polarity
-        Zone Flip + Measured Move for Manual Chart / Execute / Signals ONLY (AutoTrade stays strictly
-        on Acceptance Guard Only — never fades broken boxes and never auto-trades flip trades).
+    Inspects the prior `lookback` closed 15m candles (default 16 candles = 4 hours) before `idx`:
+      - AutoTrade (`upper_box_broken` / `lower_box_broken`) uses exact Daemon v33 criteria:
+        >= 3 closed 15m candles beyond outer SH/SL + >= 0.8% extension + 15m EMA9/EMA50 alignment.
+        Trading inside [RH, SH] (Sell Zone) or [SL, RL] (Buy Zone) is normal zone activity, NOT broken.
+      - Manual-Only Shifted Box (`reconfig`: `SHIFTED_UP` / `SHIFTED_DOWN`) keeps Polarity Zone Flip +
+        Measured Move levels (`sh_broken`/`rh_accepted`, `sl_broken`/`rl_accepted`) for Manual Chart,
+        Execute, and Signals tabs ONLY (never AutoTraded).
     """
     cur = recs_15m[idx]
     prior = recs_15m[max(0, idx - lookback):idx]
@@ -463,11 +462,26 @@ def _check_box_breakout_state(
     c_high = float(cur["high"])
     c_low = float(cur["low"])
     c_close = float(cur["close"])
+    ema9_15m = float(cur.get("EMA9", c_close) or c_close)
 
     max_prior_high = max((float(x["high"]) for x in prior), default=c_high)
     min_prior_low = min((float(x["low"]) for x in prior), default=c_low)
     closes_above_sh = sum(1 for x in prior if sh > 0 and float(x["close"]) > sh)
     closes_below_sl = sum(1 for x in prior if sl > 0 and float(x["close"]) < sl)
+
+    # Daemon v33 AutoTrade broken-box rule (outer SH/SL only, with >=0.8% extension & 15m EMA9/50 alignment)
+    upper_box_broken = bool(
+        sh > 0
+        and closes_above_sh >= 3
+        and max_prior_high >= sh * 1.008
+        and ema9_15m > ema50_15m
+    )
+    lower_box_broken = bool(
+        sl > 0
+        and closes_below_sl >= 3
+        and min_prior_low <= sl * 0.992
+        and ema9_15m < ema50_15m
+    )
 
     def _max_consec(seq, pred):
         best = run = 0
@@ -493,8 +507,8 @@ def _check_box_breakout_state(
     rh_accepted = bool(rh > 0 and (consec_above_rh >= 4 or above_rh_8 >= 6))
     rl_accepted = bool(rl > 0 and (consec_below_rl >= 4 or below_rl_8 >= 6))
 
-    upper_box_broken = bool(sh_broken or rh_accepted)
-    lower_box_broken = bool(sl_broken or rl_accepted)
+    manual_upper_broken = bool(sh_broken or rh_accepted)
+    manual_lower_broken = bool(sl_broken or rl_accepted)
 
     # Hybrid Reconfigured Box Levels (Polarity Zone Flip + Measured Move — Manual Only)
     reconfig = None
@@ -502,7 +516,7 @@ def _check_box_breakout_state(
         box_h = max(rh - rl, rh * 0.020)
         up_band = min(max((sh - rh) if sh > rh else rh * 0.012, rh * 0.008), rh * 0.020)
         dn_band = min(max((rl - sl) if rl > sl > 0 else rl * 0.012, rl * 0.008), rl * 0.020)
-        if upper_box_broken and not lower_box_broken:
+        if manual_upper_broken and not manual_lower_broken:
             new_rl = sh if sh_broken else rh
             new_sl = rh if sh_broken else max(rl, rh - up_band)
             new_rh = new_rl + box_h
@@ -519,7 +533,7 @@ def _check_box_breakout_state(
                 "old_RH": rh,
                 "old_SH": sh,
             }
-        elif lower_box_broken and not upper_box_broken:
+        elif manual_lower_broken and not manual_upper_broken:
             new_rh = sl if sl_broken else rl
             new_sh = rl if sl_broken else min(rh, rl + dn_band)
             new_rl = max(new_rh * 0.50, new_rh - box_h)
@@ -2203,13 +2217,8 @@ def _detect_ema50_200_setup(
                     lb = min(idx, 12)
                     loc_low_3h = min(float(recs15[k]["low"]) for k in range(idx - lb, idx))
                     room_3h = c_close - loc_low_3h
-                    box_w = max(1e-9, rh - rl)
-                    z_pos = (c_close - rl) / box_w
-                    # 1. Bottom-of-Box Floor Guard (v34): never short in the extreme bottom 15% of the Daily Box [RL, RH],
-                    #    and in the bottom 35% require >=0.55% 3h structural room (prevents APT $0.4304 bottom-of-box traps).
-                    # 2. 3h Structure Guard: skip shorting directly into a 3h local double-bottom (<0.45% room).
-                    bottom_box_blocked = (z_pos < 0.15) or (idx >= 12 and z_pos < 0.35 and room_3h < c_close * 0.0055)
-                    if not bottom_box_blocked and room_3h >= c_close * 0.0045:
+                    # 3h Structure Guard (v33): skip shorting directly into a 3h local double-bottom (<0.45% room)
+                    if room_3h >= c_close * 0.0045:
                         stop_px = max(e200, reach_high) * 1.0025
                         if ((stop_px - c_close) / c_close) * 100.0 < 0.30:
                             stop_px = c_close * 1.004
@@ -2256,13 +2265,8 @@ def _detect_ema50_200_setup(
                     lb = min(idx, 12)
                     loc_high_3h = max(float(recs15[k]["high"]) for k in range(idx - lb, idx))
                     room_3h = loc_high_3h - c_close
-                    box_w = max(1e-9, rh - rl)
-                    z_top = (rh - c_close) / box_w
-                    # 1. Top-of-Box Ceiling Guard (v34): never buy in the extreme top 15% of the Daily Box [RL, RH],
-                    #    and in the top 35% require >=0.55% 3h structural room.
-                    # 2. 3h Structure Guard: skip longing directly into a 3h local double-top (<0.45% room).
-                    top_box_blocked = (z_top < 0.15) or (idx >= 12 and z_top < 0.35 and room_3h < c_close * 0.0055)
-                    if not top_box_blocked and room_3h >= c_close * 0.0045:
+                    # 3h Structure Guard (v33): skip longing directly into a 3h local double-top (<0.45% room)
+                    if room_3h >= c_close * 0.0045:
                         stop_px = min(e200, reach_low) * 0.9975
                         if ((c_close - stop_px) / c_close) * 100.0 < 0.30:
                             stop_px = c_close * 0.996
@@ -3046,11 +3050,11 @@ class BoxPlusEma50200Strategy(Strategy):
         self.allow_bull_ema = allow_bull_ema
         self.regime_adaptive = regime_adaptive
         if regime_adaptive:
-            self.timeframe = "AB-3 Regime-Adaptive: Bull=EMA-L | Bear=Box-S+EMA-S | Chop=Box L+S"
+            self.timeframe = "Regime-Adaptive (v33): Box Sweep (All Regimes) + Auto Bull/Bear 15m 50/200 EMA in Strong Trends"
             self.description = (
-                "AB-3 Regime-Adaptive Hybrid: STRONG UPTREND pauses Box Sweep & runs 15m 50/200 EMA LONGs only; "
-                "STRONG DOWNTREND blocks Box LONGs (No-Bear-Long Guard) & runs Box SHORTs + 15m 50/200 EMA SHORTs; "
-                "RANGING / CHOP runs Box Sweep (L+S, Broken-Box Guard) & pauses 15m 50/200 EMA."
+                "Daemon v33 Regime-Adaptive Routing: always runs Strategy 1 (15m Box Theory Sweep L+S in all regimes); "
+                "automatically activates Bull 15m 50/200 EMA Longs in STRONG UPTREND, Bear 15m 50/200 EMA Shorts "
+                "in STRONG DOWNTREND, and pauses EMA trend entries during RANGING / CHOP markets."
             )
         else:
             self.timeframe = (
@@ -3078,29 +3082,21 @@ class BoxPlusEma50200Strategy(Strategy):
         allow_box_flip: bool = False,
     ):
         levels = levels or self.compute_levels(pair)
-        if self.regime_adaptive:
-            reg = str(eng.compute_market_regime().get("regime", "RANGING_CHOP"))
-            # AB-3 STRONG_UPTREND: Pause Box Sweep -> run 15m 50/200 EMA LONGs only
-            if reg == "STRONG_UPTREND":
-                sig4 = self.s4.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
-                if sig4 and sig4.get("signal") == "LONG":
-                    return sig4
-                return {"signal": "NEUTRAL", "strategy_id": self.id, "strategy_name": self.name}
-            # AB-3 STRONG_DOWNTREND: No-Bear-Long Guard -> Box Sweep SHORTs + 15m 50/200 EMA SHORTs only
-            if reg == "STRONG_DOWNTREND":
-                sig1 = self.s1.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
-                if sig1 and sig1.get("signal") == "SHORT":
-                    return sig1
-                sig4 = self.s4.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
-                if sig4 and sig4.get("signal") == "SHORT":
-                    return sig4
-                return {"signal": "NEUTRAL", "strategy_id": self.id, "strategy_name": self.name}
-            # AB-3 RANGING_CHOP: Box Sweep L+S only (15m 50/200 EMA paused)
-            return self.s1.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
-
         sig1 = self.s1.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
         if sig1 and sig1.get("signal") in ("LONG", "SHORT"):
             return sig1
+        if self.regime_adaptive:
+            reg = str(eng.compute_market_regime().get("regime", "RANGING_CHOP"))
+            if reg == "RANGING_CHOP":
+                return sig1
+            sig4 = self.s4.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
+            if sig4 and (
+                (reg == "STRONG_DOWNTREND" and sig4.get("signal") == "SHORT")
+                or (reg == "STRONG_UPTREND" and sig4.get("signal") == "LONG")
+            ):
+                return sig4
+            return sig1
+
         sig4 = self.s4.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
         if sig4 and sig4.get("signal") in ("LONG", "SHORT"):
             return sig4
@@ -3150,29 +3146,25 @@ class BoxPlusEma50200Strategy(Strategy):
         return self.s1.backtest_has_context(candle, ctx["ctx1"])
 
     def backtest_entry(self, idx, candle, ctx, records):
-        if self.regime_adaptive:
-            day_reg = (ctx.get("regime_map") or {}).get(candle["date_str"], "RANGING_CHOP")
-            # AB-3 STRONG_UPTREND: Pause Box Sweep -> 15m 50/200 EMA LONGs only
-            if day_reg == "STRONG_UPTREND":
-                e4 = self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
-                return e4 if (e4 and e4.get("direction") == "LONG") else None
-            # AB-3 STRONG_DOWNTREND: No-Bear-Long Guard -> Box Sweep SHORTs + 15m 50/200 EMA SHORTs only
-            if day_reg == "STRONG_DOWNTREND":
-                e1 = self.s1.backtest_entry(idx, candle, ctx["ctx1"], records)
-                if e1 and e1.get("direction") == "SHORT":
-                    return e1
-                e4 = self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
-                return e4 if (e4 and e4.get("direction") == "SHORT") else None
-            # AB-3 RANGING_CHOP: Box Sweep L+S only (EMA paused)
-            return self.s1.backtest_entry(idx, candle, ctx["ctx1"], records)
         e1 = self.s1.backtest_entry(idx, candle, ctx["ctx1"], records)
         if e1:
             return e1
+        if self.regime_adaptive:
+            day_reg = (ctx.get("regime_map") or {}).get(candle["date_str"], "RANGING_CHOP")
+            if day_reg == "RANGING_CHOP":
+                return None
+            e4 = self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
+            if e4 and (
+                (day_reg == "STRONG_DOWNTREND" and e4.get("direction") == "SHORT")
+                or (day_reg == "STRONG_UPTREND" and e4.get("direction") == "LONG")
+            ):
+                return e4
+            return None
         return self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
 
 
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
-    ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive AB-3 [Bull: EMA-L • Bear: Box-S+EMA-S • Chop: Box L+S] (Recommended)"),
+    ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA] (Recommended)"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),
     ("box_theory", "Box Theory Sweep Only (v27)"),
@@ -3204,8 +3196,6 @@ def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
             reg = str(eng.compute_market_regime().get("regime", "RANGING_CHOP"))
             if reg == "RANGING_CHOP":
                 return ["box_theory"]
-            if reg == "STRONG_UPTREND":
-                return ["ema50_200"]  # AB-3: Pause Box Sweep in Strong Uptrend
         except Exception:
             pass
     return ["box_theory", "ema50_200"]
@@ -3222,8 +3212,8 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
     Ema9Vwap15mStrategy.id: Ema9Vwap15mStrategy(),
     "box_plus_ema50_200_regime": BoxPlusEma50200Strategy(
         sid="box_plus_ema50_200_regime",
-        name="Combo: Regime-Adaptive AB-3 [Box + Auto Trend EMA]",
-        short_lbl="Combo (AB-3 Regime-Adaptive)",
+        name="Combo: Regime-Adaptive v33 [Box + Auto Trend EMA]",
+        short_lbl="Combo (Regime-Adaptive v33)",
         allow_bull_ema=True,
         regime_adaptive=True,
     ),

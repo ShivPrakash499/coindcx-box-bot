@@ -1346,10 +1346,10 @@ def test_13_regime_adaptive_routing_and_structure_tp1():
         assert sm._autotrade_signal_eligible("ema50_200", "SHORT", "box_plus_ema50_200_regime") is False
 
     with patch.object(eng, "compute_market_regime", return_value={"regime": "STRONG_UPTREND", "label": "STRONG UPTREND", "median_2d_pct": 1.8}):
-        # AB-3: Box Sweep is paused in STRONG_UPTREND; only 15m 50/200 EMA LONGs run for AutoTrade
-        assert strat.autotrade_mode_strategy_ids("box_plus_ema50_200_regime") == ["ema50_200"]
-        assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_plus_ema50_200_regime") is False
-        assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_plus_ema50_200_regime") is False
+        # Daemon v33: Box Sweep active in all 3 regimes + 15m 50/200 EMA LONGs active in STRONG_UPTREND
+        assert strat.autotrade_mode_strategy_ids("box_plus_ema50_200_regime") == ["box_theory", "ema50_200"]
+        assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_plus_ema50_200_regime") is True
+        assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("ema50_200", "LONG", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("ema50_200", "SHORT", "box_plus_ema50_200_regime") is False
 
@@ -1510,17 +1510,17 @@ def test_14_v34_three_fixes_slot_margin_and_apt_box_floor():
                     f"Expected 6.5/9899.1 APT partial fill to keep entry1_pending=True, got {apt_lk}"
                 )
 
-            # --- FIX #3A: Bottom-of-Box APT 11:15 IST trap (z_pos=30.9% & room_3h=0.49%) & Extreme Bottom 15% blocked ---
+            # --- FIX #3A (v33 parity): 3h double-bottom (<0.45% room) blocked; v34 bottom-of-box filter reverted ---
             apt_box = {"trend_bias": "BEARISH", "RH": 0.4548, "RL": 0.4195, "MID": 0.4371, "SH": 0.4623, "SL": 0.4132}
             apt_recs = [{"open": 0.4312, "high": 0.4318, "low": 0.4283, "close": 0.4310} for _ in range(12)] + [
                 {"open": 0.4312, "high": 0.4323, "low": 0.4301, "close": 0.4311},
-                {"open": 0.4311, "high": 0.4322, "low": 0.4295, "close": 0.4304},  # z_pos = 30.9%, room_3h to 0.4283 = 0.488% < 0.55%!
+                {"open": 0.4311, "high": 0.4322, "low": 0.4295, "close": 0.4304},  # room_3h = 0.488% >= 0.45% (allowed in v33!)
             ]
-            sig_apt_bot = strat._detect_ema50_200_setup(
+            sig_apt_v33 = strat._detect_ema50_200_setup(
                 apt_recs, 13, apt_box, ema50_val=0.4317, ema200_val=0.4409,
                 prior_e50=[0.4318] * 6, prior_e200=[0.4410] * 6, allow_bear=True, allow_bull=False,
             )
-            assert sig_apt_bot is None, f"Expected APT bottom-of-box 0.49% dead-zone short blocked, got {sig_apt_bot}"
+            assert sig_apt_v33 is not None and sig_apt_v33["direction"] == "SHORT", f"Expected v33 EMA50/200 short allowed when room_3h >= 0.45%, got {sig_apt_v33}"
 
             # --- FIX #3B: Post-Nudge < 0.35% SL Price-Drift Guard (RENDER $1.4080 vs $1.4085 SL) ---
             eng.clear_autotrade_active_lock()
@@ -1539,7 +1539,7 @@ def test_14_v34_three_fixes_slot_margin_and_apt_box_floor():
                 )
                 assert not ok_dr and "Price Drift Guard" in msg_dr, f"Expected <0.35% SL drift guard block on RENDER, got {ok_dr} {msg_dr}"
 
-            # --- FIX #3C: 4h (240m) Same-Price-Zone (0.8%) AutoTrade Re-Entry Lock in signal_monitor ---
+            # --- FIX #3C (v33 parity): 60m cooldown blocks immediate re-entry within 60m, allows after 60m ---
             temp_state = os.path.join(tmpdir, "alert_state.json")
             key_apt = "ema50_200|B-APT_USDT|EMA50_200|SHORT"
             fake_apt_sig = {
@@ -1551,10 +1551,10 @@ def test_14_v34_three_fixes_slot_margin_and_apt_box_floor():
             with patch.object(sm, "STATE_FILE", temp_state), \
                  patch.dict(sm._MEM_STATE, {
                      key_apt: {
-                         "candle_ts": int(time.time() * 1000) - 8100000,
-                         "sent_at": time.time() - 8100.0,       # 2h 15m ago (< 4h!)
+                         "candle_ts": int(time.time() * 1000) - 1800000,
+                         "sent_at": time.time() - 1800.0,       # 30m ago (< 60m cooldown!)
                          "autotraded": True,
-                         "autotraded_at": time.time() - 8100.0, # 2h 15m ago (< 4h!)
+                         "autotraded_at": time.time() - 1800.0, # 30m ago (< 60m cooldown!)
                          "direction": "SHORT",
                          "entry": 0.4319,                       # within 0.8% of 0.4320!
                      }
@@ -1566,7 +1566,7 @@ def test_14_v34_three_fixes_slot_margin_and_apt_box_floor():
                  patch.object(eng, "execute_autotrade_two_entry_signal") as mock_exec_auto:
                 sm._LAST_SCAN_CACHE["results"] = []
                 res_re = sm.scan_and_alert(pairs=["B-APT_USDT"], send=False, strategy_ids=["ema50_200"], autotrade=True)
-                assert not mock_exec_auto.called, f"Expected 4h same-zone lock to block 2h15m APT re-entry, got {res_re}"
+                assert not mock_exec_auto.called, f"Expected 60m same-zone cooldown to block 30m APT re-entry, got {res_re}"
 
     print("  -> PASS: All 3 v34 Fixes (Strict 3-Slot/Partial-Fill, Exact Sidebar Margin/No Crumbs, Box-Floor/SL-Drift/4h Lock) verified!")
 
@@ -1952,18 +1952,27 @@ def test_18_broken_box_acceptance_guard_and_shifted_flip():
         "bias": "BEARISH", "trend_bias": "BEARISH",
     }
 
-    # 1. DOGE/SOL scenario: >=4 consecutive 15m closes > RH (even with 0 closes > SH) blocks SHORT fade!
+    # 1. v33 AutoTrade broken-box uses outer SH/SL (>=3 closes + >=0.8% ext + EMA9/50);
+    #    meanwhile RH acceptance STILL triggers Manual-Only Shifted-Box Flip (`reconfig`)!
     doge_recs = [
         {"open": 0.0564, "high": 0.0569, "low": 0.0563, "close": 0.0567, "EMA9": 0.0566, "EMA50": 0.0559, "date_str": "2026-11-26", "timestamp": 1795600000000 + i * 900000}
         for i in range(6)
     ]
     doge_recs.append({"open": 0.0567, "high": 0.0568, "low": 0.0561, "close": 0.0562, "EMA9": 0.0565, "EMA50": 0.0559, "date_str": "2026-11-26", "timestamp": 1795600000000 + 6 * 900000})
     brk_doge = strat._check_box_breakout_state(doge_recs, 6, doge_box["RH"], doge_box["RL"], doge_box["SH"], doge_box["SL"], 0.0559)
-    assert brk_doge["upper_box_broken"] is True and brk_doge["rh_accepted"] is True and brk_doge["sh_broken"] is False
-    doge_ctx = {"boxes": {"2026-11-26": doge_box}, "ema50_15m": [0.0559] * len(doge_recs), "ema9_15m": [0.0565] * len(doge_recs)}
-    assert s1.backtest_entry(6, doge_recs[6], doge_ctx, doge_recs) is None, "Acceptance guard must block broken-box SHORT"
+    assert brk_doge["upper_box_broken"] is False and brk_doge["rh_accepted"] is True and brk_doge["reconfig"]["state"] == "SHIFTED_UP"
+    # True v33 outer SH break (>=3 closes > SH + >=0.8% ext + EMA9 > EMA50) blocks AutoTrade SHORT
+    doge_sh_ext = [
+        {"open": 0.0574, "high": 0.0579, "low": 0.0573, "close": 0.0577, "EMA9": 0.0575, "EMA50": 0.0559, "date_str": "2026-11-26", "timestamp": 1795600000000 + i * 900000}
+        for i in range(4)
+    ]
+    doge_sh_ext.append({"open": 0.0577, "high": 0.0578, "low": 0.0561, "close": 0.0562, "EMA9": 0.0568, "EMA50": 0.0559, "date_str": "2026-11-26", "timestamp": 1795600000000 + 4 * 900000})
+    brk_sh_ext = strat._check_box_breakout_state(doge_sh_ext, 4, doge_box["RH"], doge_box["RL"], doge_box["SH"], doge_box["SL"], 0.0559)
+    assert brk_sh_ext["upper_box_broken"] is True
+    doge_ctx = {"boxes": {"2026-11-26": doge_box}, "ema50_15m": [0.0559] * len(doge_sh_ext), "ema9_15m": [0.0568] * len(doge_sh_ext)}
+    assert s1.backtest_entry(4, doge_sh_ext[4], doge_ctx, doge_sh_ext) is None, "v33 outer-SH broken-box guard must block SHORT"
 
-    # 2. Symmetric lower-box acceptance: >=4 consecutive closes < RL blocks LONG fade!
+    # 2. Symmetric lower-box: RL acceptance triggers Manual SHIFTED_DOWN while v33 outer-SL break blocks AutoTrade LONG
     dn_box = {**doge_box, "bias": "BULLISH", "trend_bias": "BULLISH", "EMA50": 0.0510, "EMA200": 0.0490}
     dn_recs = [
         {"open": 0.0530, "high": 0.05305, "low": 0.0525, "close": 0.0527, "EMA9": 0.0528, "EMA50": 0.0536, "date_str": "2026-11-26", "timestamp": 1795600000000 + i * 900000}
@@ -1971,9 +1980,16 @@ def test_18_broken_box_acceptance_guard_and_shifted_flip():
     ]
     dn_recs.append({"open": 0.0527, "high": 0.0533, "low": 0.0526, "close": 0.0532, "EMA9": 0.0529, "EMA50": 0.0536, "date_str": "2026-11-26", "timestamp": 1795600000000 + 5 * 900000})
     brk_dn = strat._check_box_breakout_state(dn_recs, 5, dn_box["RH"], dn_box["RL"], dn_box["SH"], dn_box["SL"], 0.0536)
-    assert brk_dn["lower_box_broken"] is True and brk_dn["rl_accepted"] is True and brk_dn["sl_broken"] is False
-    dn_ctx = {"boxes": {"2026-11-26": dn_box}, "ema50_15m": [0.0536] * len(dn_recs), "ema9_15m": [0.0529] * len(dn_recs)}
-    assert s1.backtest_entry(5, dn_recs[5], dn_ctx, dn_recs) is None, "Acceptance guard must block broken-box LONG"
+    assert brk_dn["lower_box_broken"] is False and brk_dn["rl_accepted"] is True and brk_dn["reconfig"]["state"] == "SHIFTED_DOWN"
+    dn_sl_ext = [
+        {"open": 0.0520, "high": 0.0521, "low": 0.0516, "close": 0.0517, "EMA9": 0.0520, "EMA50": 0.0536, "date_str": "2026-11-26", "timestamp": 1795600000000 + i * 900000}
+        for i in range(4)
+    ]
+    dn_sl_ext.append({"open": 0.0517, "high": 0.0533, "low": 0.0516, "close": 0.0532, "EMA9": 0.0525, "EMA50": 0.0536, "date_str": "2026-11-26", "timestamp": 1795600000000 + 4 * 900000})
+    brk_dn_ext = strat._check_box_breakout_state(dn_sl_ext, 4, dn_box["RH"], dn_box["RL"], dn_box["SH"], dn_box["SL"], 0.0536)
+    assert brk_dn_ext["lower_box_broken"] is True
+    dn_ctx = {"boxes": {"2026-11-26": dn_box}, "ema50_15m": [0.0536] * len(dn_sl_ext), "ema9_15m": [0.0525] * len(dn_sl_ext)}
+    assert s1.backtest_entry(4, dn_sl_ext[4], dn_ctx, dn_sl_ext) is None, "v33 outer-SL broken-box guard must block LONG"
 
     # 3. Genuine 1-bar liquidity sweep above RH still fires valid SHORT
     sweep_recs = [
@@ -2044,17 +2060,18 @@ def test_19_ab3_regime_guards_and_manual_9ema_vwap_execution():
     import signal_monitor as sm
     import email_notifier as em
 
-    # 1. AB-3 Regime-Adaptive routing across all 3 market regimes
+    # 1. Daemon v33 Regime-Adaptive routing across all 3 market regimes (Box Sweep active in ALL 3 regimes!)
     with patch.object(eng, "compute_market_regime", return_value={"regime": "STRONG_UPTREND", "label": "STRONG UPTREND", "median_2d_pct": 3.5}):
-        assert strat.autotrade_mode_strategy_ids("box_plus_ema50_200_regime") == ["ema50_200"]
-        assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_plus_ema50_200_regime") is False
-        assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_plus_ema50_200_regime") is False
+        assert strat.autotrade_mode_strategy_ids("box_plus_ema50_200_regime") == ["box_theory", "ema50_200"]
+        assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_plus_ema50_200_regime") is True
+        assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("ema50_200", "LONG", "box_plus_ema50_200_regime") is True
+        assert sm._autotrade_signal_eligible("ema50_200", "SHORT", "box_plus_ema50_200_regime") is False
         assert sm._autotrade_signal_eligible("ema9_vwap_15m", "LONG", "box_plus_ema50_200_regime") is False
 
     with patch.object(eng, "compute_market_regime", return_value={"regime": "STRONG_DOWNTREND", "label": "STRONG DOWNTREND", "median_2d_pct": -4.2}):
         assert strat.autotrade_mode_strategy_ids("box_plus_ema50_200_regime") == ["box_theory", "ema50_200"]
-        assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_plus_ema50_200_regime") is False  # No-Bear-Long Guard
+        assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("ema50_200", "SHORT", "box_plus_ema50_200_regime") is True
         assert sm._autotrade_signal_eligible("ema50_200", "LONG", "box_plus_ema50_200_regime") is False
@@ -2067,7 +2084,7 @@ def test_19_ab3_regime_guards_and_manual_9ema_vwap_execution():
         assert sm._autotrade_signal_eligible("ema50_200", "SHORT", "box_plus_ema50_200_regime") is False
         assert sm._autotrade_signal_eligible("ema9_vwap_15m", "LONG", "box_plus_ema50_200_regime") is False
 
-    # 2. AB-3 hard guards + Manual-Only enforcement in execute_autotrade_two_entry_signal
+    # 2. v33 Regime-Adaptive execution + Manual-Only enforcement in execute_autotrade_two_entry_signal
     box_lv = {"RH": 105.0, "RL": 95.0, "MID": 100.0, "SH": 107.0, "SL": 93.0, "trend_bias": "NEUTRAL"}
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
@@ -2078,28 +2095,28 @@ def test_19_ab3_regime_guards_and_manual_9ema_vwap_execution():
              patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
              patch.object(eng, "fetch_live_ticker", return_value={"last_price": 95.5}), \
              patch.object(eng, "compute_market_bias", return_value={"bias": "NEUTRAL"}), \
-             patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "NEUTRAL", "close": 90000.0, "ema50": 90000.0, "ema200": 90000.0}, clear=False), \
              patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
             eng.save_autotrade_config({"autotrade_strategy_mode": "box_plus_ema50_200_regime"})
 
-            # STRONG_UPTREND blocks Box Sweep AutoTrade
+            # Daemon v33: STRONG_UPTREND & STRONG_DOWNTREND both ALLOW Box Sweep AutoTrade (no AB-3 pause!)
             with patch.object(eng, "compute_market_regime", return_value={"regime": "STRONG_UPTREND", "label": "STRONG UPTREND", "median_2d_pct": 4.0}):
                 ok_u, msg_u, _ = eng.execute_autotrade_two_entry_signal(
                     pair="B-SOL_USDT",
                     sig={"signal": "LONG", "strategy_id": "box_theory", "entry": 95.5, "tp1": 99.0, "tp2": 105.0, "stop_loss": 92.5, "levels": box_lv},
                     single_trade_margin_inr=10000.0, leverage=10,
                 )
-                assert (not ok_u) and ("AB-3 Regime Guard" in msg_u), (ok_u, msg_u)
+                assert ok_u, f"Expected v33 Box Sweep LONG allowed in STRONG_UPTREND, got {(ok_u, msg_u)}"
+            eng.clear_autotrade_active_lock()
 
-            # STRONG_DOWNTREND blocks Box LONG (No-Bear-Long Guard)
             with patch.object(eng, "compute_market_regime", return_value={"regime": "STRONG_DOWNTREND", "label": "STRONG DOWNTREND", "median_2d_pct": -5.0}):
                 ok_d, msg_d, _ = eng.execute_autotrade_two_entry_signal(
                     pair="B-SOL_USDT",
                     sig={"signal": "LONG", "strategy_id": "box_theory", "entry": 95.5, "tp1": 99.0, "tp2": 105.0, "stop_loss": 92.5, "levels": box_lv},
                     single_trade_margin_inr=10000.0, leverage=10,
                 )
-                assert (not ok_d) and ("AB-3 No-Bear-Long Guard" in msg_d), (ok_d, msg_d)
+                assert ok_d, f"Expected v33 Box Sweep LONG allowed in STRONG_DOWNTREND (NEUTRAL bias), got {(ok_d, msg_d)}"
+            eng.clear_autotrade_active_lock()
 
             # 15m 9 EMA + VWAP is blocked for AutoTrade, allowed ONLY with manual_override=True
             sig_vwap = {
@@ -2276,45 +2293,18 @@ def test_20_sl_prevention_suite_p0_p1_p2():
             assert "B-BTC_USDT" in eng._get_active_locks_map(), "active_trade_locks was wiped by active_trade_lock=None!"
             eng.clear_autotrade_active_lock("B-BTC_USDT")
 
-            # Variant 5: Execute gate blocks SHORT when BTC 1H trend cache is BULL
-            with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "BULL", "close": 95000.0, "ema50": 93000.0, "ema200": 90000.0}, clear=False), \
-                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]):
-                ok_b1h, msg_b1h, meta_b1h = eng.execute_autotrade_two_entry_signal(
-                    pair="B-AVAX_USDT",
-                    sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 6.50, "tp1": 6.30, "tp2": 6.10, "stop_loss": 6.68, "levels": box_lv},
-                    single_trade_margin_inr=6666.67, leverage=10,
-                )
-                assert (not ok_b1h) and ("BTC 1H Trend Gate" in msg_b1h) and meta_b1h.get("btc_1h_trend_gate"), (ok_b1h, msg_b1h, meta_b1h)
-
-            # 3rd correlated SHORT MUST be blocked by Same-Direction Risk Guard
-            ok_3s, msg_3s, _ = eng.execute_autotrade_two_entry_signal(
-                pair="B-AVAX_USDT",
-                sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 6.504, "tp1": 6.4071, "tp2": 6.244, "stop_loss": 6.6853, "levels": box_lv},
-                single_trade_margin_inr=6666.67, leverage=10,
-            )
-            assert (not ok_3s) and ("Same-Direction Risk Guard" in msg_3s), (ok_3s, msg_3s)
-
-            # With only 1 SHORT open, AVAX inverted R:R = 0.53 (< 0.75) MUST be rejected by Inverted Box R:R Guard
-            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[{"pair": "B-DOGE_USDT", "direction": "SHORT", "active_pos": -100}]):
-                ok_rr, msg_rr, _ = eng.execute_autotrade_two_entry_signal(
+            # Daemon v33 parity: BTC 1H trend gate, Same-Dir cap, Inverted Box R:R floor, and 1.5% risk shrink are OFF for AutoTrade!
+            # Verify a 3rd same-direction SHORT executes at FULL v33 slot margin (~Rs.6,666.67) even when BTC 1H is BULL
+            with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "BULL", "close": 95000.0, "ema50": 93000.0, "ema200": 90000.0}, clear=False):
+                ok_v33_3s, msg_v33_3s, meta_v33_3s = eng.execute_autotrade_two_entry_signal(
                     pair="B-AVAX_USDT",
                     sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 6.504, "tp1": 6.4071, "tp2": 6.244, "stop_loss": 6.6853, "levels": box_lv},
                     single_trade_margin_inr=6666.67, leverage=10,
                 )
-                assert (not ok_rr) and ("Inverted Box R:R Guard" in msg_rr), (ok_rr, msg_rr)
-
-            # Opposite-direction LONG with valid R:R (>= 0.75) MUST be allowed in slot 3 when 2 SHORTs are open!
-            box_lv_long = {"RH": 7.0, "RL": 6.18, "MID": 6.58, "SH": 7.15, "SL": 6.03, "trend_bias": "NEUTRAL"}
-            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 6.20, "bid": 6.19, "ask": 6.21}):
-                ok_opp, msg_opp, meta_opp = eng.execute_autotrade_two_entry_signal(
-                    pair="B-AVAX_USDT",
-                    sig={"signal": "LONG", "strategy_id": "box_theory", "entry": 6.20, "tp1": 6.45, "tp2": 6.95, "stop_loss": 6.02, "levels": box_lv_long},
-                    single_trade_margin_inr=6666.67, leverage=10,
-                )
-                assert ok_opp, f"Opposite-direction LONG in 3rd slot failed unexpectedly: {msg_opp}"
-                # Also verify Fixed-Risk Margin sized down (~Rs.900-1200 instead of Rs.6,667) for ~3% SL!
-                m_used = float(meta_opp["lock"]["margin_inr"])
-                assert 800.0 <= m_used <= 1250.0, f"Expected ~Rs.1,000 risk-sized margin, got {m_used}"
+                assert ok_v33_3s, f"Expected v33 AutoTrade to allow 3rd SHORT without Arm E/Variant 5 blocks, got {(ok_v33_3s, msg_v33_3s)}"
+                m_used = float(meta_v33_3s["lock"]["margin_inr"])
+                assert abs(m_used - 6666.67) < 5.0, f"Expected full v33 slot margin ~Rs.6,666.67 (no 1.5% risk shrink), got {m_used}"
+                eng.clear_autotrade_active_lock("B-AVAX_USDT")
 
     # 5. P2-2: Sheet Retry on transient log_trade_closed failure (via run_portfolio mock offline)
     calls = {"n": 0}
@@ -2388,7 +2378,12 @@ def test_20_sl_prevention_suite_p0_p1_p2():
     import inspect as _inspect
     import pandas as _pd
     _sig_bt = _inspect.signature(eng.run_portfolio_single_slot_backtest)
-    assert "enforce_btc_1h_trend_gate" in _sig_bt.parameters and _sig_bt.parameters["enforce_btc_1h_trend_gate"].default is True
+    assert _sig_bt.parameters["enforce_btc_1h_trend_gate"].default is False
+    assert _sig_bt.parameters["use_fixed_risk_sizing"].default is False
+    assert _sig_bt.parameters["enforce_same_dir_guard"].default is False
+    assert _sig_bt.parameters["enforce_btc_impulse_veto"].default is False
+    assert _sig_bt.parameters["enforce_rollover_blackout"].default is False
+    assert _sig_bt.parameters["min_box_tp1_rr"].default == 0.0
 
     with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "BULL", "close": 95000.0, "ema50": 93000.0, "ema200": 90000.0}, clear=False):
         b_sh, m_sh = eng.check_btc_1h_ema_trend_gate("B-SOL_USDT", "SHORT")

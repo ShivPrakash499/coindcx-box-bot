@@ -103,15 +103,10 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str)
     if m == "box_plus_ema50_200_both":
         return strategy_id in ("box_theory", "ema50_200")
     if m == "box_plus_ema50_200_regime":
-        reg = str(eng.compute_market_regime().get("regime", "RANGING_CHOP"))
         if strategy_id == "box_theory":
-            # AB-3: Pause Box Sweep in STRONG_UPTREND; block Box LONG in STRONG_DOWNTREND; allow L+S in RANGING_CHOP
-            if reg == "STRONG_UPTREND":
-                return False
-            if reg == "STRONG_DOWNTREND":
-                return d == "SHORT"
-            return True
+            return True  # Daemon v33: Box Sweep active in all 3 regimes
         if strategy_id == "ema50_200":
+            reg = str(eng.compute_market_regime().get("regime", "RANGING_CHOP"))
             return (reg == "STRONG_DOWNTREND" and d == "SHORT") or (reg == "STRONG_UPTREND" and d == "LONG")
         return False
     return strategy_id == strat_registry.DEFAULT_STRATEGY_ID
@@ -311,7 +306,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                 if auto_mode == "box_plus_ema50_200_regime" and s.id in ("box_theory", "ema50_200"):
                     if not _autotrade_signal_eligible(s.id, sig.get("signal"), auto_mode):
                         reg_lbl = eng.compute_market_regime().get("label", "RANGING / CHOP")
-                        results.append({**row, "signal": None, "message": f"paused by AB-3 Regime-Adaptive mode ({reg_lbl})"})
+                        results.append({**row, "signal": None, "message": f"paused by v33 Regime-Adaptive mode ({reg_lbl})"})
                         continue
 
                 # 1-Crypto-at-a-Time Guard: If any crypto is already active, do not alert/open another crypto
@@ -364,18 +359,10 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                     last.get("candle_ts") == sig["candle_ts"] and bool(last.get("autotraded", False))
                 )
                 last_autotraded_at = float(last.get("autotraded_at", 0.0) or 0.0)
-                _prev_hist_tp1_won = any(
-                    isinstance(_h, dict)
-                    and _h.get("pair") == pair
-                    and bool(_h.get("tp1_hit", False))
-                    and float(_h.get("opened_ts", 0.0) or 0.0) >= (last_autotraded_at - 15.0)
-                    for _h in (auto_cfg.get("history") or [])[:15]
-                )
-                _zone_lock_sec = (COOLDOWN_MIN * 60) if _prev_hist_tp1_won else (SAME_SETUP_LOCK_MIN * 60)
                 already_autotraded_setup = (
                     bool(last.get("autotraded", False))
                     and same_price_zone
-                    and ((now_ts - last_autotraded_at) < _zone_lock_sec)
+                    and ((now_ts - last_autotraded_at) < COOLDOWN_MIN * 60)
                 )
 
                 if (
