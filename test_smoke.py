@@ -2002,7 +2002,13 @@ def test_18_broken_box_acceptance_guard_and_shifted_flip():
     assert brk_sw["upper_box_broken"] is False and brk_sw["reconfig"] is None
     sw_ctx = {"boxes": {"2026-11-26": doge_box}, "ema50_15m": [0.0551] * len(sweep_recs), "ema9_15m": [0.0556] * len(sweep_recs)}
     sw_bt = s1.backtest_entry(6, sweep_recs[6], sw_ctx, sweep_recs)
-    assert sw_bt is not None and sw_bt["direction"] == "SHORT", f"Valid 1-bar RH sweep must still fire SHORT, got {sw_bt}"
+    assert sw_bt is not None and sw_bt["direction"] == "SHORT", f"Valid 2-candle RH sweep + confirm must fire SHORT, got {sw_bt}"
+
+    # 3b. ARM_1 2-Candle Confirmation: single-candle sweep bar alone (prev never touched RH) MUST NOT fire
+    one_bar_recs = sweep_recs[:5] + [
+        {"open": 0.0562, "high": 0.0569, "low": 0.0558, "close": 0.0559, "EMA9": 0.0556, "EMA50": 0.0551, "date_str": "2026-11-26", "timestamp": 1795600000000 + 5 * 900000}
+    ]
+    assert s1.backtest_entry(5, one_bar_recs[5], sw_ctx, one_bar_recs) is None, "ARM_1 must block 1-candle sweep without prior sweep bar"
 
     # 4. Polarity Flip math: SH broken -> New RL = old SH, New SL = old RH; SL broken -> New RH = old SL, New SH = old RL
     sh_recs = [

@@ -690,16 +690,13 @@ class BoxTheorySweep(Strategy):
         out["shifted_box"] = brk_state.get("reconfig")
 
         # ------------------------------------------------------------------
-        # 1. SHORT SETUPS (Strictly 15m Confirmation, only when Upper Box is NOT already broken):
-        #    A: Outer Box RH or SH Liquidity Sweep + 15m Close Below RH (in BEARISH & NEUTRAL)
+        # 1. SHORT SETUPS (ARM_1 2-Candle Confirmation, only when Upper Box is NOT already broken):
+        #    A: Prior 15m candle swept RH or SH + Current 15m candle confirms RED & closes < prev close inside RH
         #    B: Daily 50 EMA Touch + 15m Bearish Rejection (in BEARISH, no 65% box filter)
         # ------------------------------------------------------------------
-        upper_wick_15m = c15_high - max(c15_open, c15_close)
-        has_bear_confirm_15m = (c15_close < c15_open and c15_close < prev_c15_close) or (
-            c15_close < c15_open and c15_range > 0 and (upper_wick_15m / c15_range) >= 0.30
-        )
-        swept_rh_15m = (not upper_box_broken) and (prev_c15_high >= rh or c15_high >= rh) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
-        swept_sh_15m = (not upper_box_broken) and (prev_c15_high >= sh or c15_high >= sh) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
+        has_bear_confirm_15m = (c15_close < c15_open) and (c15_close < prev_c15_close)
+        swept_rh_15m = (not upper_box_broken) and (prev_c15_high >= rh) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
+        swept_sh_15m = (not upper_box_broken) and (prev_c15_high >= sh) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
 
         rejected_rh_15m = (trend_bias in ("BEARISH", "NEUTRAL")) and swept_rh_15m and has_bear_confirm_15m
         rejected_sh_15m = (trend_bias in ("BEARISH", "NEUTRAL")) and swept_sh_15m and has_bear_confirm_15m
@@ -773,16 +770,13 @@ class BoxTheorySweep(Strategy):
                         return self._stamp(out)
 
         # ------------------------------------------------------------------
-        # 2. LONG SETUPS (Strictly 15m Confirmation):
-        #    C: Outer Box RL or SL Liquidity Sweep + 15m Close Above RL/SL (in BULLISH & NEUTRAL)
+        # 2. LONG SETUPS (ARM_1 2-Candle Confirmation):
+        #    C: Prior 15m candle swept RL or SL + Current 15m candle confirms GREEN & closes > prev close inside RL
         #    D: Daily 50 EMA Touch + 15m Bullish Rejection (in BULLISH, no 65% box filter)
         # ------------------------------------------------------------------
-        lower_wick_15m = min(c15_open, c15_close) - c15_low
-        has_bull_confirm_15m = (c15_close > c15_open and c15_close > prev_c15_close) or (
-            c15_close > c15_open and c15_range > 0 and (lower_wick_15m / c15_range) >= 0.30
-        )
-        swept_rl_15m = (not lower_box_broken) and (prev_c15_low <= rl or c15_low <= rl) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
-        swept_sl_15m = (not lower_box_broken) and (prev_c15_low <= sl or c15_low <= sl) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
+        has_bull_confirm_15m = (c15_close > c15_open) and (c15_close > prev_c15_close)
+        swept_rl_15m = (not lower_box_broken) and (prev_c15_low <= rl) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
+        swept_sl_15m = (not lower_box_broken) and (prev_c15_low <= sl) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
 
         rejected_rl_15m = (trend_bias in ("BULLISH", "NEUTRAL")) and swept_rl_15m and has_bull_confirm_15m
         rejected_sl_15m = (trend_bias in ("BULLISH", "NEUTRAL")) and swept_sl_15m and has_bull_confirm_15m
@@ -1153,14 +1147,11 @@ class BoxTheorySweep(Strategy):
         upper_box_broken = brk_bt["upper_box_broken"]
         lower_box_broken = brk_bt["lower_box_broken"]
 
-        # 1. SHORT SETUPS (Strictly 15m Confirmation, only when Upper Box is NOT already broken):
-        #    A: Outer Box RH or SH Sweep + 15m Close Below RH/SH
-        upper_wick = c_high - max(c_open, c_close)
-        has_bear_confirm = (c_close < c_open and c_close < p_close) or (
-            c_close < c_open and candle_range > 0 and (upper_wick / candle_range) >= 0.30
-        )
-        swept_rh_seq = (not upper_box_broken) and (p_high >= rh or c_high >= rh) and (c_close < rh) and (max(p_high, c_high) <= sh * 1.005)
-        swept_sh_seq = (not upper_box_broken) and (p_high >= sh or c_high >= sh) and (c_close < sh) and (c_close <= rh * 1.001) and (max(p_high, c_high) <= sh * 1.012)
+        # 1. SHORT SETUPS (ARM_1 2-Candle Confirmation, only when Upper Box is NOT already broken):
+        #    A: Prior 15m candle swept RH or SH + Current 15m candle confirms RED & closes < prev close inside RH
+        has_bear_confirm = (c_close < c_open) and (c_close < p_close)
+        swept_rh_seq = (not upper_box_broken) and (p_high >= rh) and (c_close < rh) and (max(p_high, c_high) <= sh * 1.005)
+        swept_sh_seq = (not upper_box_broken) and (p_high >= sh) and (c_close < sh) and (c_close <= rh * 1.001) and (max(p_high, c_high) <= sh * 1.012)
 
         swept_rh_rej = (bias in ("BEARISH", "NEUTRAL")) and swept_rh_seq and has_bear_confirm
         swept_sh_rej = (bias in ("BEARISH", "NEUTRAL")) and swept_sh_seq and has_bear_confirm
@@ -1206,14 +1197,11 @@ class BoxTheorySweep(Strategy):
                         "strategy_tag": "Strategy 1 (Box)",
                     }
 
-        # 2. LONG SETUPS (Strictly 15m Confirmation):
-        #    C: Outer Box RL or SL Sweep + 15m Close Above RL/SL
-        lower_wick = min(c_open, c_close) - c_low
-        has_bull_confirm = (c_close > c_open and c_close > p_close) or (
-            c_close > c_open and candle_range > 0 and (lower_wick / candle_range) >= 0.30
-        )
-        swept_rl_seq = (not lower_box_broken) and (p_low <= rl or c_low <= rl) and (c_close > rl) and (min(p_low, c_low) >= sl * 0.995)
-        swept_sl_seq = (not lower_box_broken) and (p_low <= sl or c_low <= sl) and (c_close > sl) and (c15_close >= rl * 0.999 if "c15_close" in locals() else c_close >= rl * 0.999) and (min(p_low, c_low) >= sl * 0.988)
+        # 2. LONG SETUPS (ARM_1 2-Candle Confirmation):
+        #    C: Prior 15m candle swept RL or SL + Current 15m candle confirms GREEN & closes > prev close inside RL
+        has_bull_confirm = (c_close > c_open) and (c_close > p_close)
+        swept_rl_seq = (not lower_box_broken) and (p_low <= rl) and (c_close > rl) and (min(p_low, c_low) >= sl * 0.995)
+        swept_sl_seq = (not lower_box_broken) and (p_low <= sl) and (c_close > sl) and (c_close >= rl * 0.999) and (min(p_low, c_low) >= sl * 0.988)
 
         swept_rl_rej = (bias in ("BULLISH", "NEUTRAL")) and swept_rl_seq and has_bull_confirm
         swept_sl_rej = (bias in ("BULLISH", "NEUTRAL")) and swept_sl_seq and has_bull_confirm
