@@ -2145,6 +2145,9 @@ def _compute_warmed_15m_emas(df_sub: pd.DataFrame) -> tuple[list[float], list[fl
     )
 
 
+EMA50_200_MAX_SL_DIST_PCT = 5.0  # Option A: 5.0% disaster SL cap when 15m 200 EMA gap exceeds 5%
+
+
 def _detect_ema50_200_setup(
     recs15: list[dict],
     idx: int,
@@ -2208,6 +2211,9 @@ def _detect_ema50_200_setup(
                     # 3h Structure Guard (v33): skip shorting directly into a 3h local double-bottom (<0.45% room)
                     if room_3h >= c_close * 0.0045:
                         stop_px = max(e200, reach_high) * 1.0025
+                        max_short_sl = c_close * (1.0 + EMA50_200_MAX_SL_DIST_PCT / 100.0)
+                        if stop_px > max_short_sl:
+                            stop_px = max_short_sl
                         if ((stop_px - c_close) / c_close) * 100.0 < 0.30:
                             stop_px = c_close * 1.004
                         rew_dist = c_close - rl
@@ -2256,6 +2262,9 @@ def _detect_ema50_200_setup(
                     # 3h Structure Guard (v33): skip longing directly into a 3h local double-top (<0.45% room)
                     if room_3h >= c_close * 0.0045:
                         stop_px = min(e200, reach_low) * 0.9975
+                        min_long_sl = c_close * (1.0 - EMA50_200_MAX_SL_DIST_PCT / 100.0)
+                        if stop_px < min_long_sl:
+                            stop_px = min_long_sl
                         if ((c_close - stop_px) / c_close) * 100.0 < 0.30:
                             stop_px = c_close * 0.996
                         rew_dist = rh - c_close
@@ -2410,9 +2419,11 @@ class Ema50200PullbackStrategy(Strategy):
 
         rh, rl = float(levels["RH"]), float(levels["RL"])
 
-        # SELL Limit Plan: entry near min(e50, live) / e50 ceiling, SL > e200, TP2 = RL
+        # SELL Limit Plan: entry near min(e50, live) / e50 ceiling, SL > e200 (capped at 5.0%), TP2 = RL
         s_ent = eng.round_asset_price(e50, px)
-        s_sl = eng.round_asset_price(max(e200 * 1.0025, s_ent * 1.004), px)
+        s_sl = eng.round_asset_price(
+            min(max(e200 * 1.0025, s_ent * 1.004), s_ent * (1.0 + EMA50_200_MAX_SL_DIST_PCT / 100.0)), px
+        )
         s_tp2 = eng.round_asset_price(rl if rl < s_ent * 0.992 else s_ent * 0.976, px)
         s_tp1_d = min(abs(s_ent - s_tp2) * 0.50, s_ent * 0.020)
         s_tp1 = eng.round_asset_price(s_ent - max(s_tp1_d, s_ent * 0.008), px)
@@ -2422,9 +2433,11 @@ class Ema50200PullbackStrategy(Strategy):
             **position_metrics(pair, s_ent, s_sl, s_tp1, s_tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0),
         }
 
-        # BUY Limit Plan: entry near 15m 50 EMA floor, SL < 15m 200 EMA, TP2 = RH
+        # BUY Limit Plan: entry near 15m 50 EMA floor, SL < 15m 200 EMA (capped at 5.0%), TP2 = RH
         b_ent = eng.round_asset_price(e50, px)
-        b_sl = eng.round_asset_price(min(e200 * 0.9975, b_ent * 0.996), px)
+        b_sl = eng.round_asset_price(
+            max(min(e200 * 0.9975, b_ent * 0.996), b_ent * (1.0 - EMA50_200_MAX_SL_DIST_PCT / 100.0)), px
+        )
         b_tp2 = eng.round_asset_price(rh if rh > b_ent * 1.008 else b_ent * 1.024, px)
         b_tp1_d = min(abs(b_tp2 - b_ent) * 0.50, b_ent * 0.020)
         b_tp1 = eng.round_asset_price(b_ent + max(b_tp1_d, b_ent * 0.008), px)

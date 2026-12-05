@@ -7077,6 +7077,15 @@ def execute_autotrade_two_entry_signal(
     if maker_e1_px > 0:
         entry1_px = maker_e1_px
 
+    # Option A (Staging AutoTrade): 5.0% Disaster SL Cap for 15m 50/200 EMA Pullback
+    # Normal setups (200 EMA <= 5.0%) remain 100% untouched; extreme blown-out 50-200 EMA gaps cap at 5.0%
+    if sig_strat_id == "ema50_200" and entry1_px > 0 and sl_px > 0:
+        _max_ema_sl = float(getattr(_strat_mod, "EMA50_200_MAX_SL_DIST_PCT", 5.0) or 5.0) / 100.0
+        if norm_dir == "SHORT" and sl_px > entry1_px * (1.0 + _max_ema_sl):
+            sl_px = round_asset_price(entry1_px * (1.0 + _max_ema_sl), entry1_px)
+        elif norm_dir == "LONG" and sl_px < entry1_px * (1.0 - _max_ema_sl):
+            sl_px = round_asset_price(entry1_px * (1.0 - _max_ema_sl), entry1_px)
+
     # Post-Nudge SL Price-Drift Guard (< 0.35% buffer): abort if live market drifted right up against Stop Loss
     if sl_px > 0 and entry1_px > 0:
         _sl_bad_side = (entry1_px <= sl_px) if norm_dir == "LONG" else (entry1_px >= sl_px)

@@ -2769,6 +2769,81 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
     print("  -> PASS: Variation C Main LIVE + Staging PAPER (1-Coin Full Rs.30k @ 5x, 5% Daily Lock, Migrations & Daily Morning Reset) verified!")
 
 
+def test_24_ema50_200_5pct_disaster_sl_cap():
+    print("[24/24] Verifying Option A (15m 50/200 EMA 5.0% Disaster SL Cap for AutoTrade)...")
+    import tempfile
+    import coindcx_engine as eng
+    import strategies as strat
+    import sheets_logger as sl
+
+    assert float(strat.EMA50_200_MAX_SL_DIST_PCT) == 5.0
+
+    # 1. SHORT: normal 200 EMA (2.0% away) stays untouched; extreme 200 EMA (9.5% away) caps at 5.0%
+    bear_box = {"trend_bias": "BEARISH", "RH": 115.0, "RL": 92.0, "MID": 103.5, "SH": 118.0, "SL": 90.0}
+    recs_s = [{"open": 98.5, "high": 99.2, "low": 97.5, "close": 98.4} for _ in range(12)] + [
+        {"open": 99.0, "high": 100.6, "low": 98.8, "close": 100.1},
+        {"open": 100.2, "high": 100.5, "low": 99.6, "close": 100.0},  # entry = 100.0, e50 = 100.3
+    ]
+    sig_s_normal = strat._detect_ema50_200_setup(
+        recs_s, 13, bear_box, ema50_val=100.3, ema200_val=102.0,
+        prior_e50=[100.4] * 6, prior_e200=[102.1] * 6, allow_bear=True, allow_bull=False,
+    )
+    assert sig_s_normal is not None and abs(sig_s_normal["stop"] - 102.0 * 1.0025) < 1e-4, sig_s_normal
+
+    sig_s_wide = strat._detect_ema50_200_setup(
+        recs_s, 13, bear_box, ema50_val=100.3, ema200_val=109.5,
+        prior_e50=[100.4] * 6, prior_e200=[109.6] * 6, allow_bear=True, allow_bull=False,
+    )
+    assert sig_s_wide is not None and abs(sig_s_wide["stop"] - 105.0) < 1e-4, sig_s_wide
+
+    # 2. LONG: normal 200 EMA (2.0% below) stays untouched; extreme 200 EMA (9.5% below) caps at 5.0%
+    bull_box = {"trend_bias": "BULLISH", "RH": 108.0, "RL": 85.0, "MID": 96.5, "SH": 110.0, "SL": 82.0}
+    recs_l = [{"open": 101.5, "high": 102.5, "low": 100.8, "close": 101.6} for _ in range(12)] + [
+        {"open": 101.0, "high": 101.2, "low": 99.4, "close": 99.9},
+        {"open": 99.8, "high": 100.4, "low": 99.5, "close": 100.0},  # entry = 100.0, e50 = 99.7
+    ]
+    sig_l_normal = strat._detect_ema50_200_setup(
+        recs_l, 13, bull_box, ema50_val=99.7, ema200_val=98.0,
+        prior_e50=[99.6] * 6, prior_e200=[97.9] * 6, allow_bear=False, allow_bull=True,
+    )
+    assert sig_l_normal is not None and abs(sig_l_normal["stop"] - 98.0 * 0.9975) < 1e-4, sig_l_normal
+
+    sig_l_wide = strat._detect_ema50_200_setup(
+        recs_l, 13, bull_box, ema50_val=99.7, ema200_val=90.5,
+        prior_e50=[99.6] * 6, prior_e200=[90.4] * 6, allow_bear=False, allow_bull=True,
+    )
+    assert sig_l_wide is not None and abs(sig_l_wide["stop"] - 95.0) < 1e-4, sig_l_wide
+
+    # 3. Defense-in-depth in execute_autotrade_two_entry_signal (Staging Paper AutoTrade):
+    # Even if an upstream ema50_200 signal arrives with a 9.5% SL, AutoTrade caps SL at 5.0%
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.dict(os.environ, {"APP_ENV": "staging"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+             patch.object(eng, "compute_market_regime", return_value={"regime": "STRONG_DOWNTREND", "label": "STRONG DOWNTREND"}), \
+             patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+             patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.99, "ask": 100.01}), \
+             patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": False, "total_inr": 30000.0, "available_inr": 30000.0}):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.reset_staging_paper_wallet_fresh(30000.0, sync_sheet=False)
+            ok_cap, msg_cap, meta_cap = eng.execute_autotrade_two_entry_signal(
+                pair="B-SOL_USDT",
+                sig={
+                    "signal": "SHORT", "strategy_id": "ema50_200",
+                    "entry": 100.0, "tp1": 98.0, "tp2": 92.0, "stop_loss": 109.5,
+                    "levels": bear_box,
+                },
+            )
+            assert ok_cap and meta_cap.get("paper_mode") is True, (ok_cap, msg_cap)
+            lk_cap = meta_cap["lock"]
+            sl_pct_exec = (float(lk_cap["stop_loss"]) - float(lk_cap["entry"])) / float(lk_cap["entry"]) * 100.0
+            assert sl_pct_exec <= 5.05, f"Expected AutoTrade ema50_200 SL <= 5.0%, got {sl_pct_exec:.2f}% ({lk_cap})"
+
+    print("  -> PASS: Option A (15m 50/200 EMA 5.0% Disaster SL Cap) verified across strategy, plans & Staging AutoTrade!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -2801,6 +2876,7 @@ if __name__ == "__main__":
     test_21_backtest_box_day_utc_keying_no_lookahead()
     test_22_open_orders_filtering_and_positions_cache_sync()
     test_23_staging_row2_1coin_5x_daily_30k_reset()
+    test_24_ema50_200_5pct_disaster_sl_cap()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
