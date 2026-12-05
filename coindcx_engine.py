@@ -1250,7 +1250,8 @@ def _fetch_coindcx_active_positions_sync(return_none_on_error: bool = False) -> 
         last_ok = float(_ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0))
         if prev is not None and _PERSIST.get("session_verified") and (now_pos_ts - last_ok) < 90.0:
             return list(prev)
-        _ACTIVE_POSITIONS_CACHE["data"] = []
+        _ACTIVE_POSITIONS_CACHE["data"] = None
+        _ACTIVE_POSITIONS_CACHE["last_ok_ts"] = 0.0
         return []
 
     active_positions = []
@@ -1355,9 +1356,20 @@ def _fetch_coindcx_active_positions_sync(return_none_on_error: bool = False) -> 
     except Exception as e:
         print(f"[CoinDCX Positions Parse Error]: {e}")
 
+    prev_pos = _ACTIVE_POSITIONS_CACHE.get("data")
+    prev_fp = sorted(
+        (str(p.get("pair", "")), str(p.get("direction", "")), round(float(p.get("quantity", 0.0) or 0.0), 6))
+        for p in (prev_pos or []) if isinstance(p, dict)
+    ) if isinstance(prev_pos, list) else None
+    new_fp = sorted(
+        (str(p.get("pair", "")), str(p.get("direction", "")), round(float(p.get("quantity", 0.0) or 0.0), 6))
+        for p in active_positions if isinstance(p, dict)
+    )
     _ACTIVE_POSITIONS_CACHE["data"] = active_positions
     _ACTIVE_POSITIONS_CACHE["ts"] = now_pos_ts
     _ACTIVE_POSITIONS_CACHE["last_ok_ts"] = now_pos_ts
+    if prev_fp is not None and prev_fp != new_fp:
+        _bump_open_orders_version()
     _trigger_bg_sheet_account_publish(wallet_data=_WALLET_BALANCE_CACHE.get("data"), positions_data=active_positions)
     if (now_pos_ts - float(_WALLET_BALANCE_CACHE.get("ts", 0.0))) > 20.0 or not (_WALLET_BALANCE_CACHE.get("data") or {}).get("is_live_api"):
         _trigger_bg_wallet_refresh()
@@ -1383,6 +1395,39 @@ def _trigger_bg_positions_refresh():
 
     _threading.Thread(target=_bg_pos_worker, daemon=True, name="CoinDCXPosBgRefresh").start()
 
+def _bump_open_orders_version() -> int:
+    """Increments the shared open-orders cache version so UI caches bust immediately on any order fill/placement/cancel."""
+    v = int(_PERSIST.get("open_orders_version", 0) or 0) + 1
+    _PERSIST["open_orders_version"] = v
+    return v
+
+
+def _invalidate_active_positions_cache(remove_pair: str = None, remove_pos_id: str = None, clear_all: bool = False):
+    """
+    Marks the active-positions cache stale and triggers an immediate background refresh WITHOUT wiping
+    warm positions to None/[] (which previously caused `Open Positions: 0` flashes in the Positions tab
+    right after an Entry 1 fill or TP/SL sync). Also bumps the open-orders cache version.
+    """
+    _bump_open_orders_version()
+    if clear_all:
+        _ACTIVE_POSITIONS_CACHE["data"] = []
+        _ACTIVE_POSITIONS_CACHE["ts"] = 0.0
+        _ACTIVE_POSITIONS_CACHE["last_ok_ts"] = 0.0
+        _trigger_bg_positions_refresh()
+        return
+
+    cur = _ACTIVE_POSITIONS_CACHE.get("data")
+    if isinstance(cur, list) and (remove_pair or remove_pos_id):
+        _ACTIVE_POSITIONS_CACHE["data"] = [
+            p for p in cur
+            if isinstance(p, dict)
+            and (not remove_pair or p.get("pair") != remove_pair)
+            and (not remove_pos_id or str(p.get("id", "")) != str(remove_pos_id))
+        ]
+    _ACTIVE_POSITIONS_CACHE["ts"] = 0.0
+    _trigger_bg_positions_refresh()
+
+
 def fetch_coindcx_active_positions(force_refresh: bool = False):
     """
     Returns active CoinDCX Futures positions in 0ms from cache when warm, refreshing asynchronously
@@ -1399,45 +1444,184 @@ def fetch_coindcx_active_positions(force_refresh: bool = False):
             _trigger_bg_positions_refresh()
         return list(cached_pos)
 
-    # First call when cache is cold: trigger background refresh and return fast
-    _ACTIVE_POSITIONS_CACHE["data"] = []
+    # First call when cache is cold: leave `data=None` (never poison cache with fake `[]`) and trigger background refresh
     _ACTIVE_POSITIONS_CACHE["ts"] = now_pos_ts - 9.0
     _trigger_bg_positions_refresh()
     return []
 
+
+_TERMINAL_ORDER_STATUSES = {
+    "filled",
+    "cancelled",
+    "canceled",
+    "rejected",
+    "expired",
+    "closed",
+    "partially_cancelled",
+    "partially_canceled",
+    "failed",
+}
+_ACTIVE_ORDER_STATUSES = {
+    "open",
+    "partially_filled",
+    "untriggered",
+    "init",
+    "initial",
+}
+
+
+def _is_active_coindcx_order(order: dict) -> bool:
+    """
+    Strict client-side filter for CoinDCX Futures open orders so filled, cancelled, or zero-remaining
+    orders never leak into the UI or daemon order checks.
+    """
+    if not isinstance(order, dict):
+        return False
+
+    status = str(order.get("status") or "").strip().lower()
+    if status in _TERMINAL_ORDER_STATUSES:
+        return False
+    if status and status not in _ACTIVE_ORDER_STATUSES:
+        return False
+
+    def _opt_float(key: str):
+        val = order.get(key)
+        if val is None or val == "":
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    rem_qty = _opt_float("remaining_quantity")
+    tot_qty = _opt_float("total_quantity")
+    filled_qty = _opt_float("filled_quantity")
+    cancelled_qty = _opt_float("cancelled_quantity")
+
+    if rem_qty is not None and rem_qty <= 1e-12:
+        return False
+    if tot_qty is not None and tot_qty > 0.0:
+        if filled_qty is not None and filled_qty >= tot_qty - 1e-12:
+            return False
+        if cancelled_qty is not None and cancelled_qty >= tot_qty - 1e-12:
+            return False
+    return True
+
+
+def classify_coindcx_open_order(
+    order: dict,
+    live_positions: list[dict] = None,
+    locks_map: dict = None,
+) -> dict:
+    """
+    Classifies a live CoinDCX open order into a clear human-readable role (TP1 50% Book Limit,
+    Position TP/SL Bracket, Pending Entry 1 / Entry 2 Limit, or Resting Limit Order) and resolves
+    remaining vs total quantity for partial-fill visibility.
+    """
+    o = order if isinstance(order, dict) else {}
+    o_id = str(o.get("id") or "").strip()
+    o_pair = str(o.get("pair") or "").strip()
+    o_side = str(o.get("side") or "").strip().upper()
+    o_type_raw = str(o.get("order_type") or "").strip().lower()
+    o_type = o_type_raw.replace("_", " ").upper()
+    o_stage = str(o.get("stage") or "").strip().lower()
+    o_status = str(o.get("status") or "open").strip().lower()
+
+    try:
+        total_qty = float(o.get("total_quantity") or 0.0)
+    except (TypeError, ValueError):
+        total_qty = 0.0
+    rem_raw = o.get("remaining_quantity")
+    try:
+        rem_qty = float(rem_raw) if (rem_raw is not None and rem_raw != "") else total_qty
+    except (TypeError, ValueError):
+        rem_qty = total_qty
+    is_partial = bool(
+        o_status == "partially_filled"
+        or (total_qty > 0.0 and 0.0 < rem_qty < total_qty * 0.9999)
+    )
+
+    lock = (locks_map or {}).get(o_pair) if isinstance(locks_map, dict) else None
+    lock = lock if isinstance(lock, dict) else {}
+    pos = next(
+        (p for p in (live_positions or []) if isinstance(p, dict) and p.get("pair") == o_pair),
+        None,
+    )
+
+    is_tpsl = (o_stage == "tpsl_exit") or ("stop" in o_type_raw) or ("take_profit" in o_type_raw)
+    is_tp1 = False
+    is_entry = False
+
+    if is_tpsl:
+        role_label = "🛡️ Position TP/SL Bracket"
+    elif o_id and lock.get("tp1_order_id") and str(lock.get("tp1_order_id")) == o_id:
+        is_tp1 = True
+        role_label = "🎯 TP1 50% Profit-Book Limit"
+    elif o_id and lock.get("entry1_order_id") and str(lock.get("entry1_order_id")) == o_id:
+        is_entry = True
+        role_label = "📥 Pending Entry 1 Limit"
+    elif o_id and lock.get("entry2_order_id") and str(lock.get("entry2_order_id")) == o_id:
+        is_entry = True
+        role_label = "📥 Pending Entry 2 Scale-In"
+    elif pos and "limit" in o_type_raw:
+        pos_long = str(pos.get("direction", "LONG")).upper() in ("LONG", "BUY")
+        opp_side = "SELL" if pos_long else "BUY"
+        if o_side == opp_side:
+            is_tp1 = True
+            role_label = "🎯 TP1 / Reduce-Only Limit"
+        else:
+            is_entry = True
+            role_label = "📥 Scale-In Entry Limit"
+    elif "limit" in o_type_raw:
+        role_label = "📌 Resting Limit Order"
+    else:
+        role_label = o_type or "ORDER"
+
+    status_label = o_status.replace("_", " ").upper() if o_status else "OPEN"
+    return {
+        "role_label": role_label,
+        "is_tp1": is_tp1,
+        "is_tpsl": is_tpsl,
+        "is_entry": is_entry,
+        "remaining_qty": rem_qty,
+        "total_qty": total_qty,
+        "is_partial": is_partial,
+        "status_label": status_label,
+    }
+
+
 def fetch_coindcx_open_orders():
     """
     Fetches open/pending futures orders (Limit, TP/SL, Untriggered) from CoinDCX Futures API.
+    Filters out filled/cancelled/zero-remaining orders and deduplicates by order ID.
     """
-    payload = {
+    base_payload = {
         "status": "open,partially_filled,untriggered",
-        "side": "buy",
         "page": "1",
         "size": "20",
         "margin_currency_short_name": ["USDT", "INR"]
     }
 
     orders = []
-    # Fetch Buy side
-    res_b, _ = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders", payload)
-    if res_b and res_b.status_code == 200:
-        try:
-            data = res_b.json()
-            if isinstance(data, list):
-                orders.extend(data)
-        except Exception:
-            pass
-
-    # Fetch Sell side
-    payload["side"] = "sell"
-    res_s, _ = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders", payload)
-    if res_s and res_s.status_code == 200:
-        try:
-            data = res_s.json()
-            if isinstance(data, list):
-                orders.extend(data)
-        except Exception:
-            pass
+    seen_ids = set()
+    for side in ("buy", "sell"):
+        req_payload = dict(base_payload, side=side)
+        res, _ = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders", req_payload)
+        if res and res.status_code == 200:
+            try:
+                data = res.json()
+                if isinstance(data, list):
+                    for item in data:
+                        if not _is_active_coindcx_order(item):
+                            continue
+                        oid = str(item.get("id") or "").strip()
+                        if oid:
+                            if oid in seen_ids:
+                                continue
+                            seen_ids.add(oid)
+                        orders.append(item)
+            except Exception:
+                pass
 
     return orders
 
@@ -2063,7 +2247,7 @@ def exit_coindcx_position(position_id: str, pair: str = None) -> tuple[bool, str
                 res, err = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/positions/exit", payload)
 
     if res is not None and res.status_code == 200:
-        _ACTIVE_POSITIONS_CACHE["data"] = None
+        _invalidate_active_positions_cache(remove_pair=pair, remove_pos_id=target_id)
         try:
             if pair:
                 cancel_coindcx_open_entry_orders(pair, cancel_all_for_pair=True)
@@ -2108,6 +2292,7 @@ def exit_all_coindcx_positions() -> tuple[int, int, str]:
 
     # Clear all remaining open bracket/limit orders
     _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/positions/cancel_all_open_orders", cancel_payload)
+    _invalidate_active_positions_cache(clear_all=True)
     try:
         clear_autotrade_active_lock()
     except Exception:
@@ -2172,7 +2357,7 @@ def update_coindcx_position_tpsl(position_id: str, tp_price: float = None, sl_pr
             res, err = res2, err2
 
     if res is not None and res.status_code == 200:
-        _ACTIVE_POSITIONS_CACHE["data"] = None
+        _invalidate_active_positions_cache()
         return True, f"Position TP ({tp_val}) & SL ({sl_val}) set on CoinDCX!"
 
     # If combined TP+SL failed because one side violated mark price or already existed, set TP and SL individually
@@ -2195,7 +2380,7 @@ def update_coindcx_position_tpsl(position_id: str, tp_price: float = None, sl_pr
             if not sl_ok and r_sl is not None:
                 res, err = r_sl, err_sl
         if (tp_ok if tp_val else True) and (sl_ok if sl_val else True):
-            _ACTIVE_POSITIONS_CACHE["data"] = None
+            _invalidate_active_positions_cache()
             parts = []
             if tp_ok:
                 parts.append(f"TP={tp_val}")
@@ -2203,7 +2388,7 @@ def update_coindcx_position_tpsl(position_id: str, tp_price: float = None, sl_pr
                 parts.append(f"SL={sl_val}")
             return True, f"Position {', '.join(parts)} attached on CoinDCX!"
         elif tp_ok or sl_ok:
-            _ACTIVE_POSITIONS_CACHE["data"] = None
+            _invalidate_active_positions_cache()
             sl_err_txt = (res.text if res is not None else (err or "failed")) if (sl_val and not sl_ok) else ""
             return False, f"Partial TP/SL: TP={'OK' if tp_ok else 'FAIL'}, SL={'OK' if sl_ok else f'FAIL ({sl_err_txt})'}"
 
@@ -2315,7 +2500,7 @@ def place_coindcx_futures_order(
         }
 
     if res.status_code == 200:
-        _ACTIVE_POSITIONS_CACHE["data"] = None
+        _invalidate_active_positions_cache()
         data = res.json()
         order_info = data[0] if (isinstance(data, list) and len(data) > 0) else (data if isinstance(data, dict) else {})
         order_id = order_info.get("id", "CONFIRMED")
@@ -4801,6 +4986,8 @@ def cancel_coindcx_open_entry_orders(
                     cancelled += 1
     except Exception as e:
         print(f"[Cancel Unfilled Entry 2 Notice]: {e}")
+    if cancelled > 0:
+        _bump_open_orders_version()
     return cancelled
 
 
@@ -5076,7 +5263,7 @@ def sync_full_2entry_runner_to_position(
         entry2_filled=already_full_2entry_sized,
     )
     details["lock"] = lock_info
-    _ACTIVE_POSITIONS_CACHE["data"] = None
+    _invalidate_active_positions_cache()
     return True, " | ".join(status_parts), details
 
 

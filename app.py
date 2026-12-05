@@ -376,9 +376,19 @@ def get_cached_positions():
     return fetch_coindcx_active_positions(force_refresh=False)
 get_cached_positions.clear = lambda: coindcx_engine._trigger_bg_positions_refresh()
 
-@st.cache_data(ttl=15)
-def get_cached_open_orders():
+@st.cache_data(ttl=10)
+def _get_cached_open_orders_v(_version: int = 0):
     return fetch_coindcx_open_orders()
+
+def get_cached_open_orders():
+    _ver = int(coindcx_engine._PERSIST.get("open_orders_version", 0) or 0)
+    return _get_cached_open_orders_v(_ver)
+
+def _clear_cached_open_orders():
+    coindcx_engine._bump_open_orders_version()
+    _get_cached_open_orders_v.clear()
+
+get_cached_open_orders.clear = _clear_cached_open_orders
 
 @st.cache_data(ttl=300)
 def get_cached_bias(pair):
@@ -1577,9 +1587,9 @@ asset_name = clean_sym(selected_pair)
 _all_live_pos = get_cached_positions() or []
 _slot_info = _slot_status
 _active_pos_pairs = [p["pair"] for p in _all_live_pos if p.get("pair") in GLOBAL_FUTURES_PAIRS]
-if _slot_info.get("active_pair") in GLOBAL_FUTURES_PAIRS:
-    if _slot_info["active_pair"] not in _active_pos_pairs:
-        _active_pos_pairs.append(_slot_info["active_pair"])
+for _sp in list(_slot_info.get("active_pairs") or []) + ([_slot_info.get("active_pair")] if _slot_info.get("active_pair") else []):
+    if _sp in GLOBAL_FUTURES_PAIRS and _sp not in _active_pos_pairs:
+        _active_pos_pairs.append(_sp)
 
 # Top Quick-Switch Asset Bar (Always visible on iPhone Air & Desktop!)
 with st.container(key="quick_asset_bar"):
@@ -2839,273 +2849,305 @@ elif active_section == "📊 Positions":
             kind="CLOSED", note=f"Closed at ~{fmt_px(pos['mark_price'])} | Final PnL: {'+' if pnl_inr >= 0 else ''}₹{pnl_inr:,.2f}"
         )
 
-    check_and_update_paper_orders()
-    live_positions = get_cached_positions() or []
-    if not live_positions and not coindcx_engine._PERSIST.get("session_verified"):
-        # Trigger background NAT pinning + position refresh and auto-poll until verified
-        coindcx_engine._trigger_bg_positions_refresh()
+    @st.fragment(run_every="15s")
+    def _render_live_positions_tab_fragment():
+        check_and_update_paper_orders()
+        pos_hdr_l, pos_hdr_r = st.columns([3.2, 1.1])
+        with pos_hdr_l:
+            _pos_sync_ts = float(coindcx_engine._ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0) or 0.0)
+            _pos_sync_lbl = (
+                datetime.fromtimestamp(_pos_sync_ts, IST).strftime("%H:%M:%S IST")
+                if _pos_sync_ts > 0
+                else "Syncing..."
+            )
+            st.caption(f"🟢 Auto-refreshing every 15s • Last CoinDCX sync: `{_pos_sync_lbl}`")
+        with pos_hdr_r:
+            if st.button("🔄 Refresh Positions & Orders", key="btn_refresh_pos_orders_now", use_container_width=True):
+                with st.spinner("Refreshing live CoinDCX positions & open orders..."):
+                    coindcx_engine._fetch_coindcx_active_positions_sync()
+                    coindcx_engine._fetch_coindcx_futures_balance_sync()
+                    get_cached_open_orders.clear()
+                st.rerun(scope="app")
 
-        @st.fragment(run_every="4s")
-        def _auto_poll_until_positions_synced():
-            cur_pos = coindcx_engine._ACTIVE_POSITIONS_CACHE.get("data") or []
-            if cur_pos or coindcx_engine._PERSIST.get("session_verified"):
-                if cur_pos:
-                    st.rerun()
+        live_positions = get_cached_positions() or []
+        _cache_is_cold = coindcx_engine._ACTIVE_POSITIONS_CACHE.get("data") is None
+        if not live_positions and (
+            _cache_is_cold
+            or _slot_status.get("has_active_trade")
+            or not coindcx_engine._PERSIST.get("session_verified")
+        ):
+            if coindcx_engine._PERSIST.get("session_verified"):
+                # NAT socket is already warm: sync synchronously so we never flash `Open Positions: 0`
+                live_positions = coindcx_engine.fetch_coindcx_active_positions(force_refresh=True) or []
             else:
                 coindcx_engine._trigger_bg_positions_refresh()
                 st.caption("🔄 Synchronizing live positions & Cloud NAT session with CoinDCX...")
 
-        _auto_poll_until_positions_synced()
+        paper = st.session_state.active_position
+        plans = st.session_state.get("trade_plans", {})
+        pending_paper = st.session_state.get("paper_pending_orders", [])
 
-    paper = st.session_state.active_position
-    plans = st.session_state.get("trade_plans", {})
-    pending_paper = st.session_state.get("paper_pending_orders", [])
+        total_margin = sum(float(p.get("locked_margin_inr", 0) or 0) for p in live_positions)
+        total_unreal = sum(float(p.get("pnl_inr", 0) or 0) for p in live_positions)
+        unreal_pct = (total_unreal / total_margin * 100.0) if total_margin > 0 else 0.0
+        realized = st.session_state.realized_pnl_inr
+        n_open = len(live_positions) + (1 if paper else 0)
 
-    total_margin = sum(float(p.get("locked_margin_inr", 0) or 0) for p in live_positions)
-    total_unreal = sum(float(p.get("pnl_inr", 0) or 0) for p in live_positions)
-    unreal_pct = (total_unreal / total_margin * 100.0) if total_margin > 0 else 0.0
-    realized = st.session_state.realized_pnl_inr
-    n_open = len(live_positions) + (1 if paper else 0)
+        s1, s2, s3, s4 = st.columns(4)
+        s1.metric("Open Positions", n_open)
+        s2.metric("Margin Deployed", f"₹{total_margin:,.0f}")
+        s3.metric("Unrealized PnL", f"{'+' if total_unreal >= 0 else ''}₹{total_unreal:,.2f}", f"{unreal_pct:+.2f}%")
+        s4.metric("Session Realized", f"{'+' if realized >= 0 else ''}₹{realized:,.2f}")
 
-    s1, s2, s3, s4 = st.columns(4)
-    s1.metric("Open Positions", n_open)
-    s2.metric("Margin Deployed", f"₹{total_margin:,.0f}")
-    s3.metric("Unrealized PnL", f"{'+' if total_unreal >= 0 else ''}₹{total_unreal:,.2f}", f"{unreal_pct:+.2f}%")
-    s4.metric("Session Realized", f"{'+' if realized >= 0 else ''}₹{realized:,.2f}")
+        if live_positions and st.button("🚨 Emergency Close All Positions", key="lt_close_all", type="primary", use_container_width=True):
+            snapshot = list(live_positions)
+            with st.spinner("Closing all positions on CoinDCX..."):
+                closed, total, msg = exit_all_coindcx_positions()
+            if closed:
+                for pos in snapshot:
+                    _lt_finish_close(pos, float(pos.get("pnl_inr", 0) or 0), "Manual Close All")
+                coindcx_engine.clear_autotrade_active_lock()
+            get_cached_positions.clear()
+            get_cached_open_orders.clear()
+            st.session_state.last_order_status = {"type": "success" if closed == total else "error", "msg": msg, "timestamp": datetime.now(IST).strftime("%H:%M:%S IST"), "pair": "ALL"}
+            st.rerun(scope="app")
 
-    if live_positions and st.button("🚨 Emergency Close All Positions", key="lt_close_all", type="primary", use_container_width=True):
-        snapshot = list(live_positions)
-        with st.spinner("Closing all positions on CoinDCX..."):
-            closed, total, msg = exit_all_coindcx_positions()
-        if closed:
-            for pos in snapshot:
-                _lt_finish_close(pos, float(pos.get("pnl_inr", 0) or 0), "Manual Close All")
-            coindcx_engine.clear_autotrade_active_lock()
-        st.session_state.last_order_status = {"type": "success" if closed == total else "error", "msg": msg, "timestamp": datetime.now(IST).strftime("%H:%M:%S IST"), "pair": "ALL"}
-        st.rerun()
-
-    if not live_positions and not paper and not pending_paper:
-        _ip_diag = coindcx_engine.get_coindcx_outbound_ip_info()
-        _auth_err = coindcx_engine._PERSIST.get("last_auth_error", "")
-        _act_key, _ = coindcx_engine._get_coindcx_credentials()
-        _key_mask = f"{_act_key[:6]}...{_act_key[-4:]}" if len(_act_key) >= 12 else "Not Set"
-        if not coindcx_engine._PERSIST.get("session_verified") and _auth_err:
-            st.warning(
-                f"⚠️ **CoinDCX Live Sync Notice (`{_auth_err}`)**\n\n"
-                f"- **Active API Key:** `{_key_mask}`\n"
-                f"- **Detected Outbound NAT IP(s):** `{_ip_diag.get('comma_separated') or 'Scanning...'}`\n"
-                f"- If you recently created a new CoinDCX API Key or Streamlit Cloud assigned a new outbound IP, "
-                f"ensure the IP(s) above are allowlisted on your CoinDCX API Key (or update `COINDCX_API_KEY` & `COINDCX_API_SECRET` in Streamlit Secrets)."
-            )
-        else:
-            st.info("No open positions or resting paper orders right now.")
-        if st.button("🔄 Force Live Position & NAT Sync Now", key="btn_force_live_pos_sync", use_container_width=True):
-            with st.spinner("Scanning Cloud NAT pool & fetching live positions from CoinDCX..."):
-                coindcx_engine._PERSIST["last_nat_probe_ts"] = 0.0
-                coindcx_engine._fetch_coindcx_active_positions_sync()
-                coindcx_engine._fetch_coindcx_futures_balance_sync()
-            st.rerun()
-
-    live_open_orders = get_cached_open_orders() or []
-    auto_lock_cfg = coindcx_engine.get_autotrade_config().get("active_trade_lock") or {}
-    auto_synced_pids = st.session_state.setdefault("_auto_synced_position_ids", set())
-
-    for p in live_positions:
-        pid, pr = p["id"], p["pair"]
-        sym_p = clean_sym(pr)
-        is_long = p["direction"] == "LONG"
-        entry_p, mark_p = float(p["entry_price"]), float(p["mark_price"])
-        plan = plans.get(pr, {})
-        if not plan and auto_lock_cfg.get("pair") == pr:
-            plan = {
-                "direction": p["direction"],
-                "strategy_id": str(auto_lock_cfg.get("strategy_id") or "box_theory"),
-                "entry": float(auto_lock_cfg.get("entry") or entry_p),
-                "entry2_sweep": float(auto_lock_cfg.get("entry2_sweep") or 0.0),
-                "sl": float(auto_lock_cfg.get("stop_loss") or 0.0),
-                "tp1": float(auto_lock_cfg.get("tp1") or 0.0),
-                "tp2": float(auto_lock_cfg.get("tp2") or 0.0),
-                "margin_inr": float(auto_lock_cfg.get("margin_inr") or margin_inr),
-                "leverage": int(p.get("leverage") or leverage),
-            }
-        _pos_strat_id = str(plan.get("strategy_id") or (auto_lock_cfg.get("strategy_id") if auto_lock_cfg.get("pair") == pr else "box_theory") or "box_theory")
-        _pos_strat_lbl = "15m 50/200 EMA" if _pos_strat_id == "ema50_200" else strategy_registry.get_strategy(_pos_strat_id).short
-        cur_sl, cur_tp = p.get("stop_loss"), p.get("take_profit")
-
-        # Compute normalized Maker Limit + Structural Runner levels (preserve EMA SL without Box override for ema50_200)
-        pos_box_levels = get_cached_box_levels(pr)
-        pos_norm = coindcx_engine.normalize_two_entry_runner_levels(
-            pair=pr,
-            direction=p["direction"],
-            entry1_px=entry_p,
-            entry2_px=float(plan.get("entry2_sweep") or 0.0),
-            tp1_px=float(plan.get("tp1") or 0.0),
-            tp2_px=float(plan.get("tp2") or cur_tp or 0.0),
-            sl_px=float(plan.get("sl") or cur_sl or 0.0),
-            live_px=mark_p,
-            levels=pos_box_levels if _pos_strat_id == "box_theory" else None,
-        )
-        tp1 = float(pos_norm["tp1"])
-        tp2 = float(pos_norm["tp2"])
-        e2_target = float(pos_norm["entry2_sweep"])
-        sl_target = float(pos_norm["stop_loss"])
-
-        ratchet, target_sl = "⏳ Waiting for TP1", None
-        if tp1 and tp2:
-            half = (tp1 + tp2) / 2.0
-            reached = (lambda lvl: mark_p >= lvl) if is_long else (lambda lvl: mark_p <= lvl)
-            tp1_lock_already_hit = bool(auto_lock_cfg.get("pair") == pr and auto_lock_cfg.get("tp1_hit"))
-            if reached(half):
-                ratchet, target_sl = "🔒 ≥50% to TP2: Ratchet SL to TP1", tp1
-            elif reached(tp1) or tp1_lock_already_hit:
-                prof_sl = coindcx_engine.compute_tp1_profit_lock_sl(pr, p["direction"], entry_p, tp1)
-                ratchet, target_sl = f"✅ TP1 reached: Lock SL in Profit ({fmt_px(prof_sl)})", prof_sl
-
-        pnl_inr, roe = float(p["pnl_inr"]), float(p["roe_pct"])
-        col = "#10b981" if pnl_inr >= 0 else "#ef4444"
-
-        with st.container(border=True):
-            badge = "badge-buy" if is_long else "badge-sell"
-            st.markdown(
-                f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
-                f"<div><span class='{badge}'>{p['direction']} {sym_p}/USDT</span> &nbsp; <b>{p['quantity']}</b> @ {fmt_px(entry_p)} ({p['leverage']}x) &nbsp; <span style='font-size:0.78rem;opacity:0.8;'>[{_pos_strat_lbl}]</span></div>"
-                f"<div style='font-size:1.15rem;font-weight:800;color:{col};'>{'+' if pnl_inr >= 0 else ''}₹{pnl_inr:,.2f} ({roe:+.2f}% ROE)</div>"
-                f"</div>",
-                unsafe_allow_html=True
-            )
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Entry (Mark)", fmt_px(entry_p), f"Mark {mark_p:g}")
-            m2.metric("Current SL", fmt_px(float(cur_sl)) if cur_sl else fmt_px(sl_target))
-            m3.metric("TP1 (50% Limit)", fmt_px(tp1))
-            m4.metric("TP2 (Position TP)", fmt_px(tp2))
-            st.caption(f"{ratchet} • Liq: {fmt_px(float(p.get('liquidation_price', 0) or 0))} • Margin: ₹{float(p.get('locked_margin_inr', 0) or 0):,.0f}")
-
-            b1, b2, b3, b4 = st.columns(4)
-            b1.button(
-                f"📈 View {sym_p} Chart",
-                key=f"lt_focus_{pid}",
-                use_container_width=True,
-                on_click=_switch_pair_and_nav,
-                args=(pr, "📈 Chart & Levels", None),
-            )
-            if b2.button(f"🛡️ Sync TP1+TP2+SL", key=f"lt_sync_all_{pid}", use_container_width=True):
-                with st.spinner(f"Syncing TP1, TP2 & SL on CoinDCX for {sym_p}..."):
-                    s_ok, s_msg, _ = coindcx_engine.sync_full_2entry_runner_to_position(
-                        pair=pr,
-                        direction=p["direction"],
-                        entry1_px=entry_p,
-                        entry2_px=0.0,
-                        tp1_px=tp1,
-                        tp2_px=tp2,
-                        sl_px=sl_target,
-                        total_margin_inr=float(plan.get("margin_inr") or margin_inr),
-                        leverage=int(round(float(p.get("leverage") or leverage))),
-                        usd_inr=float(usd_inr),
-                        strategy_id=_pos_strat_id,
-                    )
-                    get_cached_positions.clear()
+        if not live_positions and not paper and not pending_paper:
+            _ip_diag = coindcx_engine.get_coindcx_outbound_ip_info()
+            _auth_err = coindcx_engine._PERSIST.get("last_auth_error", "")
+            _act_key, _ = coindcx_engine._get_coindcx_credentials()
+            _key_mask = f"{_act_key[:6]}...{_act_key[-4:]}" if len(_act_key) >= 12 else "Not Set"
+            if not coindcx_engine._PERSIST.get("session_verified") and _auth_err:
+                st.warning(
+                    f"⚠️ **CoinDCX Live Sync Notice (`{_auth_err}`)**\n\n"
+                    f"- **Active API Key:** `{_key_mask}`\n"
+                    f"- **Detected Outbound NAT IP(s):** `{_ip_diag.get('comma_separated') or 'Scanning...'}`\n"
+                    f"- If you recently created a new CoinDCX API Key or Streamlit Cloud assigned a new outbound IP, "
+                    f"ensure the IP(s) above are allowlisted on your CoinDCX API Key (or update `COINDCX_API_KEY` & `COINDCX_API_SECRET` in Streamlit Secrets)."
+                )
+            else:
+                st.info("No open positions or resting paper orders right now.")
+            if st.button("🔄 Force Live Position & NAT Sync Now", key="btn_force_live_pos_sync", use_container_width=True):
+                with st.spinner("Scanning Cloud NAT pool & fetching live positions from CoinDCX..."):
+                    coindcx_engine._PERSIST["last_nat_probe_ts"] = 0.0
+                    coindcx_engine._fetch_coindcx_active_positions_sync()
+                    coindcx_engine._fetch_coindcx_futures_balance_sync()
                     get_cached_open_orders.clear()
-                if s_ok:
-                    st.success(f"✅ {s_msg}")
-                    st.rerun()
-                else:
-                    st.error(s_msg)
-            if target_sl is not None:
-                better = (cur_sl is None) or ((target_sl > float(cur_sl)) if is_long else (target_sl < float(cur_sl)))
-                if better and b3.button("🔒 Ratchet SL", key=f"lt_ratchet_{pid}", use_container_width=True):
-                    ok, m = update_coindcx_position_tpsl(pid, cur_tp or tp2, target_sl, pair=pr)
-                    get_cached_positions.clear()
-                    (st.success if ok else st.error)(m)
-            if b4.button(f"❌ Close {sym_p}", key=f"lt_close_{pid}", use_container_width=True):
-                with st.spinner(f"Closing {sym_p}..."):
-                    ok, m = exit_coindcx_position(pid, pair=pr)
-                if ok:
-                    _lt_finish_close(p, pnl_inr, "Manual close")
-                    coindcx_engine.clear_autotrade_active_lock()
-                    get_cached_positions.clear()
-                    get_cached_open_orders.clear()
-                    st.rerun()
-                else:
-                    st.error(m)
+                st.rerun(scope="app")
 
-            with st.expander(f"⚙️ Edit TP1 / TP2 / SL — {sym_p}"):
-                step = 0.01 if mark_p > 1.0 else 0.0001
-                fmt_s = "%.3f" if mark_p > 1.0 else "%.4f"
-                e1, e2, e3 = st.columns(3)
-                new_tp1 = e1.number_input("TP1 50% Limit ($)", value=float(tp1), step=step, format=fmt_s, key=f"lt_tp1_{pid}")
-                new_tp2 = e2.number_input("TP2 Runner ($)", value=float(cur_tp or tp2), step=step, format=fmt_s, key=f"lt_tp_{pid}")
-                new_sl = e3.number_input("Stop Loss ($)", value=float(cur_sl or sl_target), step=step, format=fmt_s, key=f"lt_sl_{pid}")
-                if st.button("💾 Save & Sync TP1 / TP2 / SL to CoinDCX", key=f"lt_save_{pid}", type="primary", use_container_width=True):
-                    s_ok, s_msg, _ = coindcx_engine.sync_full_2entry_runner_to_position(
-                        pair=pr,
-                        direction=p["direction"],
-                        entry1_px=entry_p,
-                        entry2_px=0.0,
-                        tp1_px=new_tp1,
-                        tp2_px=new_tp2,
-                        sl_px=new_sl,
-                        total_margin_inr=float(plan.get("margin_inr") or margin_inr),
-                        leverage=int(round(float(p.get("leverage") or leverage))),
-                        usd_inr=float(usd_inr),
-                        strategy_id=_pos_strat_id,
-                    )
-                    get_cached_positions.clear()
-                    get_cached_open_orders.clear()
+        live_open_orders = get_cached_open_orders() or []
+        _cfg_pos_now = coindcx_engine.get_autotrade_config()
+        locks_map = coindcx_engine._get_active_locks_map(_cfg_pos_now)
+        auto_lock_cfg = _cfg_pos_now.get("active_trade_lock") or {}
+
+        for p in live_positions:
+            pid, pr = p["id"], p["pair"]
+            sym_p = clean_sym(pr)
+            is_long = p["direction"] == "LONG"
+            entry_p, mark_p = float(p["entry_price"]), float(p["mark_price"])
+            pair_lock = locks_map.get(pr) or (auto_lock_cfg if auto_lock_cfg.get("pair") == pr else {})
+            plan = plans.get(pr, {})
+            if not plan and pair_lock:
+                plan = {
+                    "direction": p["direction"],
+                    "strategy_id": str(pair_lock.get("strategy_id") or "box_theory"),
+                    "entry": float(pair_lock.get("entry") or entry_p),
+                    "entry2_sweep": float(pair_lock.get("entry2_sweep") or 0.0),
+                    "sl": float(pair_lock.get("stop_loss") or 0.0),
+                    "tp1": float(pair_lock.get("tp1") or 0.0),
+                    "tp2": float(pair_lock.get("tp2") or 0.0),
+                    "margin_inr": float(pair_lock.get("margin_inr") or margin_inr),
+                    "leverage": int(p.get("leverage") or leverage),
+                }
+            _pos_strat_id = str(plan.get("strategy_id") or pair_lock.get("strategy_id") or "box_theory")
+            _pos_strat_lbl = "15m 50/200 EMA" if _pos_strat_id == "ema50_200" else strategy_registry.get_strategy(_pos_strat_id).short
+            cur_sl, cur_tp = p.get("stop_loss"), p.get("take_profit")
+
+            # Compute normalized Maker Limit + Structural Runner levels (preserve EMA SL without Box override for ema50_200)
+            pos_box_levels = get_cached_box_levels(pr)
+            pos_norm = coindcx_engine.normalize_two_entry_runner_levels(
+                pair=pr,
+                direction=p["direction"],
+                entry1_px=entry_p,
+                entry2_px=float(plan.get("entry2_sweep") or 0.0),
+                tp1_px=float(plan.get("tp1") or 0.0),
+                tp2_px=float(plan.get("tp2") or cur_tp or 0.0),
+                sl_px=float(plan.get("sl") or cur_sl or 0.0),
+                live_px=mark_p,
+                levels=pos_box_levels if _pos_strat_id == "box_theory" else None,
+            )
+            tp1 = float(pos_norm["tp1"])
+            tp2 = float(pos_norm["tp2"])
+            e2_target = float(pos_norm["entry2_sweep"])
+            sl_target = float(pos_norm["stop_loss"])
+
+            ratchet, target_sl = "⏳ Waiting for TP1", None
+            if tp1 and tp2:
+                half = (tp1 + tp2) / 2.0
+                reached = (lambda lvl: mark_p >= lvl) if is_long else (lambda lvl: mark_p <= lvl)
+                tp1_lock_already_hit = bool(pair_lock.get("tp1_hit"))
+                if reached(half):
+                    ratchet, target_sl = "🔒 ≥50% to TP2: Ratchet SL to TP1", tp1
+                elif reached(tp1) or tp1_lock_already_hit:
+                    prof_sl = coindcx_engine.compute_tp1_profit_lock_sl(pr, p["direction"], entry_p, tp1)
+                    ratchet, target_sl = f"✅ TP1 reached: Lock SL in Profit ({fmt_px(prof_sl)})", prof_sl
+
+            pnl_inr, roe = float(p["pnl_inr"]), float(p["roe_pct"])
+            col = "#10b981" if pnl_inr >= 0 else "#ef4444"
+
+            with st.container(border=True):
+                badge = "badge-buy" if is_long else "badge-sell"
+                st.markdown(
+                    f"<div style='display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;'>"
+                    f"<div><span class='{badge}'>{p['direction']} {sym_p}/USDT</span> &nbsp; <b>{p['quantity']}</b> @ {fmt_px(entry_p)} ({p['leverage']}x) &nbsp; <span style='font-size:0.78rem;opacity:0.8;'>[{_pos_strat_lbl}]</span></div>"
+                    f"<div style='font-size:1.15rem;font-weight:800;color:{col};'>{'+' if pnl_inr >= 0 else ''}₹{pnl_inr:,.2f} ({roe:+.2f}% ROE)</div>"
+                    f"</div>",
+                    unsafe_allow_html=True
+                )
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Entry (Mark)", fmt_px(entry_p), f"Mark {mark_p:g}")
+                m2.metric("Current SL", fmt_px(float(cur_sl)) if cur_sl else fmt_px(sl_target))
+                m3.metric("TP1 (50% Limit)", fmt_px(tp1))
+                m4.metric("TP2 (Position TP)", fmt_px(tp2))
+                st.caption(f"{ratchet} • Liq: {fmt_px(float(p.get('liquidation_price', 0) or 0))} • Margin: ₹{float(p.get('locked_margin_inr', 0) or 0):,.0f}")
+
+                b1, b2, b3, b4 = st.columns(4)
+                if b1.button(
+                    f"📈 View {sym_p} Chart",
+                    key=f"lt_focus_{pid}",
+                    use_container_width=True,
+                    on_click=_switch_pair_and_nav,
+                    args=(pr, "📈 Chart & Levels", None),
+                ):
+                    st.rerun(scope="app")
+                if b2.button(f"🛡️ Sync TP1+TP2+SL", key=f"lt_sync_all_{pid}", use_container_width=True):
+                    with st.spinner(f"Syncing TP1, TP2 & SL on CoinDCX for {sym_p}..."):
+                        s_ok, s_msg, _ = coindcx_engine.sync_full_2entry_runner_to_position(
+                            pair=pr,
+                            direction=p["direction"],
+                            entry1_px=entry_p,
+                            entry2_px=0.0,
+                            tp1_px=tp1,
+                            tp2_px=tp2,
+                            sl_px=sl_target,
+                            total_margin_inr=float(plan.get("margin_inr") or margin_inr),
+                            leverage=int(round(float(p.get("leverage") or leverage))),
+                            usd_inr=float(usd_inr),
+                            strategy_id=_pos_strat_id,
+                        )
+                        get_cached_positions.clear()
+                        get_cached_open_orders.clear()
                     if s_ok:
                         st.success(f"✅ {s_msg}")
                         st.rerun()
                     else:
                         st.error(s_msg)
+                if target_sl is not None:
+                    better = (cur_sl is None) or ((target_sl > float(cur_sl)) if is_long else (target_sl < float(cur_sl)))
+                    if better and b3.button("🔒 Ratchet SL", key=f"lt_ratchet_{pid}", use_container_width=True):
+                        ok, m = update_coindcx_position_tpsl(pid, cur_tp or tp2, target_sl, pair=pr)
+                        get_cached_positions.clear()
+                        get_cached_open_orders.clear()
+                        (st.success if ok else st.error)(m)
+                if b4.button(f"❌ Close {sym_p}", key=f"lt_close_{pid}", use_container_width=True):
+                    with st.spinner(f"Closing {sym_p}..."):
+                        ok, m = exit_coindcx_position(pid, pair=pr)
+                    if ok:
+                        _lt_finish_close(p, pnl_inr, "Manual close")
+                        coindcx_engine.clear_autotrade_active_lock(pr)
+                        get_cached_positions.clear()
+                        get_cached_open_orders.clear()
+                        st.rerun(scope="app")
+                    else:
+                        st.error(m)
 
-    if live_open_orders:
-        st.markdown("#### 📋 Live CoinDCX Open Orders (Entry / TP1 50% Book & TP/SL Brackets)")
-        for o in live_open_orders:
-            o_id = o.get("id", "")
-            o_pair = o.get("pair", "")
-            o_side = str(o.get("side", "")).upper()
-            o_type = str(o.get("order_type", "")).replace("_", " ").upper()
-            o_qty = o.get("total_quantity", 0)
-            o_px = o.get("price") or o.get("stop_price") or 0
-            o_stage = o.get("stage", "")
-            role_tag = "🎯 Position TP/SL" if o_stage == "tpsl_exit" else ("📌 Limit Order" if "LIMIT" in o_type else o_type)
+                with st.expander(f"⚙️ Edit TP1 / TP2 / SL — {sym_p}"):
+                    step = 0.01 if mark_p > 1.0 else 0.0001
+                    fmt_s = "%.3f" if mark_p > 1.0 else "%.4f"
+                    e1, e2, e3 = st.columns(3)
+                    new_tp1 = e1.number_input("TP1 50% Limit ($)", value=float(tp1), step=step, format=fmt_s, key=f"lt_tp1_{pid}")
+                    new_tp2 = e2.number_input("TP2 Runner ($)", value=float(cur_tp or tp2), step=step, format=fmt_s, key=f"lt_tp_{pid}")
+                    new_sl = e3.number_input("Stop Loss ($)", value=float(cur_sl or sl_target), step=step, format=fmt_s, key=f"lt_sl_{pid}")
+                    if st.button("💾 Save & Sync TP1 / TP2 / SL to CoinDCX", key=f"lt_save_{pid}", type="primary", use_container_width=True):
+                        s_ok, s_msg, _ = coindcx_engine.sync_full_2entry_runner_to_position(
+                            pair=pr,
+                            direction=p["direction"],
+                            entry1_px=entry_p,
+                            entry2_px=0.0,
+                            tp1_px=new_tp1,
+                            tp2_px=new_tp2,
+                            sl_px=new_sl,
+                            total_margin_inr=float(plan.get("margin_inr") or margin_inr),
+                            leverage=int(round(float(p.get("leverage") or leverage))),
+                            usd_inr=float(usd_inr),
+                            strategy_id=_pos_strat_id,
+                        )
+                        get_cached_positions.clear()
+                        get_cached_open_orders.clear()
+                        if s_ok:
+                            st.success(f"✅ {s_msg}")
+                            st.rerun()
+                        else:
+                            st.error(s_msg)
+
+        if live_open_orders:
+            st.markdown("#### 📋 Live CoinDCX Open Orders (Entry / TP1 50% Book & TP/SL Brackets)")
+            st.caption("Note: Opposite-side `🎯 TP1 50% Profit-Book Limit` orders are resting profit-taking orders for already-open positions, not pending entry orders.")
+            for o in live_open_orders:
+                o_id = o.get("id", "")
+                o_pair = o.get("pair", "")
+                o_side = str(o.get("side", "")).upper()
+                o_px = o.get("price") or o.get("stop_price") or 0
+                o_meta = coindcx_engine.classify_coindcx_open_order(o, live_positions=live_positions, locks_map=locks_map)
+                role_tag = o_meta["role_label"]
+                qty_str = (
+                    f"{o_meta['remaining_qty']:g} / {o_meta['total_qty']:g} rem"
+                    if o_meta["is_partial"]
+                    else f"{o_meta['remaining_qty']:g}"
+                )
+                status_tag = o_meta["status_label"]
+                with st.container(border=True):
+                    oc1, oc2 = st.columns([3.5, 1])
+                    oc1.markdown(
+                        f"**{o_side} {clean_sym(o_pair)}** ({role_tag}) • Qty `{qty_str}` @ `{fmt_px(float(o_px))}` • `{status_tag}`"
+                    )
+                    if oc2.button("❌ Cancel Order", key=f"cancel_live_ord_{o_id}", use_container_width=True):
+                        coindcx_engine.cancel_coindcx_open_entry_orders(o_pair, order_id=o_id)
+                        get_cached_open_orders.clear()
+                        st.rerun()
+
+        if paper:
+            pr = paper.get("pair", "")
+            px = float(get_cached_ticker(pr).get("last_price", 0.0)) if pr else 0.0
+            is_b = str(paper.get("direction") or paper.get("signal", "BUY")).upper() in ("BUY", "LONG")
+            e_px, qty = float(paper.get("entry", 0)), float(paper.get("crypto_qty", 0))
+            diff = (px - e_px) if is_b else (e_px - px)
+            p_inr = diff * qty * float(paper.get("usd_inr", 85.0)) if px else 0.0
             with st.container(border=True):
-                oc1, oc2 = st.columns([3.5, 1])
-                oc1.markdown(f"**{o_side} {clean_sym(o_pair)}** ({role_tag}) • Qty `{o_qty}` @ `{fmt_px(float(o_px))}`")
-                if oc2.button("❌ Cancel Order", key=f"cancel_live_ord_{o_id}", use_container_width=True):
-                    coindcx_engine.cancel_coindcx_open_entry_orders(o_pair, order_id=o_id)
-                    get_cached_open_orders.clear()
-                    st.rerun()
+                st.markdown(f"📝 **Paper Position** — {'LONG' if is_b else 'SHORT'} {clean_sym(pr)} ({qty} @ {fmt_px(e_px)})")
+                q1, q2, q3 = st.columns(3)
+                q1.metric("Mark Price", fmt_px(px) if px else "—")
+                q2.metric("SL / TP1", f"{fmt_px(float(paper.get('stop_loss', 0)))} / {fmt_px(float(paper.get('tp1', 0)))}")
+                q3.metric("Unrealized PnL", f"{'+' if p_inr >= 0 else ''}₹{p_inr:,.2f}")
+                if st.button("❌ Close Paper Position", key="lt_close_paper", use_container_width=True):
+                    st.session_state.realized_pnl_inr += p_inr
+                    st.session_state.active_position = None
+                    coindcx_engine.clear_autotrade_active_lock()
+                    st.rerun(scope="app")
 
-    if paper:
-        pr = paper.get("pair", "")
-        px = float(get_cached_ticker(pr).get("last_price", 0.0)) if pr else 0.0
-        is_b = str(paper.get("direction") or paper.get("signal", "BUY")).upper() in ("BUY", "LONG")
-        e_px, qty = float(paper.get("entry", 0)), float(paper.get("crypto_qty", 0))
-        diff = (px - e_px) if is_b else (e_px - px)
-        p_inr = diff * qty * float(paper.get("usd_inr", 85.0)) if px else 0.0
-        with st.container(border=True):
-            st.markdown(f"📝 **Paper Position** — {'LONG' if is_b else 'SHORT'} {clean_sym(pr)} ({qty} @ {fmt_px(e_px)})")
-            q1, q2, q3 = st.columns(3)
-            q1.metric("Mark Price", fmt_px(px) if px else "—")
-            q2.metric("SL / TP1", f"{fmt_px(float(paper.get('stop_loss', 0)))} / {fmt_px(float(paper.get('tp1', 0)))}")
-            q3.metric("Unrealized PnL", f"{'+' if p_inr >= 0 else ''}₹{p_inr:,.2f}")
-            if st.button("❌ Close Paper Position", key="lt_close_paper", use_container_width=True):
-                st.session_state.realized_pnl_inr += p_inr
-                st.session_state.active_position = None
-                coindcx_engine.clear_autotrade_active_lock()
-                st.rerun()
+        if pending_paper:
+            st.markdown("#### ⏳ Resting Paper Limit Orders")
+            for idx, p_ord in enumerate(list(pending_paper)):
+                p_pair = p_ord.get("pair", "")
+                p_entry = float(p_ord.get("entry", 0.0))
+                with st.container(border=True):
+                    c1, c2 = st.columns([3, 1])
+                    c1.markdown(f"**{p_ord.get('direction', 'BUY')} LIMIT {clean_sym(p_pair)}** • Qty `{p_ord['crypto_qty']}` @ `{fmt_px(p_entry)}`")
+                    if c2.button("❌ Cancel", key=f"lt_cancel_pending_{idx}", use_container_width=True):
+                        st.session_state.paper_pending_orders.remove(p_ord)
+                        st.rerun()
 
-    if pending_paper:
-        st.markdown("#### ⏳ Resting Paper Limit Orders")
-        for idx, p_ord in enumerate(list(pending_paper)):
-            p_pair = p_ord.get("pair", "")
-            p_entry = float(p_ord.get("entry", 0.0))
-            with st.container(border=True):
-                c1, c2 = st.columns([3, 1])
-                c1.markdown(f"**{p_ord.get('direction', 'BUY')} LIMIT {clean_sym(p_pair)}** • Qty `{p_ord['crypto_qty']}` @ `{fmt_px(p_entry)}`")
-                if c2.button("❌ Cancel", key=f"lt_cancel_pending_{idx}", use_container_width=True):
-                    st.session_state.paper_pending_orders.remove(p_ord)
-                    st.rerun()
+    _render_live_positions_tab_fragment()
 
 # ==============================================================================
 # SECTION 3B: FUNDS, CAPITAL FLOWS & LIFETIME PORTFOLIO GROWTH

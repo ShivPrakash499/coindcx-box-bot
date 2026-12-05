@@ -2479,6 +2479,98 @@ def test_21_backtest_box_day_utc_keying_no_lookahead():
     print("  -> PASS: Backtest 15m candles keyed to UTC box day (05:30 AM IST rollover, no forming-candle lookahead).")
 
 
+def test_22_open_orders_filtering_and_positions_cache_sync():
+    print("[22/22] Verifying open-order strict filtering, TP1/Entry classification, and non-flashing positions cache...")
+    import coindcx_engine as eng
+
+    # 1. fetch_coindcx_open_orders must filter out filled/cancelled/zero-remaining orders and deduplicate by id
+    buy_resp_orders = [
+        {"id": "sol-tp1", "pair": "B-SOL_USDT", "side": "buy", "order_type": "limit_order", "status": "open", "total_quantity": 5.14, "remaining_quantity": 5.14, "price": 66.65},
+        {"id": "filled-ord", "pair": "B-ETH_USDT", "side": "buy", "order_type": "limit_order", "status": "filled", "total_quantity": 0.5, "remaining_quantity": 0.0, "price": 1600.0},
+        {"id": "zero-rem", "pair": "B-BTC_USDT", "side": "buy", "order_type": "limit_order", "status": "open", "total_quantity": 0.02, "remaining_quantity": 0.0, "price": 70000.0},
+        {"id": "partial-ord", "pair": "B-INJ_USDT", "side": "buy", "order_type": "limit_order", "status": "partially_filled", "total_quantity": 100.0, "remaining_quantity": 40.0, "price": 6.10},
+        {"id": "sol-tp1", "pair": "B-SOL_USDT", "side": "buy", "order_type": "limit_order", "status": "open", "total_quantity": 5.14, "remaining_quantity": 5.14, "price": 66.65},
+    ]
+    sell_resp_orders = [
+        {"id": "fet-filled-e1", "pair": "B-FET_USDT", "side": "sell", "order_type": "limit_order", "status": "open", "total_quantity": 5926.0, "filled_quantity": 5926.0, "price": 0.1176},
+        {"id": "cancelled-ord", "pair": "B-NEAR_USDT", "side": "sell", "order_type": "limit_order", "status": "cancelled", "total_quantity": 200.0, "remaining_quantity": 200.0, "price": 3.40},
+        {"id": "tpsl-sl", "pair": "B-FET_USDT", "side": "buy", "order_type": "stop_market", "stage": "tpsl_exit", "status": "untriggered", "total_quantity": 5926.0, "stop_price": 0.1193},
+    ]
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self.status_code = 200
+            self._p = payload
+        def json(self):
+            return self._p
+
+    def _fake_signed(method, url, payload=None, timeout=3.5):
+        side = (payload or {}).get("side")
+        return (_FakeResp(buy_resp_orders if side == "buy" else sell_resp_orders), None)
+
+    with patch.object(eng, "_send_coindcx_signed_request", side_effect=_fake_signed):
+        active_ords = eng.fetch_coindcx_open_orders()
+    active_ids = [o["id"] for o in active_ords]
+    assert active_ids == ["sol-tp1", "partial-ord", "tpsl-sl"], f"Unexpected filtered open orders: {active_ids}"
+
+    # 2. classify_coindcx_open_order distinguishes TP1 50% Book Limit vs Entry 1 Limit vs Position TP/SL
+    live_pos = [
+        {"id": "p-sol", "pair": "B-SOL_USDT", "direction": "SHORT", "quantity": 10.28, "entry_price": 67.74},
+        {"id": "p-fet", "pair": "B-FET_USDT", "direction": "SHORT", "quantity": 5926.0, "entry_price": 0.1176},
+    ]
+    locks_map = {
+        "B-SOL_USDT": {"pair": "B-SOL_USDT", "direction": "SHORT", "tp1_order_id": "sol-tp1"},
+        "B-FET_USDT": {"pair": "B-FET_USDT", "direction": "SHORT", "entry1_order_id": "fet-e1-pending"},
+    }
+    c_tp1 = eng.classify_coindcx_open_order(buy_resp_orders[0], live_positions=live_pos, locks_map=locks_map)
+    assert c_tp1["is_tp1"] and not c_tp1["is_entry"] and "TP1" in c_tp1["role_label"], c_tp1
+    c_tp1_no_lock = eng.classify_coindcx_open_order(buy_resp_orders[0], live_positions=live_pos, locks_map={})
+    assert c_tp1_no_lock["is_tp1"] and "TP1" in c_tp1_no_lock["role_label"], c_tp1_no_lock
+    c_partial = eng.classify_coindcx_open_order(buy_resp_orders[3], live_positions=live_pos, locks_map=locks_map)
+    assert c_partial["is_partial"] and c_partial["remaining_qty"] == 40.0 and c_partial["total_qty"] == 100.0, c_partial
+    c_e1 = eng.classify_coindcx_open_order(
+        {"id": "fet-e1-pending", "pair": "B-FET_USDT", "side": "sell", "order_type": "limit_order", "status": "open", "total_quantity": 5926.0, "price": 0.1176},
+        live_positions=[],
+        locks_map=locks_map,
+    )
+    assert c_e1["is_entry"] and "Entry 1" in c_e1["role_label"], c_e1
+    c_tpsl = eng.classify_coindcx_open_order(sell_resp_orders[2], live_positions=live_pos, locks_map=locks_map)
+    assert c_tpsl["is_tpsl"] and "TP/SL" in c_tpsl["role_label"], c_tpsl
+
+    # 3. _invalidate_active_positions_cache preserves warm positions (no `Open Positions: 0` flash) and bumps open_orders_version
+    saved_data = eng._ACTIVE_POSITIONS_CACHE.get("data")
+    saved_ts = eng._ACTIVE_POSITIONS_CACHE.get("ts")
+    saved_ok = eng._ACTIVE_POSITIONS_CACHE.get("last_ok_ts")
+    saved_ver = eng._PERSIST.get("open_orders_version", 0)
+    try:
+        eng._ACTIVE_POSITIONS_CACHE["data"] = list(live_pos)
+        eng._ACTIVE_POSITIONS_CACHE["ts"] = time.time()
+        eng._ACTIVE_POSITIONS_CACHE["last_ok_ts"] = time.time()
+        v0 = int(eng._PERSIST.get("open_orders_version", 0) or 0)
+        with patch.object(eng, "_trigger_bg_positions_refresh") as mock_bg:
+            eng._invalidate_active_positions_cache()
+            assert mock_bg.called, "Expected background positions refresh to be triggered"
+            assert len(eng._ACTIVE_POSITIONS_CACHE["data"]) == 2, "Warm positions must NOT be wiped to None/[]"
+            assert eng._ACTIVE_POSITIONS_CACHE["ts"] == 0.0
+            assert int(eng._PERSIST.get("open_orders_version", 0)) == v0 + 1
+
+            # Removing a single closed pair drops only that pair
+            eng._invalidate_active_positions_cache(remove_pair="B-SOL_USDT")
+            assert [p["pair"] for p in eng._ACTIVE_POSITIONS_CACHE["data"]] == ["B-FET_USDT"]
+
+            # Cold cache (data=None) must NOT poison cache with fake []
+            eng._ACTIVE_POSITIONS_CACHE["data"] = None
+            res_cold = eng.fetch_coindcx_active_positions(force_refresh=False)
+            assert res_cold == [] and eng._ACTIVE_POSITIONS_CACHE["data"] is None
+    finally:
+        eng._ACTIVE_POSITIONS_CACHE["data"] = saved_data
+        eng._ACTIVE_POSITIONS_CACHE["ts"] = saved_ts
+        eng._ACTIVE_POSITIONS_CACHE["last_ok_ts"] = saved_ok
+        eng._PERSIST["open_orders_version"] = saved_ver
+
+    print("  -> PASS: Open-order filtering, TP1/Entry classification, versioned cache bust, and non-flashing positions cache verified!")
+
+
 if __name__ == "__main__":
     # Deterministic default: unit tests must not depend on the LIVE universe regime (tests that need a
     # specific regime patch compute_market_regime locally, which overrides this default).
@@ -2508,6 +2600,7 @@ if __name__ == "__main__":
     test_19_ab3_regime_guards_and_manual_9ema_vwap_execution()
     test_20_sl_prevention_suite_p0_p1_p2()
     test_21_backtest_box_day_utc_keying_no_lookahead()
+    test_22_open_orders_filtering_and_positions_cache_sync()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
