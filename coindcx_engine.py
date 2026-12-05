@@ -1048,8 +1048,7 @@ def _fetch_coindcx_futures_balance_sync() -> dict:
             try:
                 _cur_cfg = get_autotrade_config()
                 _upd = {"wallet_balance_inr": round(total_inr, 2)}
-                _cur_sm = float(_cur_cfg.get("single_trade_margin_inr", 0.0) or 0.0)
-                if not _cur_cfg.get("user_custom_margin") and _cur_sm in (0.0, 15762.39, 30000.0, 250000.0, 100000.0):
+                if not _cur_cfg.get("user_custom_margin"):
                     _upd["single_trade_margin_inr"] = round(total_inr * TRADE_ALLOCATION_FRACTION, 2)
                 save_autotrade_config(_upd)
             except Exception:
@@ -1109,8 +1108,7 @@ def _fetch_coindcx_futures_balance_sync() -> dict:
                 if _b_tot > 0 and not is_staging_environment():
                     _cur_cfg_b = get_autotrade_config()
                     _upd_b = {"wallet_balance_inr": round(_b_tot, 2)}
-                    _cur_sm_b = float(_cur_cfg_b.get("single_trade_margin_inr", 0.0) or 0.0)
-                    if not _cur_cfg_b.get("user_custom_margin") and _cur_sm_b in (0.0, 15762.39, 30000.0, 250000.0, 100000.0):
+                    if not _cur_cfg_b.get("user_custom_margin"):
                         _upd_b["single_trade_margin_inr"] = round(_b_tot * TRADE_ALLOCATION_FRACTION, 2)
                     save_autotrade_config(_upd_b)
             except Exception:
@@ -4015,10 +4013,11 @@ def run_strategy_backtest(
 
 
 
-_raw_def_wallet = float(os.getenv("DEFAULT_WALLET_INR", 47287.18))
-DEFAULT_WALLET_INR = 47287.18 if _raw_def_wallet in (30000.0, 250000.0, 40569.80) else _raw_def_wallet
-TRADE_ALLOCATION_FRACTION = 1.0 / 3.0
-MAX_CONCURRENT_TRADES = 3  # 3 concurrent trades x ₹20k = ₹60k wallet (Main v33)
+_raw_def_wallet = float(os.getenv("DEFAULT_WALLET_INR", 30000.0))
+DEFAULT_WALLET_INR = 30000.0 if _raw_def_wallet in (250000.0, 40569.80) else _raw_def_wallet
+TRADE_ALLOCATION_FRACTION = 1.0  # Variation C (Row #2): 100% single-slot full futures wallet allocation
+MAX_CONCURRENT_TRADES = 1  # Variation C (Row #2): 1 coin at a time @ 5x + 5% Daily Lock
+DEFAULT_LEVERAGE = 5  # Variation C (Row #2): 5x leverage across Main LIVE & Staging PAPER
 
 # Staging Variation C ("Row #2 • Full ₹30k @ 5x + 5% Daily Lock + Daily Morning Reset"):
 STAGING_DAILY_RESET_WALLET_INR = 30000.0
@@ -4028,20 +4027,18 @@ STAGING_DEFAULT_LEVERAGE = 5
 
 
 def get_effective_max_concurrent_trades() -> int:
-    """Returns 1 on Staging (Variation C: 1-Coin Full ₹30k @ 5x) and MAX_CONCURRENT_TRADES (3) on Main/Experiment."""
+    """Returns 1 across Main LIVE & Staging PAPER (Variation C: 1-Coin Full Wallet @ 5x)."""
     return STAGING_MAX_CONCURRENT_TRADES if is_staging_environment() else MAX_CONCURRENT_TRADES
 
 
 def get_effective_allocation_fraction() -> float:
-    """Returns 1.0 (100% of ₹30k paper wallet) on Staging and TRADE_ALLOCATION_FRACTION (1/3) on Main/Experiment."""
+    """Returns 1.0 (100% Full Wallet) across Main LIVE & Staging PAPER (Variation C)."""
     return STAGING_ALLOCATION_FRACTION if is_staging_environment() else TRADE_ALLOCATION_FRACTION
 
 
 def get_effective_default_leverage() -> int:
-    """Returns 5x on Staging (Variation C) and 10x (or LEVERAGE env) on Main/Experiment."""
-    if is_staging_environment():
-        return STAGING_DEFAULT_LEVERAGE
-    return int(os.getenv("LEVERAGE", 10))
+    """Returns 5x across Main LIVE & Staging PAPER (Variation C)."""
+    return STAGING_DEFAULT_LEVERAGE if is_staging_environment() else DEFAULT_LEVERAGE
 MAX_SAME_DIRECTION_TRADES = 2  # P1: Cap correlated same-direction trades across altcoins
 DEFAULT_FIXED_RISK_PCT = 1.5  # P0: 1.5% wallet equity risk per trade based on SL distance
 BTC_IMPULSE_1H_PCT = 1.0  # P0: Block altcoin Box fades when BTC moves >= 1.0% on 1H
@@ -4628,6 +4625,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "paper_last_reset_date",
     "paper_pending_morning_reset",
     "staging_row2_30k_5x_migrated",
+    "main_row2_1coin_5x_migrated",
     "synced_from_main_at",
     "active_trade_lock",
     "active_trade_locks",
@@ -4805,6 +4803,37 @@ def migrate_staging_row2_fresh_start_if_needed() -> tuple[bool, dict]:
     if cfg.get("staging_row2_30k_5x_migrated"):
         return False, cfg
     saved = reset_staging_paper_wallet_fresh(STAGING_DAILY_RESET_WALLET_INR, sync_sheet=True)
+    return True, saved
+
+
+def migrate_main_row2_1coin_5x_if_needed(live_wallet: dict | None = None) -> tuple[bool, dict]:
+    """
+    One-time LIVE Main migration to Variation C ('Row #2 • 1-Coin Full Wallet @ 5x + 5% Daily Lock'):
+      - Upgrades leverage to 5x, disables fixed-risk shrink, sets user_custom_margin=False so
+        single_trade_margin_inr tracks 100% of Live Futures Wallet (98% CoinDCX fee-safe cap).
+      - Preserves the user's current `enabled` (AutoTrade ON/OFF) switch and NEVER clears active live
+        CoinDCX positions or locks!
+    """
+    if is_staging_environment() or is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("main_row2_1coin_5x_migrated"):
+        return False, cfg
+    w_src = live_wallet if isinstance(live_wallet, dict) else (_WALLET_BALANCE_CACHE.get("data") or _WALLET_BALANCE_CACHE.get("last_good_live") or {})
+    w_tot = float((w_src or {}).get("total_inr", 0.0) or 0.0)
+    if w_tot <= 0:
+        w_tot = float(cfg.get("wallet_balance_inr", DEFAULT_WALLET_INR) or DEFAULT_WALLET_INR)
+    updates = {
+        "leverage": DEFAULT_LEVERAGE,
+        "user_custom_margin": False,
+        "wallet_balance_inr": round(w_tot, 2),
+        "single_trade_margin_inr": round(w_tot * TRADE_ALLOCATION_FRACTION, 2),
+        "fixed_risk_sizing_enabled": False,
+        "autotrade_strategy_mode": "box_plus_ema50_200_regime",
+        "regime_mode_migrated_v33": True,
+        "main_row2_1coin_5x_migrated": True,
+    }
+    saved = save_autotrade_config(updates, sync_sheet=True)
     return True, saved
 
 
@@ -5020,10 +5049,10 @@ def get_autotrade_config() -> dict:
         "fixed_risk_sizing_enabled": False,
         "fixed_risk_pct": DEFAULT_FIXED_RISK_PCT,
         "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
-        "wallet_balance_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else 47287.18,
-        "single_trade_margin_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else 15762.39,
+        "wallet_balance_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else DEFAULT_WALLET_INR,
+        "single_trade_margin_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else round(DEFAULT_WALLET_INR * _eff_alloc, 2),
         "user_custom_margin": False,
-        "leverage": STAGING_DEFAULT_LEVERAGE if _is_stg else 10,
+        "leverage": STAGING_DEFAULT_LEVERAGE if _is_stg else DEFAULT_LEVERAGE,
         "one_crypto_at_a_time": True,
         "high_vol_scan_enabled": True,
         "active_trade_lock": None,
@@ -5050,8 +5079,8 @@ def get_autotrade_config() -> dict:
                     if sm_c <= 0 or not res.get("user_custom_margin"):
                         res["single_trade_margin_inr"] = round(wb_c * _eff_alloc, 2)
                 else:
-                    wb_c = float(res.get("wallet_balance_inr", 47287.18) or 47287.18)
-                    if sm_c <= 0 or sm_c in (15762.39, 30000.0, 250000.0, 100000.0) or not res.get("user_custom_margin"):
+                    wb_c = float(res.get("wallet_balance_inr", DEFAULT_WALLET_INR) or DEFAULT_WALLET_INR)
+                    if sm_c <= 0 or sm_c in (15762.39, 250000.0, 100000.0) or not res.get("user_custom_margin"):
                         res["single_trade_margin_inr"] = round(wb_c * _eff_alloc, 2)
                 return res
             with open(AUTOTRADE_CONFIG_FILE, "r", encoding="utf-8") as f:
@@ -5067,8 +5096,8 @@ def get_autotrade_config() -> dict:
                         if sm_val <= 0 or not default_cfg.get("user_custom_margin"):
                             default_cfg["single_trade_margin_inr"] = round(wb * _eff_alloc, 2)
                     else:
-                        wb = float(default_cfg.get("wallet_balance_inr", 47287.18) or 47287.18)
-                        if sm_val <= 0 or sm_val in (15762.39, 30000.0, 250000.0, 100000.0) or not default_cfg.get("user_custom_margin"):
+                        wb = float(default_cfg.get("wallet_balance_inr", DEFAULT_WALLET_INR) or DEFAULT_WALLET_INR)
+                        if sm_val <= 0 or sm_val in (15762.39, 250000.0, 100000.0) or not default_cfg.get("user_custom_margin"):
                             default_cfg["single_trade_margin_inr"] = round(wb * _eff_alloc, 2)
     except Exception:
         pass
@@ -8129,6 +8158,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "get_paper_wallet_snapshot": get_paper_wallet_snapshot,
             "reset_staging_paper_wallet_fresh": reset_staging_paper_wallet_fresh,
             "migrate_staging_row2_fresh_start_if_needed": migrate_staging_row2_fresh_start_if_needed,
+            "migrate_main_row2_1coin_5x_if_needed": migrate_main_row2_1coin_5x_if_needed,
             "rebalance_staging_paper_wallet_if_due": rebalance_staging_paper_wallet_if_due,
             "sync_setup_from_main": sync_setup_from_main,
             "check_live_daily_loss_stop": check_live_daily_loss_stop,

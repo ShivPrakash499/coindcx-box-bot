@@ -311,8 +311,8 @@ def test_5_daily_bias_enforcement():
             single_trade_margin_inr=20000.0,
             leverage=10,
         )
-        assert not ok_4th and "3-Slot Wallet Guard" in msg_4th, (
-            f"Expected 4th concurrent trade blocked by 3-Slot Wallet Guard, got: {ok_4th} {msg_4th}"
+        assert not ok_4th and "1-Slot Wallet Guard" in msg_4th, (
+            f"Expected extra concurrent trade blocked by 1-Slot Wallet Guard, got: {ok_4th} {msg_4th}"
         )
 
     base_closes = [6.0] * 250 + [7.20]
@@ -368,7 +368,7 @@ def test_5_daily_bias_enforcement():
 
     # signal_monitor constant must exist (was an undefined-name crash) & local runs never touch the shared sheet state
     import signal_monitor as _sm
-    assert _sm.MAX_CONCURRENT_PORTFOLIO_TRADES == eng.MAX_CONCURRENT_TRADES == 3
+    assert _sm.MAX_CONCURRENT_PORTFOLIO_TRADES == eng.MAX_CONCURRENT_TRADES == 1
     if not os.getenv("APP_DEPLOYMENT_ID"):
         assert eng._get_deployment_id() == ""
     print("  -> PASS: Completed-Candle Daily Bias lock + NEUTRAL/counter-trend blocks verified.")
@@ -1368,6 +1368,7 @@ def test_13_regime_adaptive_routing_and_structure_tp1():
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
             eng.save_autotrade_config({
                 "autotrade_strategy_mode": "box_plus_ema50_200_regime",
+                "max_concurrent_trades": 3,
                 "history": [
                     {"pair": "B-SUI_USDT", "strategy_id": "ema50_200", "opened_ts": now_t - 600},
                     {"pair": "B-AVAX_USDT", "strategy_id": "ema50_200", "opened_ts": now_t - 300},
@@ -1489,7 +1490,7 @@ def test_14_v34_three_fixes_slot_margin_and_apt_box_floor():
                  patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=open_pos_1), \
                  patch.object(eng, "fetch_coindcx_open_orders", return_value=resting_ords), \
                  patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False, "active_pairs": ["B-INJ_USDT"]}):
-                eng.save_autotrade_config({"user_custom_margin": False, "single_trade_margin_inr": 20000.0})
+                eng.save_autotrade_config({"user_custom_margin": False, "single_trade_margin_inr": 20000.0, "max_concurrent_trades": 3})
                 ok_4r, msg_4r, _ = eng.execute_autotrade_two_entry_signal(
                     pair="B-BTC_USDT",
                     sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 64200.0, "tp1": 63500.0, "tp2": 62500.0, "stop_loss": 64900.0, "levels": bear_box},
@@ -2578,11 +2579,11 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    # 1. Verify Main vs Staging effective constants (Main remains untouched at 3-Slot / 1/3 / 10x)
+    # 1. Verify BOTH Main LIVE & Staging PAPER use Variation C (1-Slot / 100% Full Wallet / 5x)
     with patch.dict(os.environ, {"APP_ENV": "main"}):
-        assert eng.get_effective_max_concurrent_trades() == 3
-        assert abs(eng.get_effective_allocation_fraction() - (1.0 / 3.0)) < 1e-6
-        assert eng.get_effective_default_leverage() == 10
+        assert eng.get_effective_max_concurrent_trades() == 1
+        assert abs(eng.get_effective_allocation_fraction() - 1.0) < 1e-6
+        assert eng.get_effective_default_leverage() == 5
     with patch.dict(os.environ, {"APP_ENV": "staging"}):
         assert eng.get_effective_max_concurrent_trades() == 1
         assert abs(eng.get_effective_allocation_fraction() - 1.0) < 1e-6
@@ -2719,20 +2720,53 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
             assert float(cfg_final["paper_withdrawn_inr"]) > 4200.0, cfg_final["paper_withdrawn_inr"]
             assert len(closed_logs) == 1 and "[Row2-5x-30k]" in closed_logs[0]["exit_reason"], closed_logs
 
-    # 3. Verify Staging Sidebar UI controls in app.py
+    # 3. Verify Main LIVE one-time migration preserves enabled flag & live locks while upgrading to 5x + Full Wallet
+    with tempfile.TemporaryDirectory() as tmp_m:
+        t_cfg_m = os.path.join(tmp_m, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg_m), \
+             patch.dict(os.environ, {"APP_ENV": "main"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "enabled": True,
+                "leverage": 10,
+                "user_custom_margin": True,
+                "single_trade_margin_inr": 7000.0,
+                "fixed_risk_sizing_enabled": True,
+                "active_trade_locks": {
+                    "B-BTC_USDT": {"pair": "B-BTC_USDT", "margin_inr": 7000.0, "is_live_exchange": True, "opened_ts": time.time()},
+                },
+            })
+            ran_m, cfg_main = eng.migrate_main_row2_1coin_5x_if_needed(
+                live_wallet={"is_live_api": True, "total_inr": 30000.0, "available_inr": 23000.0}
+            )
+            assert ran_m is True
+            assert cfg_main["enabled"] is True, "Main migration must preserve AutoTrade enabled state!"
+            assert int(cfg_main["leverage"]) == 5
+            assert cfg_main["user_custom_margin"] is False
+            assert abs(float(cfg_main["single_trade_margin_inr"]) - 30000.0) < 0.01
+            assert cfg_main["fixed_risk_sizing_enabled"] is False
+            assert "B-BTC_USDT" in eng._get_active_locks_map(cfg_main), "Main migration must NEVER clear live open locks!"
+            # Second call is a no-op
+            ran_m2, _ = eng.migrate_main_row2_1coin_5x_if_needed()
+            assert ran_m2 is False
+
+    # 4. Verify Main + Staging Sidebar UI controls in app.py
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
         app_src = f_app.read()
     for marker in (
         "migrate_staging_row2_fresh_start_if_needed",
+        "migrate_main_row2_1coin_5x_if_needed",
         "rebalance_staging_paper_wallet_if_due",
         "btn_staging_rebalance_30k",
         "btn_staging_fresh_reset_30k",
         "AutoTrade (1-Slot • 5x)",
+        "Enable AutoTrade (1-Coin • 5x Maker Limit)",
         "Paper AutoTrade (1-Coin • 5x)",
     ):
-        assert marker in app_src, f"Missing Staging Variation C UI marker in app.py: {marker}"
+        assert marker in app_src, f"Missing Variation C UI marker in app.py: {marker}"
 
-    print("  -> PASS: Staging Variation C (1-Coin Full Rs.30k @ 5x, 5% Daily Lock, Fresh Migration & Daily Morning Reset) verified!")
+    print("  -> PASS: Variation C Main LIVE + Staging PAPER (1-Coin Full Rs.30k @ 5x, 5% Daily Lock, Migrations & Daily Morning Reset) verified!")
 
 
 if __name__ == "__main__":
