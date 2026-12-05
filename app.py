@@ -220,10 +220,15 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                     if not _is_stg_worker:
                         coindcx_engine._trigger_bg_sheet_account_publish()
                 if signal_monitor and not _is_exp_worker:
+                    if _is_stg_worker:
+                        coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
+                        coindcx_engine.rebalance_staging_paper_wallet_if_due()
                     auto_cfg = coindcx_engine.get_autotrade_config()
-                    rot = coindcx_engine.get_rotational_margin_inr(leverage=10)
-                    m_inr = float(auto_cfg.get("single_trade_margin_inr") or rot.get("margin_inr", 15762.39))
-                    lev = int(auto_cfg.get("leverage") or int(os.getenv("LEVERAGE", 10)))
+                    _def_lev_w = coindcx_engine.get_effective_default_leverage()
+                    rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
+                    _fallback_m_w = coindcx_engine.STAGING_DAILY_RESET_WALLET_INR if _is_stg_worker else 15762.39
+                    m_inr = float(auto_cfg.get("single_trade_margin_inr") or rot.get("margin_inr", _fallback_m_w))
+                    lev = int(auto_cfg.get("leverage") or _def_lev_w)
                     u_inr = float(coindcx_engine.get_coindcx_live_usdt_inr_rate())
                     watch_pairs = coindcx_engine.get_high_volatility_watchlist(top_n=12)
                     _auto_flag = (
@@ -731,21 +736,24 @@ st.sidebar.markdown("### ⚡ Pro Terminal Setup")
 if _is_experiment_env:
     st.sidebar.info("🧪 **EXPERIMENT LAB** (`Experiment` branch) — Mirrors Main setup for Backtesting & Testing. Live orders disabled.")
 elif _is_staging_env:
-    st.sidebar.warning("📝 **STAGING PAPER** (`staging` branch) — Live-Market Paper Trading mirroring Main setup → logs to **`Staging_Trades`** tab.")
+    st.sidebar.warning("📝 **STAGING PAPER — Row #2 (1-Coin • ₹30k @ 5x)** (`staging` branch) — Daily `05:30 IST` ₹30k reset + **5% Daily SL Lock** → **`Staging_Trades`**.")
 else:
     st.sidebar.success("🟢 **MAIN LIVE** (`main` branch) — Production CoinDCX Live Trading → logs to **`Live_Trades`** / **`Closed_Trades`**.")
 
 wallet_data = dict(get_cached_balance() or {})
+if _is_staging_env:
+    _stg_migrated, _ = coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
+    if _stg_migrated:
+        st.session_state.pop("sidebar_single_trade_margin_input", None)
+        st.session_state.pop("sidebar_leverage_slider", None)
+        st.session_state.pop("sidebar_autotrade_strategy_mode", None)
+    coindcx_engine.rebalance_staging_paper_wallet_if_due()
 _auto_cfg = coindcx_engine.get_autotrade_config()
 
-# Auto-mirror Main's exact Funds, Margin-per-Trade, Leverage & Strategy Mode ONCE on fresh Staging/Experiment boot
-if (_is_staging_env or _is_experiment_env) and not st.session_state.get("_main_mirror_boot_checked"):
+# Auto-mirror Main's exact Funds, Margin-per-Trade, Leverage & Strategy Mode ONCE on fresh Experiment boot
+if _is_experiment_env and not st.session_state.get("_main_mirror_boot_checked"):
     st.session_state["_main_mirror_boot_checked"] = True
-    _need_sync = (
-        (_is_staging_env and float(_auto_cfg.get("paper_wallet_inr", 0.0) or 0.0) <= 0)
-        or (_is_experiment_env and not _auto_cfg.get("synced_from_main_at"))
-    )
-    if _need_sync:
+    if not _auto_cfg.get("synced_from_main_at"):
         _ok_ms, _, _synced_cfg = coindcx_engine.sync_setup_from_main(reset_paper_wallet=False)
         if _ok_ms and isinstance(_synced_cfg, dict):
             _auto_cfg = _synced_cfg
@@ -757,29 +765,56 @@ elif _is_experiment_env and float(_auto_cfg.get("wallet_balance_inr", 0.0) or 0.
     wallet_data["total_inr"] = _mw_exp
     wallet_data["available_inr"] = _mw_exp
 
-# Allow live sync or manual override of Futures Wallet Balance (defaults to ₹47,287.18 if API is offline/expired)
-_init_wallet_inr = float(wallet_data.get("total_inr", 47287.18) or 47287.18)
-if _init_wallet_inr in (30000.0, 250000.0, 40569.80):
+# Allow live sync or manual override of Futures Wallet Balance (never coerce Staging's ₹30,000 Paper Wallet!)
+_init_wallet_inr = float(wallet_data.get("total_inr", 30000.0 if _is_staging_env else 47287.18) or (30000.0 if _is_staging_env else 47287.18))
+if (not _is_staging_env) and (not wallet_data.get("is_paper_wallet")) and _init_wallet_inr in (30000.0, 250000.0, 40569.80):
     _init_wallet_inr = 47287.18
 wallet_data["total_inr"] = _init_wallet_inr
-if float(wallet_data.get("available_inr", 0.0) or 0.0) in (0.0, 30000.0, 250000.0, 40569.80) and not wallet_data.get("is_paper_wallet"):
+if (not _is_staging_env) and float(wallet_data.get("available_inr", 0.0) or 0.0) in (0.0, 30000.0, 250000.0, 40569.80) and not wallet_data.get("is_paper_wallet"):
     wallet_data["available_inr"] = _init_wallet_inr
 
 _wallet_lbl = (
-    "📝 Paper Wallet (Mirrors Main)"
+    "📝 Paper Wallet (Daily ₹30k Reset)"
     if _is_staging_env
     else ("🧪 Backtest Wallet (Mirrors Main)" if _is_experiment_env else "Futures Wallet")
 )
 _wallet_delta = (
-    f"Free: ₹{wallet_data['available_inr']:,.2f} | PnL: {'+' if float(wallet_data.get('net_pnl_inr', 0.0)) >= 0 else ''}₹{float(wallet_data.get('net_pnl_inr', 0.0)):,.2f}"
+    f"Free: ₹{wallet_data['available_inr']:,.2f} | Net: {'+' if float(wallet_data.get('net_pnl_inr', 0.0)) >= 0 else ''}₹{float(wallet_data.get('net_pnl_inr', 0.0)):,.2f}"
     if _is_staging_env
     else f"Free: ₹{wallet_data['available_inr']:,.2f}"
 )
 st.sidebar.metric(_wallet_lbl, f"₹{wallet_data['total_inr']:,.2f}", _wallet_delta)
 
-if _is_staging_env or _is_experiment_env:
+if _is_staging_env:
+    _w_withdrawn = float(wallet_data.get("withdrawn_inr", 0.0) or 0.0)
+    _w_topups = float(wallet_data.get("topups_inr", 0.0) or 0.0)
+    _w_pend_rst = bool(wallet_data.get("pending_morning_reset", False))
+    st.sidebar.caption(
+        f"💰 **Withdrawn:** ₹{_w_withdrawn:,.0f} • **Top-Ups:** ₹{_w_topups:,.0f} • **Reset:** `₹30k @ 05:30 IST`"
+        + (" • ⏳ *Queued after close*" if _w_pend_rst else "")
+    )
+    _sb_r1, _sb_r2 = st.sidebar.columns(2)
+    with _sb_r1:
+        if st.button("🔄 Rebalance ₹30k", key="btn_staging_rebalance_30k", use_container_width=True, help="Skims profit > ₹30k to Withdrawn Vault or tops up < ₹30k back to ₹30,000 while keeping cumulative cashflow history."):
+            _ok_rb, _msg_rb, _ = coindcx_engine.rebalance_staging_paper_wallet_if_due(force_now=True)
+            st.session_state["_sb_main_sync_msg"] = (_ok_rb, _msg_rb)
+            st.session_state.pop("sidebar_single_trade_margin_input", None)
+            get_cached_signals_scan.clear()
+            st.rerun()
+    with _sb_r2:
+        if st.button("🆕 Fresh ₹30k", key="btn_staging_fresh_reset_30k", use_container_width=True, help="Clears any open paper locks and starts fresh at ₹30,000 @ 5x (resets Withdrawn & Top-Ups to ₹0)."):
+            coindcx_engine.reset_staging_paper_wallet_fresh(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR, sync_sheet=True)
+            st.session_state["_sb_main_sync_msg"] = (True, "Fresh reset complete: ₹30,000 Paper Wallet | 1-Slot @ 5x | Locks cleared.")
+            for _k_pop in ("sidebar_single_trade_margin_input", "sidebar_leverage_slider", "sidebar_autotrade_strategy_mode"):
+                st.session_state.pop(_k_pop, None)
+            get_cached_signals_scan.clear()
+            st.rerun()
+    if st.session_state.get("_sb_main_sync_msg"):
+        _sm_ok, _sm_txt = st.session_state.pop("_sb_main_sync_msg")
+        (st.sidebar.success if _sm_ok else st.sidebar.warning)(_sm_txt)
+elif _is_experiment_env:
     if st.sidebar.button("🔄 Sync Setup & Funds from Main", key="btn_sync_setup_from_main", use_container_width=True, help="Mirrors Main's exact Funds, Margin, Leverage & Strategy Mode from Google Sheet."):
-        _ok_s, _msg_s, _ = coindcx_engine.sync_setup_from_main(reset_paper_wallet=_is_staging_env)
+        _ok_s, _msg_s, _ = coindcx_engine.sync_setup_from_main(reset_paper_wallet=False)
         st.session_state["_sb_main_sync_msg"] = (_ok_s, _msg_s)
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_autotrade_strategy_mode", None)
@@ -805,18 +840,25 @@ if not wallet_data.get("is_live_api"):
         _auto_cfg = coindcx_engine.save_autotrade_config({"wallet_balance_inr": round(_manual_wallet_inr, 2)})
         get_cached_balance.clear()
 
-_one_third_wallet = round(float(wallet_data["total_inr"]) * coindcx_engine.TRADE_ALLOCATION_FRACTION, 2)
+_eff_alloc_frac = coindcx_engine.get_effective_allocation_fraction()
+_one_third_wallet = round(float(wallet_data["total_inr"]) * _eff_alloc_frac, 2)
 _saved_margin = float(_auto_cfg.get("single_trade_margin_inr") or 0.0)
-if (
-    _saved_margin <= 0
-    or _saved_margin in (15762.39, 30000.0, 250000.0, 100000.0)
-    or not _auto_cfg.get("user_custom_margin")
-):
-    default_margin = _one_third_wallet
+if _is_staging_env:
+    if _saved_margin <= 0 or not _auto_cfg.get("user_custom_margin"):
+        default_margin = _one_third_wallet
+    else:
+        default_margin = _saved_margin
 else:
-    default_margin = _saved_margin
+    if (
+        _saved_margin <= 0
+        or _saved_margin in (15762.39, 30000.0, 250000.0, 100000.0)
+        or not _auto_cfg.get("user_custom_margin")
+    ):
+        default_margin = _one_third_wallet
+    else:
+        default_margin = _saved_margin
 
-# Keep Streamlit widget state synced to 1/3 of live wallet whenever wallet updates and user hasn't set custom margin
+# Keep Streamlit widget state synced to default slot allocation (100% on Staging, 1/3 on Main) whenever wallet updates
 if not _auto_cfg.get("user_custom_margin"):
     if st.session_state.get("_last_synced_one_third_margin") != _one_third_wallet:
         st.session_state["_last_synced_one_third_margin"] = _one_third_wallet
@@ -842,11 +884,18 @@ margin_inr = st.sidebar.number_input(
     format="%.2f",
     key="sidebar_single_trade_margin_input",
     on_change=_on_sidebar_margin_change,
-    help="Exact per-trade margin used by AutoTrade & Execute (defaults to 1/3rd of Futures Wallet until customized; never downsized into dust trades)."
+    help=(
+        "Exact per-trade paper margin (defaults to 100% of ₹30k daily-reset Paper Wallet for 1-Coin Row #2 @ 5x)."
+        if _is_staging_env
+        else "Exact per-trade margin used by AutoTrade & Execute (defaults to 1/3rd of Futures Wallet until customized; never downsized into dust trades)."
+    ),
 )
-default_lev = int(_auto_cfg.get("leverage") or int(os.getenv("LEVERAGE", 10)))
-leverage = st.sidebar.slider("Leverage (x)", min_value=1, max_value=20, value=default_lev)
-st.sidebar.caption(f"Allocation: **₹{margin_inr:,.2f}** (100% Single-Slot Maker Limit) @ {leverage}x")
+default_lev = int(_auto_cfg.get("leverage") or coindcx_engine.get_effective_default_leverage())
+leverage = st.sidebar.slider("Leverage (x)", min_value=1, max_value=20, value=default_lev, key="sidebar_leverage_slider")
+if _is_staging_env:
+    st.sidebar.caption(f"Allocation: **₹{margin_inr:,.2f}** (100% Full-Wallet • 1-Coin Slot) @ **{leverage}x** (`₹{margin_inr * leverage:,.0f}` Notional)")
+else:
+    st.sidebar.caption(f"Allocation: **₹{margin_inr:,.2f}** (100% Single-Slot Maker Limit) @ {leverage}x")
 try:
     _eff_margin, _eff_note = coindcx_engine.compute_wallet_capped_margin(
         float(margin_inr),
@@ -863,7 +912,7 @@ live_crypto_rate = get_coindcx_live_usdt_inr_rate()
 usd_inr = float(live_crypto_rate)
 
 st.sidebar.markdown("---")
-st.sidebar.markdown("### 🤖 AutoTrade (3-Slot)")
+st.sidebar.markdown("### 🤖 AutoTrade (1-Slot • 5x)" if _is_staging_env else "### 🤖 AutoTrade (3-Slot)")
 
 if _is_experiment_env:
     if _auto_cfg.get("enabled") or _auto_cfg.get("paper_autotrade_enabled"):
@@ -881,7 +930,7 @@ elif _is_staging_env:
     if _auto_cfg.get("enabled"):
         _auto_cfg = coindcx_engine.save_autotrade_config({"enabled": False, "paper_autotrade_enabled": True})
     st.sidebar.toggle(
-        "Enable AutoTrade (10x Maker Limit) [LIVE]",
+        "Enable AutoTrade (Live CoinDCX) [DISABLED]",
         value=False,
         disabled=True,
         key="sidebar_live_autotrade_disabled_staging",
@@ -896,13 +945,13 @@ elif _is_staging_env:
         get_cached_positions.clear()
 
     autotrade_on = st.sidebar.toggle(
-        "📝 Enable AutoTrade (Paper Trading Only)",
+        "📝 Enable Paper AutoTrade (1-Coin • 5x)",
         value=_disk_paper_auto,
         key="sidebar_paper_autotrade_toggle",
         on_change=_on_sidebar_paper_autotrade_change,
-        help="Staging Mode: Executes AutoTrade strictly as Paper Trading on Live Market data with Main's exact guards & 5% SL threshold, logging to 'Staging_Trades'.",
+        help="Staging Variation C (Row #2): Trades 1 coin at a time using 100% of ₹30k daily-reset Paper Wallet @ 5x with 5% Daily SL Lock (₹1,500) on live market data, logging to 'Staging_Trades'.",
     )
-    st.sidebar.caption("📝 **Staging (`staging` branch):** Live AutoTrade is disabled. Paper AutoTrade mirrors Main's Funds, Margin, & **5% Daily SL Lock** → logs to **`Staging_Trades`**.")
+    st.sidebar.caption("📝 **Staging Variation C (Row #2):** 1 coin at a time • **100% ₹30k @ 5x** • **5% Daily SL Lock (`₹1,500`)** • Daily `05:30 IST` reset → **`Staging_Trades`**.")
 else:
     # Sync stale browser session toggle state if v9 disarmed AutoTrade on disk
     _disk_auto_enabled = bool(_auto_cfg.get("enabled", False))
@@ -974,11 +1023,11 @@ if (
 
 _slot_status = coindcx_engine.get_active_portfolio_trade_status(manage_exchange=False)
 _slot_cnt = int(_slot_status.get("count", 0) or 0)
-_slot_max = int(_slot_status.get("max_slots", 3) or 3)
+_slot_max = int(_slot_status.get("max_slots", coindcx_engine.get_effective_max_concurrent_trades()) or coindcx_engine.get_effective_max_concurrent_trades())
 _slot_pairs_list = _slot_status.get("active_pairs") or ([_slot_status.get("active_pair")] if _slot_status.get("active_pair") else [])
 _slot_pairs_str = ", ".join(clean_sym(p) for p in _slot_pairs_list if p)
 if _slot_status.get("is_occupied"):
-    st.sidebar.warning(f"🔒 **3-Slot Full ({_slot_cnt}/{_slot_max}):** `{_slot_pairs_str}`")
+    st.sidebar.warning(f"🔒 **{_slot_max}-Slot Full ({_slot_cnt}/{_slot_max}):** `{_slot_pairs_str}`")
     if st.sidebar.button("🔓 Release App Trade Lock", key="btn_clear_autotrade_lock", use_container_width=True):
         coindcx_engine.clear_autotrade_active_lock()
         st.rerun()
@@ -1765,13 +1814,13 @@ if active_section == "⚡ Signals":
         with hdr_s1:
             slot_now = _slot_status
             _s_cnt = int(slot_now.get("count", 0) or 0)
-            _s_max = int(slot_now.get("max_slots", 3) or 3)
+            _s_max = int(slot_now.get("max_slots", coindcx_engine.get_effective_max_concurrent_trades()) or coindcx_engine.get_effective_max_concurrent_trades())
             _s_list = slot_now.get("active_pairs") or ([slot_now.get("active_pair")] if slot_now.get("active_pair") else [])
             _s_pairs = ", ".join(clean_sym(p) for p in _s_list if p)
             if slot_now.get("is_occupied"):
                 st.warning(
-                    f"🔒 **3-Slot Wallet Full ({_s_cnt}/{_s_max} Active):** `{_s_pairs}` • "
-                    f"All {_s_max} concurrent trade slots are currently occupied."
+                    f"🔒 **{_s_max}-Slot Wallet Full ({_s_cnt}/{_s_max} Active):** `{_s_pairs}` • "
+                    f"All {_s_max} concurrent trade {'slots are' if _s_max != 1 else 'slot is'} currently occupied."
                 )
             elif _s_cnt > 0:
                 st.info(
@@ -4003,7 +4052,7 @@ elif active_section == "🧪 Backtest":
         key="bt_daily_loss_stop_pct",
         help="Locks new trades until the 05:30 AM IST Box refresh (00:00 UTC) when realized daily loss reaches this % of day-start wallet (Main = 5.0%; set 0.0 to A/B test without guard).",
     )
-    bt_max_slots = bg3.selectbox("Max Slots", [1, 2, 3, 4], index=2, key="bt_max_slots")
+    bt_max_slots = bg3.selectbox("Max Slots", [1, 2, 3, 4], index=(0 if _is_staging_env else 2), key="bt_max_slots")
     with bg4:
         st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
         bt_free_margin_guard = st.checkbox(
