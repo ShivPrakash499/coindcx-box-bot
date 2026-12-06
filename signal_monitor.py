@@ -24,7 +24,7 @@ COOLDOWN_MIN = 60          # per strategy + pair + direction, plus pair-level an
 SAME_SETUP_LOCK_MIN = 240  # 4h deduplication lock for the same setup / price zone in the same direction
 MAX_DAILY_ALERTS_PER_PAIR = 3
 MAX_DAILY_PORTFOLIO_TRADES = 999
-MAX_CONCURRENT_PORTFOLIO_TRADES = int(getattr(eng, "MAX_CONCURRENT_TRADES", 3) or 3)  # 3-slot wallet
+MAX_CONCURRENT_PORTFOLIO_TRADES = int(getattr(eng, "MAX_CONCURRENT_TRADES", 1) or 1)  # Variation C: 1-slot full-wallet @ 5x
 _STATE_SCHEMA_VERSION = 3
 _SCAN_LOCK = sys.__dict__.setdefault("_signal_monitor_scan_lock", threading.Lock())
 _LAST_SCAN_CACHE = sys.__dict__.setdefault("_signal_monitor_last_scan", {"ts": 0.0, "results": []})
@@ -198,6 +198,12 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
         active_Slot_pair = slot_status.get("active_pair")
         autotrade_daily_key = f"AUTOTRADE_DAILY_COUNT|{today_ist}"
         autotrade_daily_count = int(state.get(autotrade_daily_key, 0))
+        _is_stg_scan = bool(eng.is_staging_environment())
+        max_slots_now = int(
+            eng.get_effective_max_concurrent_trades()
+            if hasattr(eng, "get_effective_max_concurrent_trades")
+            else MAX_CONCURRENT_PORTFOLIO_TRADES
+        )
 
         # Collect all pairs currently in a Live CoinDCX position, resting Entry Limit order, or active App Trade Lock
         # (normalized by base symbol via `_canon_pair` so `B-INJ_USDT` == `I-INJ_INR` == `INJUSDT`)
@@ -207,50 +213,51 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
             if _ap:
                 open_live_pairs.add(_ap)
                 open_live_bases.add(_canon_pair(_ap))
-        if len(open_live_bases) >= MAX_CONCURRENT_PORTFOLIO_TRADES:
+        if len(open_live_bases) >= max_slots_now:
             portfolio_occupied = True
             if not active_Slot_pair:
                 active_Slot_pair = next(iter(open_live_pairs), None)
 
-        live_pos_verified = False
-        try:
-            if is_daemon_thread or send:
-                # Whenever `send=True` (email alerts enabled), ALWAYS perform a synchronous live check
-                # (`return_none_on_error=True`) so a cold cache or transient HTTP 401 can NEVER send emails
-                # while a live trade is actually open on CoinDCX!
-                live_pos_list = eng._fetch_coindcx_active_positions_sync(return_none_on_error=True)
-                if live_pos_list is not None:
-                    live_pos_verified = True
+        live_pos_verified = _is_stg_scan
+        if not _is_stg_scan:
+            try:
+                if is_daemon_thread or send:
+                    # Whenever `send=True` (email alerts enabled), ALWAYS perform a synchronous live check
+                    # (`return_none_on_error=True`) so a cold cache or transient HTTP 401 can NEVER send emails
+                    # while a live trade is actually open on CoinDCX!
+                    live_pos_list = eng._fetch_coindcx_active_positions_sync(return_none_on_error=True)
+                    if live_pos_list is not None:
+                        live_pos_verified = True
+                    else:
+                        # Fallback to cached positions if available; if still unverified, fail-closed on email sending
+                        live_pos_list = eng._ACTIVE_POSITIONS_CACHE.get("data") or []
                 else:
-                    # Fallback to cached positions if available; if still unverified, fail-closed on email sending
-                    live_pos_list = eng._ACTIVE_POSITIONS_CACHE.get("data") or []
-            else:
-                live_pos_list = eng.fetch_coindcx_active_positions() or []
-                live_pos_verified = True
+                    live_pos_list = eng.fetch_coindcx_active_positions() or []
+                    live_pos_verified = True
 
-            for pos in (live_pos_list or []):
-                if isinstance(pos, dict) and pos.get("pair"):
-                    p_raw = pos["pair"]
-                    open_live_pairs.add(p_raw)
-                    open_live_bases.add(_canon_pair(p_raw))
-                    if len(open_live_bases) >= MAX_CONCURRENT_PORTFOLIO_TRADES:
-                        portfolio_occupied = True
-                        active_Slot_pair = p_raw
+                for pos in (live_pos_list or []):
+                    if isinstance(pos, dict) and pos.get("pair"):
+                        p_raw = pos["pair"]
+                        open_live_pairs.add(p_raw)
+                        open_live_bases.add(_canon_pair(p_raw))
+                        if len(open_live_bases) >= max_slots_now:
+                            portfolio_occupied = True
+                            active_Slot_pair = p_raw
 
-            # Also count unfilled resting Entry Limit Orders on CoinDCX toward the 3-slot cap (prevents 4th concurrent trade race)
-            if (is_daemon_thread or autotrade) and hasattr(eng, "get_open_entry_limit_orders"):
-                _w_chk = eng.fetch_coindcx_futures_balance(force_refresh=False) or {}
-                if _w_chk.get("is_live_api"):
-                    for _eo in (eng.get_open_entry_limit_orders(live_positions=live_pos_list, cfg=auto_cfg) or []):
-                        _ep_pair = _eo.get("pair")
-                        if _ep_pair:
-                            open_live_pairs.add(_ep_pair)
-                            open_live_bases.add(_canon_pair(_ep_pair))
-                            if len(open_live_bases) >= MAX_CONCURRENT_PORTFOLIO_TRADES:
-                                portfolio_occupied = True
-                                active_Slot_pair = _ep_pair
-        except Exception:
-            pass
+                # Also count unfilled resting Entry Limit Orders on CoinDCX toward the slot cap (prevents extra concurrent trade race)
+                if (is_daemon_thread or autotrade) and hasattr(eng, "get_open_entry_limit_orders"):
+                    _w_chk = eng.fetch_coindcx_futures_balance(force_refresh=False) or {}
+                    if _w_chk.get("is_live_api"):
+                        for _eo in (eng.get_open_entry_limit_orders(live_positions=live_pos_list, cfg=auto_cfg) or []):
+                            _ep_pair = _eo.get("pair")
+                            if _ep_pair:
+                                open_live_pairs.add(_ep_pair)
+                                open_live_bases.add(_canon_pair(_ep_pair))
+                                if len(open_live_bases) >= max_slots_now:
+                                    portfolio_occupied = True
+                                    active_Slot_pair = _ep_pair
+            except Exception:
+                pass
 
         # Live & Staging-Paper 5% Daily Loss Stop (SL Threshold): if hit, keep scanning/alerting but lock new AutoTrades until 05:30 AM IST Box refresh (00:00 UTC)!
         daily_stop_hit, daily_stop_msg = False, ""
@@ -425,7 +432,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                     if ok_auto:
                         open_live_pairs.add(pair)
                         open_live_bases.add(pair_base)
-                        if len(open_live_bases) >= MAX_CONCURRENT_PORTFOLIO_TRADES:
+                        if len(open_live_bases) >= max_slots_now:
                             portfolio_occupied = True
                             active_Slot_pair = pair
                         state[key] = {

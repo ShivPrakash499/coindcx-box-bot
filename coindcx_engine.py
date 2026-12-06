@@ -1044,12 +1044,11 @@ def _fetch_coindcx_futures_balance_sync() -> dict:
         _WALLET_BALANCE_CACHE["last_good_ts"] = now_ts
         _PERSIST["using_sheet_bridge"] = False
         _trigger_bg_sheet_account_publish(wallet_data=live_res, positions_data=_ACTIVE_POSITIONS_CACHE.get("data"))
-        if abs(total_inr - default_balance) > 1.0:
+        if abs(total_inr - default_balance) > 1.0 and not is_staging_environment():
             try:
                 _cur_cfg = get_autotrade_config()
                 _upd = {"wallet_balance_inr": round(total_inr, 2)}
-                _cur_sm = float(_cur_cfg.get("single_trade_margin_inr", 0.0) or 0.0)
-                if not _cur_cfg.get("user_custom_margin") and _cur_sm in (0.0, 15762.39, 30000.0, 250000.0, 100000.0):
+                if not _cur_cfg.get("user_custom_margin"):
                     _upd["single_trade_margin_inr"] = round(total_inr * TRADE_ALLOCATION_FRACTION, 2)
                 save_autotrade_config(_upd)
             except Exception:
@@ -1106,11 +1105,10 @@ def _fetch_coindcx_futures_balance_sync() -> dict:
             _PERSIST["last_auth_error"] = ""
             try:
                 _b_tot = float(synced_wallet.get("total_inr", 0.0) or 0.0)
-                if _b_tot > 0:
+                if _b_tot > 0 and not is_staging_environment():
                     _cur_cfg_b = get_autotrade_config()
                     _upd_b = {"wallet_balance_inr": round(_b_tot, 2)}
-                    _cur_sm_b = float(_cur_cfg_b.get("single_trade_margin_inr", 0.0) or 0.0)
-                    if not _cur_cfg_b.get("user_custom_margin") and _cur_sm_b in (0.0, 15762.39, 30000.0, 250000.0, 100000.0):
+                    if not _cur_cfg_b.get("user_custom_margin"):
                         _upd_b["single_trade_margin_inr"] = round(_b_tot * TRADE_ALLOCATION_FRACTION, 2)
                     save_autotrade_config(_upd_b)
             except Exception:
@@ -1250,7 +1248,8 @@ def _fetch_coindcx_active_positions_sync(return_none_on_error: bool = False) -> 
         last_ok = float(_ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0))
         if prev is not None and _PERSIST.get("session_verified") and (now_pos_ts - last_ok) < 90.0:
             return list(prev)
-        _ACTIVE_POSITIONS_CACHE["data"] = []
+        _ACTIVE_POSITIONS_CACHE["data"] = None
+        _ACTIVE_POSITIONS_CACHE["last_ok_ts"] = 0.0
         return []
 
     active_positions = []
@@ -1355,9 +1354,20 @@ def _fetch_coindcx_active_positions_sync(return_none_on_error: bool = False) -> 
     except Exception as e:
         print(f"[CoinDCX Positions Parse Error]: {e}")
 
+    prev_pos = _ACTIVE_POSITIONS_CACHE.get("data")
+    prev_fp = sorted(
+        (str(p.get("pair", "")), str(p.get("direction", "")), round(float(p.get("quantity", 0.0) or 0.0), 6))
+        for p in (prev_pos or []) if isinstance(p, dict)
+    ) if isinstance(prev_pos, list) else None
+    new_fp = sorted(
+        (str(p.get("pair", "")), str(p.get("direction", "")), round(float(p.get("quantity", 0.0) or 0.0), 6))
+        for p in active_positions if isinstance(p, dict)
+    )
     _ACTIVE_POSITIONS_CACHE["data"] = active_positions
     _ACTIVE_POSITIONS_CACHE["ts"] = now_pos_ts
     _ACTIVE_POSITIONS_CACHE["last_ok_ts"] = now_pos_ts
+    if prev_fp is not None and prev_fp != new_fp:
+        _bump_open_orders_version()
     _trigger_bg_sheet_account_publish(wallet_data=_WALLET_BALANCE_CACHE.get("data"), positions_data=active_positions)
     if (now_pos_ts - float(_WALLET_BALANCE_CACHE.get("ts", 0.0))) > 20.0 or not (_WALLET_BALANCE_CACHE.get("data") or {}).get("is_live_api"):
         _trigger_bg_wallet_refresh()
@@ -1383,6 +1393,39 @@ def _trigger_bg_positions_refresh():
 
     _threading.Thread(target=_bg_pos_worker, daemon=True, name="CoinDCXPosBgRefresh").start()
 
+def _bump_open_orders_version() -> int:
+    """Increments the shared open-orders cache version so UI caches bust immediately on any order fill/placement/cancel."""
+    v = int(_PERSIST.get("open_orders_version", 0) or 0) + 1
+    _PERSIST["open_orders_version"] = v
+    return v
+
+
+def _invalidate_active_positions_cache(remove_pair: str = None, remove_pos_id: str = None, clear_all: bool = False):
+    """
+    Marks the active-positions cache stale and triggers an immediate background refresh WITHOUT wiping
+    warm positions to None/[] (which previously caused `Open Positions: 0` flashes in the Positions tab
+    right after an Entry 1 fill or TP/SL sync). Also bumps the open-orders cache version.
+    """
+    _bump_open_orders_version()
+    if clear_all:
+        _ACTIVE_POSITIONS_CACHE["data"] = []
+        _ACTIVE_POSITIONS_CACHE["ts"] = 0.0
+        _ACTIVE_POSITIONS_CACHE["last_ok_ts"] = 0.0
+        _trigger_bg_positions_refresh()
+        return
+
+    cur = _ACTIVE_POSITIONS_CACHE.get("data")
+    if isinstance(cur, list) and (remove_pair or remove_pos_id):
+        _ACTIVE_POSITIONS_CACHE["data"] = [
+            p for p in cur
+            if isinstance(p, dict)
+            and (not remove_pair or p.get("pair") != remove_pair)
+            and (not remove_pos_id or str(p.get("id", "")) != str(remove_pos_id))
+        ]
+    _ACTIVE_POSITIONS_CACHE["ts"] = 0.0
+    _trigger_bg_positions_refresh()
+
+
 def fetch_coindcx_active_positions(force_refresh: bool = False):
     """
     Returns active CoinDCX Futures positions in 0ms from cache when warm, refreshing asynchronously
@@ -1399,45 +1442,184 @@ def fetch_coindcx_active_positions(force_refresh: bool = False):
             _trigger_bg_positions_refresh()
         return list(cached_pos)
 
-    # First call when cache is cold: trigger background refresh and return fast
-    _ACTIVE_POSITIONS_CACHE["data"] = []
+    # First call when cache is cold: leave `data=None` (never poison cache with fake `[]`) and trigger background refresh
     _ACTIVE_POSITIONS_CACHE["ts"] = now_pos_ts - 9.0
     _trigger_bg_positions_refresh()
     return []
 
+
+_TERMINAL_ORDER_STATUSES = {
+    "filled",
+    "cancelled",
+    "canceled",
+    "rejected",
+    "expired",
+    "closed",
+    "partially_cancelled",
+    "partially_canceled",
+    "failed",
+}
+_ACTIVE_ORDER_STATUSES = {
+    "open",
+    "partially_filled",
+    "untriggered",
+    "init",
+    "initial",
+}
+
+
+def _is_active_coindcx_order(order: dict) -> bool:
+    """
+    Strict client-side filter for CoinDCX Futures open orders so filled, cancelled, or zero-remaining
+    orders never leak into the UI or daemon order checks.
+    """
+    if not isinstance(order, dict):
+        return False
+
+    status = str(order.get("status") or "").strip().lower()
+    if status in _TERMINAL_ORDER_STATUSES:
+        return False
+    if status and status not in _ACTIVE_ORDER_STATUSES:
+        return False
+
+    def _opt_float(key: str):
+        val = order.get(key)
+        if val is None or val == "":
+            return None
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    rem_qty = _opt_float("remaining_quantity")
+    tot_qty = _opt_float("total_quantity")
+    filled_qty = _opt_float("filled_quantity")
+    cancelled_qty = _opt_float("cancelled_quantity")
+
+    if rem_qty is not None and rem_qty <= 1e-12:
+        return False
+    if tot_qty is not None and tot_qty > 0.0:
+        if filled_qty is not None and filled_qty >= tot_qty - 1e-12:
+            return False
+        if cancelled_qty is not None and cancelled_qty >= tot_qty - 1e-12:
+            return False
+    return True
+
+
+def classify_coindcx_open_order(
+    order: dict,
+    live_positions: list[dict] = None,
+    locks_map: dict = None,
+) -> dict:
+    """
+    Classifies a live CoinDCX open order into a clear human-readable role (TP1 50% Book Limit,
+    Position TP/SL Bracket, Pending Entry 1 / Entry 2 Limit, or Resting Limit Order) and resolves
+    remaining vs total quantity for partial-fill visibility.
+    """
+    o = order if isinstance(order, dict) else {}
+    o_id = str(o.get("id") or "").strip()
+    o_pair = str(o.get("pair") or "").strip()
+    o_side = str(o.get("side") or "").strip().upper()
+    o_type_raw = str(o.get("order_type") or "").strip().lower()
+    o_type = o_type_raw.replace("_", " ").upper()
+    o_stage = str(o.get("stage") or "").strip().lower()
+    o_status = str(o.get("status") or "open").strip().lower()
+
+    try:
+        total_qty = float(o.get("total_quantity") or 0.0)
+    except (TypeError, ValueError):
+        total_qty = 0.0
+    rem_raw = o.get("remaining_quantity")
+    try:
+        rem_qty = float(rem_raw) if (rem_raw is not None and rem_raw != "") else total_qty
+    except (TypeError, ValueError):
+        rem_qty = total_qty
+    is_partial = bool(
+        o_status == "partially_filled"
+        or (total_qty > 0.0 and 0.0 < rem_qty < total_qty * 0.9999)
+    )
+
+    lock = (locks_map or {}).get(o_pair) if isinstance(locks_map, dict) else None
+    lock = lock if isinstance(lock, dict) else {}
+    pos = next(
+        (p for p in (live_positions or []) if isinstance(p, dict) and p.get("pair") == o_pair),
+        None,
+    )
+
+    is_tpsl = (o_stage == "tpsl_exit") or ("stop" in o_type_raw) or ("take_profit" in o_type_raw)
+    is_tp1 = False
+    is_entry = False
+
+    if is_tpsl:
+        role_label = "🛡️ Position TP/SL Bracket"
+    elif o_id and lock.get("tp1_order_id") and str(lock.get("tp1_order_id")) == o_id:
+        is_tp1 = True
+        role_label = "🎯 TP1 50% Profit-Book Limit"
+    elif o_id and lock.get("entry1_order_id") and str(lock.get("entry1_order_id")) == o_id:
+        is_entry = True
+        role_label = "📥 Pending Entry 1 Limit"
+    elif o_id and lock.get("entry2_order_id") and str(lock.get("entry2_order_id")) == o_id:
+        is_entry = True
+        role_label = "📥 Pending Entry 2 Scale-In"
+    elif pos and "limit" in o_type_raw:
+        pos_long = str(pos.get("direction", "LONG")).upper() in ("LONG", "BUY")
+        opp_side = "SELL" if pos_long else "BUY"
+        if o_side == opp_side:
+            is_tp1 = True
+            role_label = "🎯 TP1 / Reduce-Only Limit"
+        else:
+            is_entry = True
+            role_label = "📥 Scale-In Entry Limit"
+    elif "limit" in o_type_raw:
+        role_label = "📌 Resting Limit Order"
+    else:
+        role_label = o_type or "ORDER"
+
+    status_label = o_status.replace("_", " ").upper() if o_status else "OPEN"
+    return {
+        "role_label": role_label,
+        "is_tp1": is_tp1,
+        "is_tpsl": is_tpsl,
+        "is_entry": is_entry,
+        "remaining_qty": rem_qty,
+        "total_qty": total_qty,
+        "is_partial": is_partial,
+        "status_label": status_label,
+    }
+
+
 def fetch_coindcx_open_orders():
     """
     Fetches open/pending futures orders (Limit, TP/SL, Untriggered) from CoinDCX Futures API.
+    Filters out filled/cancelled/zero-remaining orders and deduplicates by order ID.
     """
-    payload = {
+    base_payload = {
         "status": "open,partially_filled,untriggered",
-        "side": "buy",
         "page": "1",
         "size": "20",
         "margin_currency_short_name": ["USDT", "INR"]
     }
 
     orders = []
-    # Fetch Buy side
-    res_b, _ = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders", payload)
-    if res_b and res_b.status_code == 200:
-        try:
-            data = res_b.json()
-            if isinstance(data, list):
-                orders.extend(data)
-        except Exception:
-            pass
-
-    # Fetch Sell side
-    payload["side"] = "sell"
-    res_s, _ = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders", payload)
-    if res_s and res_s.status_code == 200:
-        try:
-            data = res_s.json()
-            if isinstance(data, list):
-                orders.extend(data)
-        except Exception:
-            pass
+    seen_ids = set()
+    for side in ("buy", "sell"):
+        req_payload = dict(base_payload, side=side)
+        res, _ = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders", req_payload)
+        if res and res.status_code == 200:
+            try:
+                data = res.json()
+                if isinstance(data, list):
+                    for item in data:
+                        if not _is_active_coindcx_order(item):
+                            continue
+                        oid = str(item.get("id") or "").strip()
+                        if oid:
+                            if oid in seen_ids:
+                                continue
+                            seen_ids.add(oid)
+                        orders.append(item)
+            except Exception:
+                pass
 
     return orders
 
@@ -2063,7 +2245,7 @@ def exit_coindcx_position(position_id: str, pair: str = None) -> tuple[bool, str
                 res, err = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/positions/exit", payload)
 
     if res is not None and res.status_code == 200:
-        _ACTIVE_POSITIONS_CACHE["data"] = None
+        _invalidate_active_positions_cache(remove_pair=pair, remove_pos_id=target_id)
         try:
             if pair:
                 cancel_coindcx_open_entry_orders(pair, cancel_all_for_pair=True)
@@ -2108,6 +2290,7 @@ def exit_all_coindcx_positions() -> tuple[int, int, str]:
 
     # Clear all remaining open bracket/limit orders
     _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/positions/cancel_all_open_orders", cancel_payload)
+    _invalidate_active_positions_cache(clear_all=True)
     try:
         clear_autotrade_active_lock()
     except Exception:
@@ -2172,7 +2355,7 @@ def update_coindcx_position_tpsl(position_id: str, tp_price: float = None, sl_pr
             res, err = res2, err2
 
     if res is not None and res.status_code == 200:
-        _ACTIVE_POSITIONS_CACHE["data"] = None
+        _invalidate_active_positions_cache()
         return True, f"Position TP ({tp_val}) & SL ({sl_val}) set on CoinDCX!"
 
     # If combined TP+SL failed because one side violated mark price or already existed, set TP and SL individually
@@ -2195,7 +2378,7 @@ def update_coindcx_position_tpsl(position_id: str, tp_price: float = None, sl_pr
             if not sl_ok and r_sl is not None:
                 res, err = r_sl, err_sl
         if (tp_ok if tp_val else True) and (sl_ok if sl_val else True):
-            _ACTIVE_POSITIONS_CACHE["data"] = None
+            _invalidate_active_positions_cache()
             parts = []
             if tp_ok:
                 parts.append(f"TP={tp_val}")
@@ -2203,7 +2386,7 @@ def update_coindcx_position_tpsl(position_id: str, tp_price: float = None, sl_pr
                 parts.append(f"SL={sl_val}")
             return True, f"Position {', '.join(parts)} attached on CoinDCX!"
         elif tp_ok or sl_ok:
-            _ACTIVE_POSITIONS_CACHE["data"] = None
+            _invalidate_active_positions_cache()
             sl_err_txt = (res.text if res is not None else (err or "failed")) if (sl_val and not sl_ok) else ""
             return False, f"Partial TP/SL: TP={'OK' if tp_ok else 'FAIL'}, SL={'OK' if sl_ok else f'FAIL ({sl_err_txt})'}"
 
@@ -2315,7 +2498,7 @@ def place_coindcx_futures_order(
         }
 
     if res.status_code == 200:
-        _ACTIVE_POSITIONS_CACHE["data"] = None
+        _invalidate_active_positions_cache()
         data = res.json()
         order_info = data[0] if (isinstance(data, list) and len(data) > 0) else (data if isinstance(data, dict) else {})
         order_id = order_info.get("id", "CONFIRMED")
@@ -3830,10 +4013,32 @@ def run_strategy_backtest(
 
 
 
-_raw_def_wallet = float(os.getenv("DEFAULT_WALLET_INR", 47287.18))
-DEFAULT_WALLET_INR = 47287.18 if _raw_def_wallet in (30000.0, 250000.0, 40569.80) else _raw_def_wallet
-TRADE_ALLOCATION_FRACTION = 1.0 / 3.0
-MAX_CONCURRENT_TRADES = 3  # 3 concurrent trades x ₹20k = ₹60k wallet
+_raw_def_wallet = float(os.getenv("DEFAULT_WALLET_INR", 30000.0))
+DEFAULT_WALLET_INR = 30000.0 if _raw_def_wallet in (250000.0, 40569.80) else _raw_def_wallet
+TRADE_ALLOCATION_FRACTION = 1.0  # Variation C (Row #2): 100% single-slot full futures wallet allocation
+MAX_CONCURRENT_TRADES = 1  # Variation C (Row #2): 1 coin at a time @ 5x + 5% Daily Lock
+DEFAULT_LEVERAGE = 5  # Variation C (Row #2): 5x leverage across Main LIVE & Staging PAPER
+
+# Staging Variation C ("Row #2 • Full ₹30k @ 5x + 5% Daily Lock + Daily Morning Reset"):
+STAGING_DAILY_RESET_WALLET_INR = 30000.0
+STAGING_MAX_CONCURRENT_TRADES = 1
+STAGING_ALLOCATION_FRACTION = 1.0
+STAGING_DEFAULT_LEVERAGE = 5
+
+
+def get_effective_max_concurrent_trades() -> int:
+    """Returns 1 across Main LIVE & Staging PAPER (Variation C: 1-Coin Full Wallet @ 5x)."""
+    return STAGING_MAX_CONCURRENT_TRADES if is_staging_environment() else MAX_CONCURRENT_TRADES
+
+
+def get_effective_allocation_fraction() -> float:
+    """Returns 1.0 (100% Full Wallet) across Main LIVE & Staging PAPER (Variation C)."""
+    return STAGING_ALLOCATION_FRACTION if is_staging_environment() else TRADE_ALLOCATION_FRACTION
+
+
+def get_effective_default_leverage() -> int:
+    """Returns 5x across Main LIVE & Staging PAPER (Variation C)."""
+    return STAGING_DEFAULT_LEVERAGE if is_staging_environment() else DEFAULT_LEVERAGE
 MAX_SAME_DIRECTION_TRADES = 2  # P1: Cap correlated same-direction trades across altcoins
 DEFAULT_FIXED_RISK_PCT = 1.5  # P0: 1.5% wallet equity risk per trade based on SL distance
 BTC_IMPULSE_1H_PCT = 1.0  # P0: Block altcoin Box fades when BTC moves >= 1.0% on 1H
@@ -4415,6 +4620,12 @@ _DURABLE_AUTOTRADE_KEYS = (
     "paper_starting_wallet_inr",
     "paper_daily_start_wallet",
     "paper_realized_pnl_inr",
+    "paper_withdrawn_inr",
+    "paper_topups_inr",
+    "paper_last_reset_date",
+    "paper_pending_morning_reset",
+    "staging_row2_30k_5x_migrated",
+    "main_row2_1coin_5x_migrated",
     "synced_from_main_at",
     "active_trade_lock",
     "active_trade_locks",
@@ -4491,15 +4702,21 @@ def get_environment_tier() -> str:
 def get_paper_wallet_snapshot(cfg: dict | None = None, live_wallet: dict | None = None) -> dict:
     """
     Returns Staging's live-market Paper Trading wallet snapshot with exact CoinDCX wallet keys
-    (`total_inr`, `available_inr`, `locked_inr`, `starting_inr`, `net_pnl_inr`, `is_live_api=True`),
-    accounting for locked margin in open paper trades and realized PnL from closed paper trades.
+    (`total_inr`, `available_inr`, `locked_inr`, `starting_inr`, `net_pnl_inr`, `withdrawn_inr`,
+    `topups_inr`, `is_live_api=True`), accounting for locked margin in open paper trades,
+    realized PnL, and daily morning ₹30,000 profit-skim / top-up rebalances.
     """
     c = dict(cfg) if isinstance(cfg, dict) else get_autotrade_config()
     pw = float(c.get("paper_wallet_inr", 0.0) or 0.0)
     if pw <= 0:
-        lw_tot = float((live_wallet or {}).get("total_inr", 0.0) or 0.0) if isinstance(live_wallet, dict) else 0.0
-        pw = lw_tot if lw_tot > 0 else float(c.get("wallet_balance_inr", 47287.18) or 47287.18)
+        if is_staging_environment():
+            pw = STAGING_DAILY_RESET_WALLET_INR
+        else:
+            lw_tot = float((live_wallet or {}).get("total_inr", 0.0) or 0.0) if isinstance(live_wallet, dict) else 0.0
+            pw = lw_tot if lw_tot > 0 else float(c.get("wallet_balance_inr", 47287.18) or 47287.18)
     start_pw = float(c.get("paper_starting_wallet_inr", 0.0) or 0.0) or pw
+    withdrawn_inr = round(float(c.get("paper_withdrawn_inr", 0.0) or 0.0), 2)
+    topups_inr = round(float(c.get("paper_topups_inr", 0.0) or 0.0), 2)
     locks_map = _get_active_locks_map(c)
     locked_inr = round(
         sum(
@@ -4510,7 +4727,7 @@ def get_paper_wallet_snapshot(cfg: dict | None = None, live_wallet: dict | None 
         2,
     )
     avail_inr = round(max(0.0, pw - locked_inr), 2)
-    net_pnl = round(pw - start_pw, 2)
+    net_pnl = round((pw + withdrawn_inr) - (start_pw + topups_inr), 2)
     return {
         "total_inr": round(pw, 2),
         "available_inr": avail_inr,
@@ -4521,12 +4738,179 @@ def get_paper_wallet_snapshot(cfg: dict | None = None, live_wallet: dict | None 
         "locked_margin_usd": 0.0,
         "cross_user_margin_usd": 0.0,
         "starting_inr": round(start_pw, 2),
+        "withdrawn_inr": withdrawn_inr,
+        "topups_inr": topups_inr,
+        "peak_out_of_pocket_inr": round(start_pw + topups_inr, 2),
+        "daily_reset_target_inr": STAGING_DAILY_RESET_WALLET_INR,
+        "last_reset_date": str(c.get("paper_last_reset_date") or ""),
+        "pending_morning_reset": bool(c.get("paper_pending_morning_reset", False)),
         "net_pnl_inr": net_pnl,
         "live_usd_inr": float((live_wallet or {}).get("live_usd_inr", 0.0) or 0.0) or get_coindcx_live_usdt_inr_rate(),
         "is_live_api": True,
         "is_paper_wallet": True,
-        "source": "Staging Paper Wallet (Mirrors Main)",
+        "source": "Staging Paper Wallet (Row #2 • ₹30k Daily Reset @ 5x)",
     }
+
+
+def reset_staging_paper_wallet_fresh(
+    target_inr: float = STAGING_DAILY_RESET_WALLET_INR,
+    sync_sheet: bool = True,
+) -> dict:
+    """
+    Resets Staging Paper Trading cleanly to Variation C ('Row #2 • Full ₹30k @ 5x + 5% Daily Lock'):
+      - Clears all open paper trade locks (`active_trade_lock` / `active_trade_locks`)
+      - Sets paper wallet & single-trade margin to ₹30,000 (100% 1-slot allocation)
+      - Sets leverage to 5x, fixed_risk_sizing_enabled=False, autotrade_strategy_mode='box_plus_ema50_200_regime'
+      - Resets withdrawn/topups/realized PnL to ₹0 and clears any 5% daily loss lock.
+    """
+    today = get_box_trading_day_str()
+    tgt = round(float(target_inr or STAGING_DAILY_RESET_WALLET_INR), 2)
+    updates = {
+        "enabled": False,
+        "paper_autotrade_enabled": True,
+        "paper_only": True,
+        "autotrade_strategy_mode": "box_plus_ema50_200_regime",
+        "regime_mode_migrated_v33": True,
+        "fixed_risk_sizing_enabled": False,
+        "wallet_balance_inr": tgt,
+        "single_trade_margin_inr": tgt,
+        "user_custom_margin": False,
+        "leverage": STAGING_DEFAULT_LEVERAGE,
+        "paper_wallet_inr": tgt,
+        "paper_starting_wallet_inr": tgt,
+        "paper_daily_start_wallet": {"date": today, "inr": tgt},
+        "paper_realized_pnl_inr": 0.0,
+        "paper_withdrawn_inr": 0.0,
+        "paper_topups_inr": 0.0,
+        "paper_last_reset_date": today,
+        "paper_pending_morning_reset": False,
+        "daily_loss_stop_hit": "",
+        "active_trade_lock": None,
+        "active_trade_locks": {},
+        "staging_row2_30k_5x_migrated": True,
+    }
+    return save_autotrade_config(updates, sync_sheet=sync_sheet)
+
+
+def migrate_staging_row2_fresh_start_if_needed() -> tuple[bool, dict]:
+    """
+    One-time Staging migration to Variation C ('Row #2 • Full ₹30k @ 5x + 5% Daily Lock'):
+    clears any legacy 3-slot/10x open paper locks and starts fresh at ₹30,000 @ 5x (0/1 slot).
+    """
+    if not is_staging_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("staging_row2_30k_5x_migrated"):
+        return False, cfg
+    saved = reset_staging_paper_wallet_fresh(STAGING_DAILY_RESET_WALLET_INR, sync_sheet=True)
+    return True, saved
+
+
+def migrate_main_row2_1coin_5x_if_needed(live_wallet: dict | None = None) -> tuple[bool, dict]:
+    """
+    One-time LIVE Main migration to Variation C ('Row #2 • 1-Coin Full Wallet @ 5x + 5% Daily Lock'):
+      - Upgrades leverage to 5x, disables fixed-risk shrink, sets user_custom_margin=False so
+        single_trade_margin_inr tracks 100% of Live Futures Wallet (98% CoinDCX fee-safe cap).
+      - Preserves the user's current `enabled` (AutoTrade ON/OFF) switch and NEVER clears active live
+        CoinDCX positions or locks!
+    """
+    if is_staging_environment() or is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("main_row2_1coin_5x_migrated"):
+        return False, cfg
+    w_src = live_wallet if isinstance(live_wallet, dict) else (_WALLET_BALANCE_CACHE.get("data") or _WALLET_BALANCE_CACHE.get("last_good_live") or {})
+    w_tot = float((w_src or {}).get("total_inr", 0.0) or 0.0)
+    if w_tot <= 0:
+        w_tot = float(cfg.get("wallet_balance_inr", DEFAULT_WALLET_INR) or DEFAULT_WALLET_INR)
+    updates = {
+        "leverage": DEFAULT_LEVERAGE,
+        "user_custom_margin": False,
+        "wallet_balance_inr": round(w_tot, 2),
+        "single_trade_margin_inr": round(w_tot * TRADE_ALLOCATION_FRACTION, 2),
+        "fixed_risk_sizing_enabled": False,
+        "autotrade_strategy_mode": "box_plus_ema50_200_regime",
+        "regime_mode_migrated_v33": True,
+        "main_row2_1coin_5x_migrated": True,
+    }
+    saved = save_autotrade_config(updates, sync_sheet=True)
+    return True, saved
+
+
+def rebalance_staging_paper_wallet_if_due(
+    target_inr: float = STAGING_DAILY_RESET_WALLET_INR,
+    today_override: str | None = None,
+    force_now: bool = False,
+) -> tuple[bool, str, dict]:
+    """
+    Daily Morning Paper Wallet Rebalance (05:30 AM IST / 00:00 UTC Box trading day rollover) for Staging Variation C:
+      - Triggered when Box day rolls over (`paper_last_reset_date != today`), when a deferred reset is pending
+        (`paper_pending_morning_reset == True`), or when `force_now=True`.
+      - If any Staging paper trade lock is open (e.g. held overnight), sets `paper_pending_morning_reset=True`
+        and defers rebalance until the trade closes so locked margin is never corrupted.
+      - When flat (0 open paper locks):
+          * Surplus (`pw > target_inr`): skims profit into `paper_withdrawn_inr` (Profit Vault).
+          * Shortfall (`pw < target_inr`): adds top-up into `paper_topups_inr` (Top-Ups Added).
+          * Resets `paper_wallet_inr = target_inr`, `paper_daily_start_wallet = {"date": today, "inr": target_inr}`,
+            clears `daily_loss_stop_hit`, and updates `paper_last_reset_date = today`.
+    """
+    if not is_staging_environment():
+        return False, "Not staging environment", get_autotrade_config()
+    cfg = get_autotrade_config()
+    today = str(today_override or get_box_trading_day_str())
+    last_reset = str(cfg.get("paper_last_reset_date") or "")
+    pending = bool(cfg.get("paper_pending_morning_reset", False))
+    tgt = round(float(target_inr or STAGING_DAILY_RESET_WALLET_INR), 2)
+
+    if not last_reset and not pending and not force_now:
+        saved = save_autotrade_config({"paper_last_reset_date": today})
+        return False, f"Initialized paper_last_reset_date={today}", saved
+
+    due = bool(force_now or pending or (last_reset and last_reset != today))
+    if not due:
+        return False, "Already rebalanced today", cfg
+
+    locks_map = _get_active_locks_map(cfg)
+    open_paper_locks = [
+        p for p, lk in locks_map.items()
+        if isinstance(lk, dict) and not lk.get("is_live_exchange")
+    ]
+    if open_paper_locks:
+        if not pending:
+            cfg = save_autotrade_config({"paper_pending_morning_reset": True}, sync_sheet=True)
+        return (
+            False,
+            f"Deferred morning ₹{tgt:,.0f} reset until open paper trade(s) close: {', '.join(open_paper_locks)}",
+            cfg,
+        )
+
+    cur_pw = round(float(cfg.get("paper_wallet_inr", tgt) or tgt), 2)
+    withdrawn = round(float(cfg.get("paper_withdrawn_inr", 0.0) or 0.0), 2)
+    topups = round(float(cfg.get("paper_topups_inr", 0.0) or 0.0), 2)
+    diff = round(cur_pw - tgt, 2)
+    action_note = f"Wallet already at ₹{tgt:,.2f}"
+    if diff > 0.01:
+        withdrawn = round(withdrawn + diff, 2)
+        action_note = f"Morning skim: withdrew +₹{diff:,.2f} profit -> Vault ₹{withdrawn:,.2f}; wallet reset to ₹{tgt:,.2f}"
+    elif diff < -0.01:
+        add_amt = round(-diff, 2)
+        topups = round(topups + add_amt, 2)
+        action_note = f"Morning top-up: added ₹{add_amt:,.2f} -> Total Top-Ups ₹{topups:,.2f}; wallet reset to ₹{tgt:,.2f}"
+
+    updates = {
+        "paper_wallet_inr": tgt,
+        "wallet_balance_inr": tgt,
+        "paper_daily_start_wallet": {"date": today, "inr": tgt},
+        "paper_withdrawn_inr": withdrawn,
+        "paper_topups_inr": topups,
+        "paper_last_reset_date": today,
+        "paper_pending_morning_reset": False,
+        "daily_loss_stop_hit": "",
+    }
+    if not cfg.get("user_custom_margin"):
+        updates["single_trade_margin_inr"] = tgt
+    saved = save_autotrade_config(updates, sync_sheet=True)
+    return True, action_note, saved
 
 
 def sync_setup_from_main(reset_paper_wallet: bool = False) -> tuple[bool, str, dict]:
@@ -4655,6 +5039,7 @@ def get_autotrade_config() -> dict:
 
     _is_stg = is_staging_environment()
     _is_exp = is_experiment_environment()
+    _eff_alloc = get_effective_allocation_fraction()
     default_cfg = {
         "enabled": False,
         "paper_autotrade_enabled": True if _is_stg else False,
@@ -4664,10 +5049,10 @@ def get_autotrade_config() -> dict:
         "fixed_risk_sizing_enabled": False,
         "fixed_risk_pct": DEFAULT_FIXED_RISK_PCT,
         "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
-        "wallet_balance_inr": 47287.18,
-        "single_trade_margin_inr": 15762.39,
+        "wallet_balance_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else DEFAULT_WALLET_INR,
+        "single_trade_margin_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else round(DEFAULT_WALLET_INR * _eff_alloc, 2),
         "user_custom_margin": False,
-        "leverage": 10,
+        "leverage": STAGING_DEFAULT_LEVERAGE if _is_stg else DEFAULT_LEVERAGE,
         "one_crypto_at_a_time": True,
         "high_vol_scan_enabled": True,
         "active_trade_lock": None,
@@ -4675,6 +5060,11 @@ def get_autotrade_config() -> dict:
         "history": [],
         "updated_at": "",
     }
+    if _is_stg:
+        default_cfg["paper_wallet_inr"] = STAGING_DAILY_RESET_WALLET_INR
+        default_cfg["paper_starting_wallet_inr"] = STAGING_DAILY_RESET_WALLET_INR
+        default_cfg["paper_withdrawn_inr"] = 0.0
+        default_cfg["paper_topups_inr"] = 0.0
     try:
         if os.path.exists(AUTOTRADE_CONFIG_FILE):
             mtime = os.path.getmtime(AUTOTRADE_CONFIG_FILE)
@@ -4683,10 +5073,15 @@ def get_autotrade_config() -> dict:
                 res = dict(default_cfg)
                 res.update(cached_data)
                 res["paper_only"] = (_is_stg or _is_exp)
-                wb_c = float(res.get("wallet_balance_inr", 47287.18) or 47287.18)
                 sm_c = float(res.get("single_trade_margin_inr", 0) or 0)
-                if sm_c <= 0 or sm_c in (15762.39, 30000.0, 250000.0, 100000.0) or not res.get("user_custom_margin"):
-                    res["single_trade_margin_inr"] = round(wb_c * TRADE_ALLOCATION_FRACTION, 2)
+                if _is_stg:
+                    wb_c = float(res.get("paper_wallet_inr", 0.0) or res.get("wallet_balance_inr", STAGING_DAILY_RESET_WALLET_INR) or STAGING_DAILY_RESET_WALLET_INR)
+                    if sm_c <= 0 or not res.get("user_custom_margin"):
+                        res["single_trade_margin_inr"] = round(wb_c * _eff_alloc, 2)
+                else:
+                    wb_c = float(res.get("wallet_balance_inr", DEFAULT_WALLET_INR) or DEFAULT_WALLET_INR)
+                    if sm_c <= 0 or sm_c in (15762.39, 250000.0, 100000.0) or not res.get("user_custom_margin"):
+                        res["single_trade_margin_inr"] = round(wb_c * _eff_alloc, 2)
                 return res
             with open(AUTOTRADE_CONFIG_FILE, "r", encoding="utf-8") as f:
                 saved = json.load(f)
@@ -4695,10 +5090,15 @@ def get_autotrade_config() -> dict:
                     _AUTOTRADE_CFG_MEM_CACHE["mtime"] = mtime
                     default_cfg.update(saved)
                     default_cfg["paper_only"] = (_is_stg or _is_exp)
-                    wb = float(default_cfg.get("wallet_balance_inr", 47287.18) or 47287.18)
                     sm_val = float(default_cfg.get("single_trade_margin_inr", 0) or 0)
-                    if sm_val <= 0 or sm_val in (15762.39, 30000.0, 250000.0, 100000.0) or not default_cfg.get("user_custom_margin"):
-                        default_cfg["single_trade_margin_inr"] = round(wb * TRADE_ALLOCATION_FRACTION, 2)
+                    if _is_stg:
+                        wb = float(default_cfg.get("paper_wallet_inr", 0.0) or default_cfg.get("wallet_balance_inr", STAGING_DAILY_RESET_WALLET_INR) or STAGING_DAILY_RESET_WALLET_INR)
+                        if sm_val <= 0 or not default_cfg.get("user_custom_margin"):
+                            default_cfg["single_trade_margin_inr"] = round(wb * _eff_alloc, 2)
+                    else:
+                        wb = float(default_cfg.get("wallet_balance_inr", DEFAULT_WALLET_INR) or DEFAULT_WALLET_INR)
+                        if sm_val <= 0 or sm_val in (15762.39, 250000.0, 100000.0) or not default_cfg.get("user_custom_margin"):
+                            default_cfg["single_trade_margin_inr"] = round(wb * _eff_alloc, 2)
     except Exception:
         pass
     return default_cfg
@@ -4801,6 +5201,8 @@ def cancel_coindcx_open_entry_orders(
                     cancelled += 1
     except Exception as e:
         print(f"[Cancel Unfilled Entry 2 Notice]: {e}")
+    if cancelled > 0:
+        _bump_open_orders_version()
     return cancelled
 
 
@@ -5076,7 +5478,7 @@ def sync_full_2entry_runner_to_position(
         entry2_filled=already_full_2entry_sized,
     )
     details["lock"] = lock_info
-    _ACTIVE_POSITIONS_CACHE["data"] = None
+    _invalidate_active_positions_cache()
     return True, " | ".join(status_parts), details
 
 
@@ -5590,9 +5992,21 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
       - Stage 3 (Price hits TP2 or hits the Stop Loss):
           Cancels any remaining resting orders and releases the 1-Crypto-at-a-Time App Lock.
     """
+    _is_stg_env = is_staging_environment()
+    _max_slots_eff = get_effective_max_concurrent_trades()
+    if _is_stg_env and manage_exchange:
+        try:
+            rebalance_staging_paper_wallet_if_due()
+        except Exception:
+            pass
     cfg = get_autotrade_config()
     locks_map = _get_active_locks_map(cfg)
-    if not manage_exchange and locks_map and _PERSIST.get("session_verified"):
+    if _is_stg_env:
+        locks_map = {
+            p: lk for p, lk in locks_map.items()
+            if isinstance(lk, dict) and not lk.get("is_live_exchange")
+        }
+    if not manage_exchange and not _is_stg_env and locks_map and _PERSIST.get("session_verified"):
         _cached_p = _ACTIVE_POSITIONS_CACHE.get("data")
         _last_ok_p = float(_ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0))
         if isinstance(_cached_p, list) and (time.time() - _last_ok_p) < 120.0:
@@ -5608,7 +6022,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                     clear_autotrade_active_lock(_lp_k)
                     locks_map.pop(_lp_k, None)
             if not locks_map and len(_cached_p) == 0:
-                return {"is_occupied": False, "active_pair": None, "source": "Slot Free (App Trade Closed on Exchange)"}
+                return {"is_occupied": False, "has_active_trade": False, "active_pair": None, "active_pairs": [], "count": 0, "max_slots": _max_slots_eff, "source": "Slot Free (App Trade Closed on Exchange)"}
 
     sorted_locks = sorted(
         [(p, dict(lk)) for p, lk in locks_map.items() if isinstance(lk, dict) and lk.get("pair")],
@@ -5627,14 +6041,14 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
             l_sl = float(lock.get("stop_loss", 0.0) or 0.0)
             tp1_already_hit = bool(lock.get("tp1_hit", False))
             e1_pending = bool(lock.get("entry1_pending", False))
-            _c_pos = _ACTIVE_POSITIONS_CACHE.get("data") or []
+            _c_pos = [] if _is_stg_env else (_ACTIVE_POSITIONS_CACHE.get("data") or [])
             _act_pairs = list(dict.fromkeys(
                 [p.get("pair") for p in _c_pos if isinstance(p, dict) and p.get("pair")]
                 + [p for p, _ in sorted_locks]
             ))
             _cnt = max(1, len(_act_pairs))
             return {
-                "is_occupied": _cnt >= MAX_CONCURRENT_TRADES,
+                "is_occupied": _cnt >= _max_slots_eff,
                 "has_active_trade": True,
                 "active_pair": l_pair,
                 "active_pairs": _act_pairs,
@@ -5649,7 +6063,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                 "stop_loss": l_sl,
                 "source": lock.get("mode", "App/API Active Trade"),
                 "count": _cnt,
-                "max_slots": MAX_CONCURRENT_TRADES,
+                "max_slots": _max_slots_eff,
             }
 
         any_live_lock = any(bool(lk.get("is_live_exchange")) for _, lk in sorted_locks)
@@ -5967,7 +6381,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 "leverage": lev_v,
                                 "strategy_name": _s_name_p,
                                 "exit_price": exit_p,
-                                "exit_reason": f"[STAGING PAPER | {_v_tag_c}] {reason_str}",
+                                "exit_reason": f"[STAGING PAPER | {_v_tag_c}] [Row2-5x-30k] {reason_str}",
                                 "net_pnl_inr": net_inr,
                                 "roe_pct": roe_v,
                                 "paper_wallet_after_inr": pw_after,
@@ -6157,12 +6571,12 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
         if managed_locks:
             primary_lock = max(managed_locks.values(), key=lambda x: float(x.get("opened_ts", 0.0) or 0.0))
             p_pair = primary_lock["pair"]
-            _eo_pairs = [
+            _eo_pairs = [] if _is_stg_env else [
                 eo.get("pair")
                 for eo in (get_open_entry_limit_orders(open_orders=cached_open_orders, live_positions=live_positions, cfg=cfg) if cached_open_orders else [])
                 if eo.get("pair")
             ]
-            _pos_src = live_positions if isinstance(live_positions, list) else (_ACTIVE_POSITIONS_CACHE.get("data") or [])
+            _pos_src = [] if _is_stg_env else (live_positions if isinstance(live_positions, list) else (_ACTIVE_POSITIONS_CACHE.get("data") or []))
             _act_pairs2 = list(dict.fromkeys(
                 [p.get("pair") for p in _pos_src if isinstance(p, dict) and p.get("pair")]
                 + _eo_pairs
@@ -6170,7 +6584,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
             ))
             _cnt2 = max(1, len(_act_pairs2))
             return {
-                "is_occupied": _cnt2 >= MAX_CONCURRENT_TRADES,
+                "is_occupied": _cnt2 >= _max_slots_eff,
                 "has_active_trade": True,
                 "active_pair": p_pair,
                 "active_pairs": _act_pairs2,
@@ -6185,41 +6599,48 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                 "stop_loss": float(primary_lock.get("stop_loss", 0.0) or 0.0),
                 "source": primary_lock.get("mode", "App/API Active Trade"),
                 "count": _cnt2,
-                "max_slots": MAX_CONCURRENT_TRADES,
+                "max_slots": _max_slots_eff,
             }
         if closed_notes:
-            return {"is_occupied": False, "active_pair": None, "source": f"Slot Free ({'; '.join(closed_notes)})"}
+            if _is_stg_env:
+                try:
+                    if get_autotrade_config().get("paper_pending_morning_reset"):
+                        rebalance_staging_paper_wallet_if_due()
+                except Exception:
+                    pass
+            return {"is_occupied": False, "has_active_trade": False, "active_pair": None, "active_pairs": [], "count": 0, "max_slots": _max_slots_eff, "source": f"Slot Free ({'; '.join(closed_notes)})"}
 
     # Fallback: if local lock file was cleared or container restarted, check live CoinDCX active positions directly
-    # Use synchronous live fetch when manage_exchange=True so background daemon never misses an open position due to cold cache
-    try:
-        live_pos = (
-            _fetch_coindcx_active_positions_sync(return_none_on_error=False)
-            if manage_exchange
-            else (fetch_coindcx_active_positions() or [])
-        ) or []
-        if live_pos:
-            if manage_exchange:
-                for lp_item in live_pos:
-                    _auto_protect_live_position_tp1_sl(lp_item)
-            first_p = live_pos[0]
-            _act_pairs3 = [p.get("pair") for p in live_pos if p.get("pair")]
-            return {
-                "is_occupied": len(live_pos) >= MAX_CONCURRENT_TRADES,
-                "has_active_trade": True,
-                "active_pair": first_p.get("pair"),
-                "active_pairs": _act_pairs3,
-                "active_direction": first_p.get("direction", "LONG"),
-                "entry_price": float(first_p.get("entry_price", 0.0) or 0.0),
-                "stop_loss": float(first_p.get("stop_loss", 0.0) or 0.0),
-                "source": "CoinDCX Live Active Position",
-                "count": len(live_pos),
-                "max_slots": MAX_CONCURRENT_TRADES,
-            }
-    except Exception:
-        pass
+    # (Skip on Staging so Main's live CoinDCX positions NEVER block Staging's 1 paper slot!)
+    if not _is_stg_env:
+        try:
+            live_pos = (
+                _fetch_coindcx_active_positions_sync(return_none_on_error=False)
+                if manage_exchange
+                else (fetch_coindcx_active_positions() or [])
+            ) or []
+            if live_pos:
+                if manage_exchange:
+                    for lp_item in live_pos:
+                        _auto_protect_live_position_tp1_sl(lp_item)
+                first_p = live_pos[0]
+                _act_pairs3 = [p.get("pair") for p in live_pos if p.get("pair")]
+                return {
+                    "is_occupied": len(live_pos) >= _max_slots_eff,
+                    "has_active_trade": True,
+                    "active_pair": first_p.get("pair"),
+                    "active_pairs": _act_pairs3,
+                    "active_direction": first_p.get("direction", "LONG"),
+                    "entry_price": float(first_p.get("entry_price", 0.0) or 0.0),
+                    "stop_loss": float(first_p.get("stop_loss", 0.0) or 0.0),
+                    "source": "CoinDCX Live Active Position",
+                    "count": len(live_pos),
+                    "max_slots": _max_slots_eff,
+                }
+        except Exception:
+            pass
 
-    return {"is_occupied": False, "has_active_trade": False, "active_pair": None, "active_pairs": [], "count": 0, "max_slots": MAX_CONCURRENT_TRADES, "source": f"Slots Free (0/{MAX_CONCURRENT_TRADES} Active)"}
+    return {"is_occupied": False, "has_active_trade": False, "active_pair": None, "active_pairs": [], "count": 0, "max_slots": _max_slots_eff, "source": f"Slots Free (0/{_max_slots_eff} Active)"}
 
 
 def get_box_trading_day_str(dt: datetime | None = None) -> str:
@@ -6363,16 +6784,18 @@ def compute_wallet_capped_margin(
     Returns `(effective_margin_inr, note)`. Unverified wallet -> returns the setting unchanged.
     """
     w = wallet if isinstance(wallet, dict) else fetch_coindcx_futures_balance()
-    slots = max(1, int(max_slots or MAX_CONCURRENT_TRADES))
+    slots = max(1, int(max_slots or get_effective_max_concurrent_trades()))
     if not (isinstance(w, dict) and w.get("is_live_api")):
         return float(margin_inr), ""
+    is_paper_w = bool(w.get("is_paper_wallet"))
+    avail_factor = 1.0 if is_paper_w else 0.98
     total = float(w.get("total_inr", 0.0) or 0.0)
     avail = float(w.get("available_inr", total) or 0.0)
     if total > 0:
-        per_slot = (total * 0.98) if honor_custom_margin else (total / slots)
+        per_slot = (total * avail_factor) if honor_custom_margin else (total / slots)
     else:
         per_slot = float(margin_inr)
-    eff = max(0.0, min(float(margin_inr), per_slot, avail * 0.98))
+    eff = max(0.0, min(float(margin_inr), per_slot, avail * avail_factor))
     note = ""
     if eff + 0.01 < float(margin_inr):
         if honor_custom_margin:
@@ -6392,15 +6815,15 @@ def execute_autotrade_two_entry_signal(
     pair: str,
     sig: dict,
     single_trade_margin_inr: float = None,
-    leverage: int = 10,
+    leverage: int = None,
     usd_inr: float = None,
 ) -> tuple[bool, str, dict]:
     """
-    Executes the 100% Single-Slot Maker Limit + 50/50 Structural Runner setup at 10x leverage:
-      1. Enforces strict 3-slot accounting across BOTH filled positions AND resting Entry 1 Limit Orders.
-      2. Honors the exact Sidebar Single-Trade Margin (`user_custom_margin`) and skips cleanly when free margin
-         is `< 90%` of the target slot margin (eliminating ₹666–₹1,002 leftover-cash dust trades).
-      3. Rejects Maker Limit placement if live price has drifted within `< 0.35%` of Stop Loss.
+    Executes the 100% Single-Slot Maker Limit + 50/50 Structural Runner setup:
+      - On Main: 3-slot accounting across filled positions + resting Entry 1 Limit Orders @ 10x.
+      - On Staging (Variation C): 1-slot accounting on ₹30k daily-reset Paper Wallet @ 5x.
+      - Honors Sidebar Single-Trade Margin (`user_custom_margin`) and skips when free margin < 90% of target slot.
+      - Rejects Maker Limit placement if live price has drifted within < 0.35% of Stop Loss.
     """
     cfg = get_autotrade_config()
     if (not bool(sig.get("manual_override"))) and (bool(sig.get("is_box_flip")) or bool(sig.get("manual_only"))):
@@ -6410,10 +6833,10 @@ def execute_autotrade_two_entry_signal(
         ), {"strategy_id": sig.get("strategy_id") or "box_theory", "manual_only": True}
     raw_requested_margin = float(single_trade_margin_inr or cfg.get("single_trade_margin_inr", 30000.0))
     honor_custom_margin = bool(cfg.get("user_custom_margin", False))
-    lev = int(leverage or cfg.get("leverage", 10))
+    lev = int(leverage or cfg.get("leverage") or get_effective_default_leverage())
     u_inr = float(usd_inr or get_coindcx_live_usdt_inr_rate())
 
-    max_slots = int(cfg.get("max_concurrent_trades", MAX_CONCURRENT_TRADES) or MAX_CONCURRENT_TRADES)
+    max_slots = int(cfg.get("max_concurrent_trades") or get_effective_max_concurrent_trades())
     is_exp_env = is_experiment_environment()
     staging_paper_only = is_staging_environment() or is_exp_env or bool(cfg.get("paper_only", False))
 
@@ -6421,7 +6844,7 @@ def execute_autotrade_two_entry_signal(
     _live_wallet_raw = fetch_coindcx_futures_balance()
     _wallet_now = (
         get_paper_wallet_snapshot(cfg, _live_wallet_raw)
-        if (is_staging_environment() and float(cfg.get("paper_wallet_inr", 0.0) or 0.0) > 0)
+        if is_staging_environment()
         else _live_wallet_raw
     )
     _stop_hit, _stop_msg, _stop_info = check_live_daily_loss_stop(_wallet_now)
@@ -6435,13 +6858,14 @@ def execute_autotrade_two_entry_signal(
         or bool(_wallet_now.get("is_paper_wallet"))
     )
     if _enforce_free_margin:
+        _avail_mult = 1.0 if bool(_wallet_now.get("is_paper_wallet")) else 0.98
         _tot_w = float(_wallet_now.get("total_inr", 0.0) or 0.0)
         _avail_w = float(_wallet_now.get("available_inr", _tot_w) or 0.0)
         _target_slot_m = (
-            min(raw_requested_margin, (_tot_w * 0.98 if honor_custom_margin else (_tot_w / max(1, max_slots))))
+            min(raw_requested_margin, (_tot_w * _avail_mult if honor_custom_margin else (_tot_w / max(1, max_slots))))
             if _tot_w > 0 else raw_requested_margin
         )
-        if _target_slot_m >= 2500.0 and (_avail_w * 0.98) < (_target_slot_m * 0.90):
+        if _target_slot_m >= 2500.0 and (_avail_w * _avail_mult) < (_target_slot_m * 0.90):
             return False, (
                 f"Insufficient Free Margin Guard: Free Futures margin ₹{_avail_w:,.2f} is below 90% of target slot margin "
                 f"₹{_target_slot_m:,.2f} (Sidebar ₹{raw_requested_margin:,.2f}). Skipping {pair} instead of placing an under-sized dust order."
@@ -6472,9 +6896,9 @@ def execute_autotrade_two_entry_signal(
                 f"Skipping {pair}."
             ), {"slot_status": slot}
 
-    # Mandatory synchronous live CoinDCX position + resting open-order check:
-    # count BOTH filled positions AND resting Entry 1 Limit Orders toward `max_slots` (3)!
-    live_ex_pos = _fetch_coindcx_active_positions_sync(return_none_on_error=True)
+    # Mandatory synchronous live CoinDCX position + resting open-order check (Main live only;
+    # on Staging Paper-Only, only count Staging's own paper locks so Main's live positions never block Staging's 1 paper slot!)
+    live_ex_pos = None if staging_paper_only else _fetch_coindcx_active_positions_sync(return_none_on_error=True)
     if live_ex_pos is None and os.getenv("COINDCX_API_KEY") and not staging_paper_only:
         return False, (
             f"Portfolio Safety Guard: Could not verify live CoinDCX positions right now; "
@@ -6483,23 +6907,26 @@ def execute_autotrade_two_entry_signal(
 
     open_entry_orders = None
     occupied_pairs: list[str] = []
-    for _lp in (live_ex_pos or []):
-        _p_n = _lp.get("pair") if isinstance(_lp, dict) else None
-        if _p_n and _p_n not in occupied_pairs:
-            occupied_pairs.append(str(_p_n))
-    if not staging_paper_only and isinstance(_wallet_now, dict) and _wallet_now.get("is_live_api"):
-        try:
-            open_entry_orders = get_open_entry_limit_orders(live_positions=live_ex_pos, cfg=cfg)
-            for _eo in (open_entry_orders or []):
-                _ep = _eo.get("pair")
-                if _ep and _ep not in occupied_pairs:
-                    occupied_pairs.append(str(_ep))
-        except Exception:
-            open_entry_orders = None
+    if not staging_paper_only:
+        for _lp in (live_ex_pos or []):
+            _p_n = _lp.get("pair") if isinstance(_lp, dict) else None
+            if _p_n and _p_n not in occupied_pairs:
+                occupied_pairs.append(str(_p_n))
+        if isinstance(_wallet_now, dict) and _wallet_now.get("is_live_api"):
+            try:
+                open_entry_orders = get_open_entry_limit_orders(live_positions=live_ex_pos, cfg=cfg)
+                for _eo in (open_entry_orders or []):
+                    _ep = _eo.get("pair")
+                    if _ep and _ep not in occupied_pairs:
+                        occupied_pairs.append(str(_ep))
+            except Exception:
+                open_entry_orders = None
     _now_chk = time.time()
     for _lkp, _lkv in _get_active_locks_map(cfg).items():
         if bool(_lkv.get("is_live_exchange")) == (not staging_paper_only):
-            if (_now_chk - float(_lkv.get("opened_ts", 0.0) or 0.0)) < ENTRY1_LIMIT_EXPIRY_SEC:
+            # On Staging paper locks are filled simulated positions (never expire after 4h);
+            # on Main keep ENTRY1_LIMIT_EXPIRY_SEC guard for pending local locks
+            if staging_paper_only or (_now_chk - float(_lkv.get("opened_ts", 0.0) or 0.0)) < ENTRY1_LIMIT_EXPIRY_SEC:
                 if _lkp not in occupied_pairs:
                     occupied_pairs.append(str(_lkp))
 
@@ -6509,9 +6936,10 @@ def execute_autotrade_two_entry_signal(
         ), {"live_ex_pos": live_ex_pos, "occupied_pairs": occupied_pairs}
     if len(occupied_pairs) >= max_slots:
         open_names = ", ".join(occupied_pairs[:max_slots])
+        _guard_src = "Staging Paper" if staging_paper_only else "CoinDCX"
         return False, (
-            f"3-Slot Wallet Guard ({len(occupied_pairs)}/{max_slots} active, incl. resting limit orders): "
-            f"CoinDCX already has {len(occupied_pairs)} active trades/orders ({open_names}). "
+            f"{max_slots}-Slot Wallet Guard ({len(occupied_pairs)}/{max_slots} active, incl. resting limit orders): "
+            f"{_guard_src} already has {len(occupied_pairs)} active trades/orders ({open_names}). "
             f"Skipping {pair} (max {max_slots} concurrent trades)."
         ), {"live_ex_pos": live_ex_pos, "occupied_pairs": occupied_pairs}
 
@@ -6648,6 +7076,15 @@ def execute_autotrade_two_entry_signal(
     )
     if maker_e1_px > 0:
         entry1_px = maker_e1_px
+
+    # Option A (Staging AutoTrade): 5.0% Disaster SL Cap for 15m 50/200 EMA Pullback
+    # Normal setups (200 EMA <= 5.0%) remain 100% untouched; extreme blown-out 50-200 EMA gaps cap at 5.0%
+    if sig_strat_id == "ema50_200" and entry1_px > 0 and sl_px > 0:
+        _max_ema_sl = float(getattr(_strat_mod, "EMA50_200_MAX_SL_DIST_PCT", 5.0) or 5.0) / 100.0
+        if norm_dir == "SHORT" and sl_px > entry1_px * (1.0 + _max_ema_sl):
+            sl_px = round_asset_price(entry1_px * (1.0 + _max_ema_sl), entry1_px)
+        elif norm_dir == "LONG" and sl_px < entry1_px * (1.0 - _max_ema_sl):
+            sl_px = round_asset_price(entry1_px * (1.0 - _max_ema_sl), entry1_px)
 
     # Post-Nudge SL Price-Drift Guard (< 0.35% buffer): abort if live market drifted right up against Stop Loss
     if sl_px > 0 and entry1_px > 0:
@@ -7655,12 +8092,28 @@ def get_recent_coindcx_notifications(limit: int = 10) -> list[dict]:
         return []
 
 
-def get_rotational_margin_inr(leverage: int = 10) -> dict:
+def get_rotational_margin_inr(leverage: int = None) -> dict:
     """
-    Rotational capital sizing: 1/3rd of live CoinDCX Futures wallet equity per trade (or user's saved single-trade margin).
+    Rotational capital sizing:
+      - Main: 1/3rd of live CoinDCX Futures wallet equity per trade @ 10x.
+      - Staging (Variation C): 100% of ₹30,000 daily-reset Paper Wallet @ 5x.
     Uses cached wallet equity in 0ms without blocking or recursing.
     """
     _check_and_kill_obsolete_daemon()
+    lev = int(leverage or get_effective_default_leverage())
+    alloc_frac = get_effective_allocation_fraction()
+    if is_staging_environment():
+        pw_snap = get_paper_wallet_snapshot()
+        equity = float(pw_snap.get("total_inr", STAGING_DAILY_RESET_WALLET_INR) or STAGING_DAILY_RESET_WALLET_INR)
+        margin = round(equity * alloc_frac, 2)
+        return {
+            "wallet_equity_inr": equity,
+            "margin_inr": margin,
+            "leverage": lev,
+            "notional_inr": margin * lev,
+            "is_live_api": True,
+            "is_paper_wallet": True,
+        }
     equity, live = DEFAULT_WALLET_INR, False
     try:
         bal = _WALLET_BALANCE_CACHE.get("data") or _WALLET_BALANCE_CACHE.get("last_good_live")
@@ -7670,9 +8123,9 @@ def get_rotational_margin_inr(leverage: int = 10) -> dict:
             equity, live = _get_saved_wallet_balance_default(), True
     except Exception as e:
         print(f"[Wallet Sizing Fallback]: {e}")
-    margin = round(equity * TRADE_ALLOCATION_FRACTION, 2)
-    return {"wallet_equity_inr": equity, "margin_inr": margin, "leverage": leverage,
-            "notional_inr": margin * leverage, "is_live_api": live}
+    margin = round(equity * alloc_frac, 2)
+    return {"wallet_equity_inr": equity, "margin_inr": margin, "leverage": lev,
+            "notional_inr": margin * lev, "is_live_api": live}
 
 
 def _upgrade_all_in_memory_functions_and_disarm():
@@ -7708,6 +8161,14 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "_auto_protect_live_position_tp1_sl": _auto_protect_live_position_tp1_sl,
             "get_box_trading_day_str": get_box_trading_day_str,
             "box_trading_day_from_ist_str": box_trading_day_from_ist_str,
+            "get_effective_max_concurrent_trades": get_effective_max_concurrent_trades,
+            "get_effective_allocation_fraction": get_effective_allocation_fraction,
+            "get_effective_default_leverage": get_effective_default_leverage,
+            "get_paper_wallet_snapshot": get_paper_wallet_snapshot,
+            "reset_staging_paper_wallet_fresh": reset_staging_paper_wallet_fresh,
+            "migrate_staging_row2_fresh_start_if_needed": migrate_staging_row2_fresh_start_if_needed,
+            "migrate_main_row2_1coin_5x_if_needed": migrate_main_row2_1coin_5x_if_needed,
+            "rebalance_staging_paper_wallet_if_due": rebalance_staging_paper_wallet_if_due,
             "sync_setup_from_main": sync_setup_from_main,
             "check_live_daily_loss_stop": check_live_daily_loss_stop,
             "unlock_autotrade_daily_loss_stop": unlock_autotrade_daily_loss_stop,
