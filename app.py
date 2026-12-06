@@ -84,7 +84,7 @@ try:
     compute_market_bias = coindcx_engine.compute_market_bias
     get_rotational_margin_inr = coindcx_engine.get_rotational_margin_inr
 except Exception as _mod_err:
-    st.error(f"❌ Backend Engine Initialization Error: {_mod_err}")
+    st.error(f"Backend Engine Initialization Error: {_mod_err}", icon=":material/error:")
     st.code(traceback.format_exc())
     st.stop()
 
@@ -92,7 +92,7 @@ try:
     import strategies as strategy_registry
     _reload_if_updated(strategy_registry)
 except Exception as _strat_err:
-    st.error(f"❌ Strategy Registry Initialization Error: {_strat_err}")
+    st.error(f"Strategy Registry Initialization Error: {_strat_err}", icon=":material/error:")
     st.code(traceback.format_exc())
     st.stop()
 
@@ -154,9 +154,21 @@ try:
 except Exception as _gem_err:
     gemini_advisor = None
 
+import ui_icons
+_reload_if_updated(ui_icons)
+
+_FAVICON_PATH = os.path.join(CURRENT_DIR, "assets", "favicon_bull_bear.png")
+_PAGE_ICON = _FAVICON_PATH if os.path.isfile(_FAVICON_PATH) else ":material/candlestick_chart:"
+if os.path.isfile(_FAVICON_PATH):
+    try:
+        from PIL import Image as _PILImage
+        _PAGE_ICON = _PILImage.open(_FAVICON_PATH)
+    except Exception:
+        _PAGE_ICON = _FAVICON_PATH
+
 st.set_page_config(
     page_title="Crypto Trade Pro Terminal",
-    page_icon="⚡",
+    page_icon=_PAGE_ICON,
     layout="wide",
     initial_sidebar_state="collapsed"
 )
@@ -310,68 +322,170 @@ def check_authentication():
 
     if st.session_state.get("authenticated", False):
         return True
-    _pre_bal = fetch_coindcx_futures_balance(force_refresh=False) or {}
-    _pre_pos = fetch_coindcx_active_positions(force_refresh=False) or []
-    _pre_k, _pre_s = coindcx_engine._get_coindcx_credentials()
-    _k_tag = f"{_pre_k[:4]}..{_pre_k[-4:]}" if len(_pre_k) >= 8 else "NoKey"
-    _s_tag = f"{_pre_s[:3]}..{_pre_s[-3:]}({len(_pre_s)})" if len(_pre_s) >= 8 else "NoSec"
-    _seen_ips = ", ".join(coindcx_engine._PERSIST.get("seen_coindcx_ips") or [])
-    _ip_tag = coindcx_engine._PERSIST.get("pinned_ip") or (_seen_ips if _seen_ips else "Scanning NAT")
-    _pos_pairs = ", ".join(str(p.get("pair", "")).replace("B-", "").replace("_USDT", "") for p in _pre_pos) if _pre_pos else "0"
-    if _pre_bal.get("is_live_api"):
-        _api_pill = f"🟢 CoinDCX Live Synced (Key: {_k_tag} | IP: {_ip_tag}) • Wallet: ₹{_pre_bal.get('total_inr', 0):,.2f} • Positions: {len(_pre_pos)} ({_pos_pairs})"
-        _pill_col = "#10b981"
-    else:
-        _err_str = _pre_bal.get("api_error") or coindcx_engine._PERSIST.get("last_auth_error") or "Connecting..."
-        _api_pill = f"🔄 CoinDCX Status: {_err_str} (Key: {_k_tag}/{_s_tag} | Seen IPs: {_ip_tag} | Pos: {len(_pre_pos)})"
-        _pill_col = "#f59e0b"
+    # Keep non-blocking background cache warm without exposing API/slot status on the lock screen
+    try:
+        fetch_coindcx_futures_balance(force_refresh=False)
+        fetch_coindcx_active_positions(force_refresh=False)
+    except Exception:
+        pass
 
+    _pin_bg_uri = ui_icons.load_bg_data_uri(is_light=False, compact=False)
+    _pin_bg_compact_uri = ui_icons.load_bg_data_uri(is_light=False, compact=True) or _pin_bg_uri
+    _pin_fav_uri = ui_icons.load_favicon_data_uri()
+    _pin_emblem_html = (
+        f'<img src="{_pin_fav_uri}" width="44" height="44" alt="" style="width:44px;height:44px;border-radius:50%;flex-shrink:0;box-shadow:0 0 18px rgba(16,185,129,0.35),0 0 18px rgba(239,68,68,0.30);" />'
+        if _pin_fav_uri
+        else ui_icons.icon_3d("terminal", size=44, margin_right=0)
+    )
+    _pin_scrim = "linear-gradient(180deg, rgba(6,11,22,0.58) 0%, rgba(7,12,24,0.56) 50%, rgba(6,11,22,0.72) 100%)"
+    _pin_bg_wide_css = (
+        f"background-image: {_pin_scrim}, url('{_pin_bg_uri}') !important;"
+        if _pin_bg_uri
+        else "background-color: #070b14 !important;"
+    )
+    _pin_bg_compact_css = (
+        f"background-image: {_pin_scrim}, url('{_pin_bg_compact_uri}') !important;"
+        if _pin_bg_compact_uri
+        else "background-color: #070b14 !important;"
+    )
     pin_slot = st.empty()
     with pin_slot.container():
         st.html(
             f"""
-            <div style="max-width: 420px; margin: 48px auto 16px auto; padding: 28px 24px; background: #0f172a; border-radius: 16px; box-shadow: 0 12px 32px rgba(0,0,0,0.25); text-align: center; border: 1px solid #1e293b; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
-                <div style="font-size: 38px; margin-bottom: 8px;">⚡</div>
-                <h2 style="margin: 0; color: #f8fafc; font-weight: 800; font-size: 22px; letter-spacing: -0.4px;">Crypto Trade Pro</h2>
-                <div style="display: inline-block; background: rgba(59,130,246,0.15); color: #60a5fa; font-size: 11px; font-weight: 700; padding: 3px 10px; border-radius: 20px; margin-top: 6px; text-transform: uppercase; letter-spacing: 0.5px;">24/7 Daemon Active</div>
-                <div style="color: {_pill_col}; font-size: 11px; font-weight: 600; margin-top: 8px;">{_api_pill}</div>
-                <p style="color: #94a3b8; font-size: 12.5px; margin-top: 8px; margin-bottom: 0px;">Enter your PIN to unlock execution & position controls.</p>
+            <style>
+                html, body, .stApp {{
+                    background-color: #070b14 !important;
+                    color: #f8fafc !important;
+                }}
+                .stApp::before {{
+                    content: "";
+                    position: fixed;
+                    inset: 0;
+                    z-index: 0;
+                    pointer-events: none;
+                    {_pin_bg_wide_css}
+                    background-size: cover !important;
+                    background-position: center center !important;
+                    background-repeat: no-repeat !important;
+                }}
+                @media (max-width: 1180px), (max-aspect-ratio: 4/3) {{
+                    .stApp::before {{
+                        {_pin_bg_compact_css}
+                        background-size: cover !important;
+                        background-position: center center !important;
+                    }}
+                }}
+                [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
+                    position: relative;
+                    z-index: 1;
+                    background: transparent !important;
+                    color: #f8fafc !important;
+                }}
+                header[data-testid="stHeader"] {{
+                    background: transparent !important;
+                }}
+                [data-testid="stMainBlockContainer"],
+                .block-container {{
+                    min-height: 100vh !important;
+                    display: flex !important;
+                    flex-direction: column !important;
+                    justify-content: center !important;
+                    align-items: center !important;
+                    padding-top: 2rem !important;
+                    padding-bottom: 2rem !important;
+                    max-width: 1040px !important;
+                    margin: 0 auto !important;
+                }}
+                [data-testid="stMainBlockContainer"] > div,
+                .block-container > div {{
+                    width: 100% !important;
+                    flex: 0 0 auto !important;
+                    margin-top: auto !important;
+                    margin-bottom: auto !important;
+                }}
+                [data-testid="stMainBlockContainer"] div[data-testid="stVerticalBlock"] {{
+                    width: 100% !important;
+                    align-items: center !important;
+                    justify-content: center !important;
+                }}
+                div[data-testid="stForm"] {{
+                    background: rgba(11, 18, 32, 0.78) !important;
+                    backdrop-filter: blur(16px) !important;
+                    -webkit-backdrop-filter: blur(16px) !important;
+                    border: 1px solid rgba(56, 189, 248, 0.24) !important;
+                    border-radius: 16px !important;
+                    padding: 22px 22px 18px 22px !important;
+                    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.06) !important;
+                    max-width: 440px !important;
+                    margin: 0 auto !important;
+                }}
+                .stFormSubmitButton > button,
+                button[data-testid="stBaseButton-primaryFormSubmit"] {{
+                    background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%) !important;
+                    color: #ffffff !important;
+                    border: 1px solid #60a5fa !important;
+                    border-radius: 9px !important;
+                    font-weight: 700 !important;
+                }}
+                .stFormSubmitButton > button p,
+                .stFormSubmitButton > button span {{
+                    color: #ffffff !important;
+                }}
+            </style>
+            <div style="width: 100%; max-width: 820px; margin: 0 auto 22px auto; padding: 18px 26px; background: rgba(11, 18, 32, 0.78); backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); border-radius: 16px; box-shadow: 0 16px 40px rgba(0,0,0,0.48), inset 0 1px 0 rgba(255,255,255,0.08); border: 1px solid rgba(56,189,248,0.26); display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;">
+                <div style="display:flex;align-items:center;gap:14px;min-width:0;">
+                    {_pin_emblem_html}
+                    <div>
+                        <h1 style="margin: 0; color: #f8fafc; font-weight: 800; font-size: 1.45rem; letter-spacing: -0.02em; line-height: 1.15;">Trade Prod Assistant</h1>
+                        <p style="color: #94a3b8; font-size: 0.84rem; margin: 3px 0 0 0;">Enter your access PIN below to unlock terminal controls.</p>
+                    </div>
+                </div>
+                <div style="display:inline-flex;align-items:center;gap:7px;background:rgba(56,189,248,0.14);color:#38bdf8;border:1px solid rgba(56,189,248,0.32);font-size:0.74rem;font-weight:700;padding:5px 13px;border-radius:999px;text-transform:uppercase;letter-spacing:0.06em;white-space:nowrap;">
+                    {ui_icons.orb_3d("bull", size=8)} 24/7 Daemon Active
+                </div>
             </div>
             """
         )
+        try:
+            import streamlit.components.v1 as _st_comp_fav
+            _st_comp_fav.html(
+                """<script>(function(){try{const d=window.parent.document;const url=window.parent.location.origin+'/app/static/favicon_bull_bear.png?v=bb2';d.querySelectorAll("link[rel*='icon']").forEach(el=>el.remove());['icon','shortcut icon','apple-touch-icon'].forEach(rel=>{const l=d.createElement('link');l.rel=rel;l.type='image/png';l.href=url;d.head.appendChild(l);});}catch(e){}})();</script>""",
+                height=0,
+                width=0,
+            )
+        except Exception:
+            pass
 
-        _, col_center, _ = st.columns([1, 1.4, 1])
-        with col_center:
-            with st.form("pin_security_form", clear_on_submit=False):
-                entered_pin = st.text_input(
-                    "Access PIN",
-                    type="password",
-                    placeholder="Enter PIN",
-                    label_visibility="collapsed"
-                )
-                unlock_clicked = st.form_submit_button("🔓 Unlock Terminal", use_container_width=True, type="primary")
-                if unlock_clicked:
-                    if entered_pin.strip() == required_pin:
-                        st.session_state.authenticated = True
-                        pin_slot.empty()
-                        st.rerun()
-                    else:
-                        st.error("❌ Incorrect PIN.")
+        with st.form("pin_security_form", clear_on_submit=False):
+            entered_pin = st.text_input(
+                "Access PIN",
+                type="password",
+                placeholder="Enter PIN",
+                label_visibility="collapsed"
+            )
+            unlock_clicked = st.form_submit_button("Unlock Terminal", icon=":material/lock_open:", use_container_width=True, type="primary")
+            if unlock_clicked:
+                if entered_pin.strip() == required_pin:
+                    st.session_state.authenticated = True
+                    pin_slot.empty()
+                    st.rerun()
+                else:
+                    st.error("Incorrect PIN.", icon=":material/error:")
 
     st.stop()
 
 check_authentication()
 
 # ----------------- DATA CACHING -----------------
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=300, show_spinner=False)
 def get_cached_box_levels(pair):
     return calculate_daily_box_levels(pair)
 
-@st.cache_data(ttl=8)
+@st.cache_data(ttl=8, show_spinner=False)
 def get_cached_ticker(pair):
     return fetch_live_ticker(pair)
 
-@st.cache_data(ttl=120)
+@st.cache_data(ttl=120, show_spinner=False)
 def get_cached_funding(pair):
     return fetch_futures_funding_rate(pair)
 
@@ -383,7 +497,7 @@ def get_cached_positions():
     return fetch_coindcx_active_positions(force_refresh=False)
 get_cached_positions.clear = lambda: coindcx_engine._trigger_bg_positions_refresh()
 
-@st.cache_data(ttl=10)
+@st.cache_data(ttl=10, show_spinner=False)
 def _get_cached_open_orders_v(_version: int = 0):
     return fetch_coindcx_open_orders()
 
@@ -397,31 +511,31 @@ def _clear_cached_open_orders():
 
 get_cached_open_orders.clear = _clear_cached_open_orders
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=300, show_spinner=False)
 def get_cached_bias(pair):
     return compute_market_bias(pair)
 
-@st.cache_data(ttl=180)
+@st.cache_data(ttl=180, show_spinner=False)
 def get_cached_market_regime():
     return coindcx_engine.compute_market_regime()
 
-@st.cache_data(ttl=300)
+@st.cache_data(ttl=300, show_spinner=False)
 def get_cached_strategy_levels(strategy_id, pair):
     return strategy_registry.get_strategy(strategy_id).compute_levels(pair)
 
-@st.cache_data(ttl=45)
+@st.cache_data(ttl=45, show_spinner=False)
 def get_cached_shifted_box_state(pair: str):
     """Canonical live broken-box / shifted polarity-flip box state for Chart, Execute & Signals."""
     if hasattr(strategy_registry, "get_live_shifted_box_state"):
         return strategy_registry.get_live_shifted_box_state(pair, get_cached_strategy_levels("box_theory", pair))
     return {"upper_box_broken": False, "lower_box_broken": False, "reconfig": None}
 
-@st.cache_data(ttl=45)
+@st.cache_data(ttl=45, show_spinner=False)
 def get_cached_strategy_signal(strategy_id, pair, m_inr, lev, u_inr):
     s = strategy_registry.get_strategy(strategy_id)
     return s.evaluate_signal(pair, get_cached_strategy_levels(strategy_id, pair), m_inr, lev, u_inr)
 
-@st.cache_data(ttl=45)
+@st.cache_data(ttl=45, show_spinner=False)
 def _cached_strategy_plan(strategy_id, pair, live_px, m_inr, lev, u_inr):
     s = strategy_registry.get_strategy(strategy_id)
     return s.plan_setups(pair, get_cached_strategy_levels(strategy_id, pair), live_px, m_inr, lev, u_inr)
@@ -430,11 +544,11 @@ def get_cached_strategy_plan(strategy_id, pair, live_px, m_inr, lev, u_inr):
     lp = float(live_px) if strategy_registry.get_strategy(strategy_id).uses_live_price else 0.0
     return _cached_strategy_plan(strategy_id, pair, lp, m_inr, lev, u_inr)
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=60, show_spinner=False)
 def get_cached_top_movers(watch_tuple: tuple, top_n: int = 6):
     return coindcx_engine.fetch_top_volatility_movers(list(watch_tuple), top_n=top_n)
 
-@st.cache_data(ttl=60)
+@st.cache_data(ttl=60, show_spinner=False)
 def get_cached_signals_scan(watch_tuple: tuple, m_inr: float, lev: int, u_inr: float, strat_tuple: tuple, auto_send: bool, auto_trade: bool):
     # UI render calls `send=False` so browser refreshes never block or send duplicate emails while cold;
     # the 24/7 background daemon (`_monitor_worker`) handles `send=True` with synchronous live position verification!
@@ -443,7 +557,7 @@ def get_cached_signals_scan(watch_tuple: tuple, m_inr: float, lev: int, u_inr: f
         send=False, strategy_ids=list(strat_tuple), autotrade=auto_trade
     )
 
-@st.cache_data(ttl=45)
+@st.cache_data(ttl=45, show_spinner=False)
 def get_cached_manual_signals_scan(watch_tuple: tuple, m_inr: float, lev: int, u_inr: float):
     if signal_monitor and hasattr(signal_monitor, "scan_manual_trade_signals"):
         return signal_monitor.scan_manual_trade_signals(
@@ -466,11 +580,11 @@ def fmt_px(p):
 def clean_sym(pair: str) -> str:
     return str(pair).replace("B-", "").replace("_USDT", "")
 
-@st.cache_data(ttl=20)
+@st.cache_data(ttl=20, show_spinner=False)
 def get_cached_sheet_trades():
     return fetch_all_sheet_trades()
 
-@st.cache_data(ttl=180)
+@st.cache_data(ttl=180, show_spinner=False)
 def get_cached_futures_funds_ledger():
     return coindcx_engine.fetch_coindcx_futures_wallet_transactions(force_refresh=False)
 
@@ -561,13 +675,13 @@ if _push_obj and _push_obj.get("ok") and st.session_state.get("_applied_push_ts"
         "stop_loss": float(_push_obj["stop_loss"]),
         "tp1": float(_push_obj["tp1"]),
         "tp2": float(_push_obj["tp2"]),
-        "trigger_reason": _push_obj.get("trigger_reason", "📲 iPhone Air CoinDCX Alert"),
+        "trigger_reason": _push_obj.get("trigger_reason", "iPhone Air CoinDCX Alert"),
         "raw_text": _push_obj.get("raw_text", ""),
         "timestamp": _push_obj.get("timestamp", ""),
     }
-    # Force-reset the Execute tab ticket radio & price input widgets so stale/old setups are never shown
+    # Force-reset the Execute tab ticket dropdown & price input widgets so stale/old setups are never shown
     _email_tag = strategy_registry.setup_tag("box_theory", "EMAIL")
-    _lbl_alert = f"📧 Alert {_push_obj['direction']} ({fmt_px(_push_obj['entry'])})"
+    _lbl_alert = f"Alert {_push_obj['direction']} ({fmt_px(_push_obj['entry'])})"
     st.session_state[f"trade_choice_exec_{_p_push}_{_box_mode_lbl}"] = _lbl_alert
     st.session_state[f"last_setup_tag_{_p_push}"] = ""
     st.session_state[f"custom_entry_{_p_push}_{_email_tag}"] = float(_push_obj["entry"])
@@ -608,9 +722,9 @@ if is_chart_link and st.session_state.get("_url_applied") != _url_sig:
         st.session_state[f"chart_strategy_{_p_ch}"] = _url_sid_ch
     _url_dir_ch = str(_qp.get("direction", "")).upper()
     if _url_dir_ch in ("LONG", "BUY"):
-        st.session_state[f"chart_quick_dir_{_p_ch}"] = "🟢 BUY / LONG"
+        st.session_state[f"chart_quick_dir_{_p_ch}"] = "BUY / LONG"
     elif _url_dir_ch in ("SHORT", "SELL"):
-        st.session_state[f"chart_quick_dir_{_p_ch}"] = "🔴 SELL / SHORT"
+        st.session_state[f"chart_quick_dir_{_p_ch}"] = "SELL / SHORT"
 
 if is_execution_link and st.session_state.get("_url_applied") != _url_sig:
     st.session_state["_url_applied"] = _url_sig
@@ -721,7 +835,7 @@ def check_and_update_paper_orders():
                 strategy_name=ord_item.get("strategy_name", ""), strategy_id=ord_item.get("strategy_id", ""),
                 trigger_reason=ord_item.get("trigger_reason", "")
             )
-            st.toast(f"🎯 Paper Limit Filled: {p_dir} {clean_sym(p_pair)} @ {fmt_px(entry_lvl)}", icon="✅")
+            st.toast(f"Paper Limit Filled: {p_dir} {clean_sym(p_pair)} @ {fmt_px(entry_lvl)}", icon=":material/check_circle:")
         else:
             still_pending.append(ord_item)
 
@@ -733,14 +847,63 @@ check_and_update_paper_orders()
 _is_experiment_env = coindcx_engine.is_experiment_environment()
 _is_staging_env = coindcx_engine.is_staging_environment()
 _env_tier = coindcx_engine.get_environment_tier()
+_sb_is_light = "Light" in str(st.session_state.get("sidebar_chart_theme_select", "Dark Pro Terminal"))
+_sb_txt = "#0f172a" if _sb_is_light else "#f8fafc"
+_sb_sub = "#475569" if _sb_is_light else "#94a3b8"
 
-st.sidebar.markdown("### ⚡ Pro Terminal Setup")
+st.sidebar.html(
+    ui_icons.heading_3d_html(
+        "terminal",
+        "Pro Terminal Setup",
+        size=24,
+        font_size="1.05rem",
+        text_color=_sb_txt,
+        sub_color=_sb_sub,
+        margin_top="0px",
+        margin_bottom="8px",
+    )
+)
+_theme_opts = ["Dark Pro Terminal", "Crisp Light Theme"]
+if st.session_state.get("sidebar_chart_theme_select") not in _theme_opts:
+    st.session_state["sidebar_chart_theme_select"] = _theme_opts[0]
+chart_theme = st.sidebar.selectbox(
+    "Appearance Theme",
+    _theme_opts,
+    key="sidebar_chart_theme_select",
+)
 if _is_experiment_env:
-    st.sidebar.info("🧪 **EXPERIMENT LAB** (`Experiment` branch) — Mirrors Main setup for Backtesting & Testing. Live orders disabled.")
+    st.sidebar.html(
+        ui_icons.banner_3d_html(
+            "backtest",
+            "EXPERIMENT LAB (Experiment branch)",
+            "Mirrors Main setup for Backtesting & Testing. Live orders disabled.",
+            tone="info",
+            is_light=_sb_is_light,
+            compact=True,
+        )
+    )
 elif _is_staging_env:
-    st.sidebar.warning("📝 **STAGING PAPER — Row #2 (1-Coin • ₹30k @ 5x)** (`staging` branch) — Daily `05:30 IST` ₹30k reset + **5% Daily SL Lock** → **`Staging_Trades`**.")
+    st.sidebar.html(
+        ui_icons.banner_3d_html(
+            "ledger",
+            "STAGING PAPER — Row #2 (1-Coin • ₹30k @ 5x)",
+            "staging branch • Daily 05:30 IST ₹30k reset + 5% Daily SL Lock → Staging_Trades.",
+            tone="warning",
+            is_light=_sb_is_light,
+            compact=True,
+        )
+    )
 else:
-    st.sidebar.success("🟢 **MAIN LIVE — Row #2 (1-Coin • Full Wallet @ 5x)** (`main` branch) — Production CoinDCX Live Trading + **5% Daily SL Lock** → **`Live_Trades`** / **`Closed_Trades`**.")
+    st.sidebar.html(
+        ui_icons.banner_3d_html(
+            "bull",
+            "MAIN LIVE — Row #2 (1-Coin • Full Wallet @ 5x)",
+            "main branch • Production CoinDCX Live Trading + 5% Daily SL Lock → Live_Trades / Closed_Trades.",
+            tone="success",
+            is_light=_sb_is_light,
+            compact=True,
+        )
+    )
 
 wallet_data = dict(get_cached_balance() or {})
 if _is_staging_env:
@@ -782,9 +945,9 @@ if (not _is_staging_env) and float(wallet_data.get("available_inr", 0.0) or 0.0)
     wallet_data["available_inr"] = _init_wallet_inr
 
 _wallet_lbl = (
-    "📝 Paper Wallet (Daily ₹30k Reset)"
+    "Paper Wallet (Daily ₹30k Reset)"
     if _is_staging_env
-    else ("🧪 Backtest Wallet (Mirrors Main)" if _is_experiment_env else "Futures Wallet")
+    else ("Backtest Wallet (Mirrors Main)" if _is_experiment_env else "Futures Wallet")
 )
 _wallet_delta = (
     f"Free: ₹{wallet_data['available_inr']:,.2f} | Net: {'+' if float(wallet_data.get('net_pnl_inr', 0.0)) >= 0 else ''}₹{float(wallet_data.get('net_pnl_inr', 0.0)):,.2f}"
@@ -798,19 +961,19 @@ if _is_staging_env:
     _w_topups = float(wallet_data.get("topups_inr", 0.0) or 0.0)
     _w_pend_rst = bool(wallet_data.get("pending_morning_reset", False))
     st.sidebar.caption(
-        f"💰 **Withdrawn:** ₹{_w_withdrawn:,.0f} • **Top-Ups:** ₹{_w_topups:,.0f} • **Reset:** `₹30k @ 05:30 IST`"
-        + (" • ⏳ *Queued after close*" if _w_pend_rst else "")
+        f"**Withdrawn:** ₹{_w_withdrawn:,.0f} • **Top-Ups:** ₹{_w_topups:,.0f} • **Reset:** `₹30k @ 05:30 IST`"
+        + (" • *Queued after close*" if _w_pend_rst else "")
     )
     _sb_r1, _sb_r2 = st.sidebar.columns(2)
     with _sb_r1:
-        if st.button("🔄 Rebalance ₹30k", key="btn_staging_rebalance_30k", use_container_width=True, help="Skims profit > ₹30k to Withdrawn Vault or tops up < ₹30k back to ₹30,000 while keeping cumulative cashflow history."):
+        if st.button("Rebalance ₹30k", icon=":material/sync:", key="btn_staging_rebalance_30k", use_container_width=True, help="Skims profit > ₹30k to Withdrawn Vault or tops up < ₹30k back to ₹30,000 while keeping cumulative cashflow history."):
             _ok_rb, _msg_rb, _ = coindcx_engine.rebalance_staging_paper_wallet_if_due(force_now=True)
             st.session_state["_sb_main_sync_msg"] = (_ok_rb, _msg_rb)
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             get_cached_signals_scan.clear()
             st.rerun()
     with _sb_r2:
-        if st.button("🆕 Fresh ₹30k", key="btn_staging_fresh_reset_30k", use_container_width=True, help="Clears any open paper locks and starts fresh at ₹30,000 @ 5x (resets Withdrawn & Top-Ups to ₹0)."):
+        if st.button("Fresh ₹30k", icon=":material/restart_alt:", key="btn_staging_fresh_reset_30k", use_container_width=True, help="Clears any open paper locks and starts fresh at ₹30,000 @ 5x (resets Withdrawn & Top-Ups to ₹0)."):
             coindcx_engine.reset_staging_paper_wallet_fresh(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR, sync_sheet=True)
             st.session_state["_sb_main_sync_msg"] = (True, "Fresh reset complete: ₹30,000 Paper Wallet | 1-Slot @ 5x | Locks cleared.")
             for _k_pop in ("sidebar_single_trade_margin_input", "sidebar_leverage_slider", "sidebar_autotrade_strategy_mode"):
@@ -821,7 +984,7 @@ if _is_staging_env:
         _sm_ok, _sm_txt = st.session_state.pop("_sb_main_sync_msg")
         (st.sidebar.success if _sm_ok else st.sidebar.warning)(_sm_txt)
 elif _is_experiment_env:
-    if st.sidebar.button("🔄 Sync Setup & Funds from Main", key="btn_sync_setup_from_main", use_container_width=True, help="Mirrors Main's exact Funds, Margin, Leverage & Strategy Mode from Google Sheet."):
+    if st.sidebar.button("Sync Setup & Funds from Main", icon=":material/cloud_sync:", key="btn_sync_setup_from_main", use_container_width=True, help="Mirrors Main's exact Funds, Margin, Leverage & Strategy Mode from Google Sheet."):
         _ok_s, _msg_s, _ = coindcx_engine.sync_setup_from_main(reset_paper_wallet=False)
         st.session_state["_sb_main_sync_msg"] = (_ok_s, _msg_s)
         st.session_state.pop("sidebar_single_trade_margin_input", None)
@@ -901,23 +1064,23 @@ margin_inr = st.sidebar.number_input(
 default_lev = int(_auto_cfg.get("leverage") or coindcx_engine.get_effective_default_leverage())
 leverage = st.sidebar.slider("Leverage (x)", min_value=1, max_value=20, value=default_lev, key="sidebar_leverage_slider")
 st.sidebar.caption(f"Allocation: **₹{margin_inr:,.2f}** (100% Full-Wallet • 1-Coin Slot) @ **{leverage}x** (`₹{margin_inr * leverage:,.0f}` Notional)")
-try:
-    _eff_margin, _eff_note = coindcx_engine.compute_wallet_capped_margin(
-        float(margin_inr),
-        int(leverage),
-        wallet_data,
-        honor_custom_margin=bool(_auto_cfg.get("user_custom_margin", False)),
-    )
-    if _eff_note and (_is_staging_env or (_eff_margin + 0.01 < float(wallet_data["total_inr"]) * 0.97)):
-        st.sidebar.warning(f"⚠️ AutoTrade will use **₹{_eff_margin:,.2f}** per trade. {_eff_note}")
-except Exception:
-    pass
 
 live_crypto_rate = get_coindcx_live_usdt_inr_rate()
 usd_inr = float(live_crypto_rate)
 
 st.sidebar.markdown("---")
-st.sidebar.markdown("### 🤖 AutoTrade (1-Slot • 5x)")
+st.sidebar.html(
+    ui_icons.heading_3d_html(
+        "autotrade",
+        "AutoTrade (1-Slot • 5x)",
+        size=24,
+        font_size="1.05rem",
+        text_color=_sb_txt,
+        sub_color=_sb_sub,
+        margin_top="2px",
+        margin_bottom="6px",
+    )
+)
 
 if _is_experiment_env:
     if _auto_cfg.get("enabled") or _auto_cfg.get("paper_autotrade_enabled"):
@@ -930,7 +1093,7 @@ if _is_experiment_env:
         help="Live & Paper AutoTrade are disabled on Experiment branch. Use Backtest & Signals to validate changes before pushing to staging.",
     )
     autotrade_on = False
-    st.sidebar.caption("🧪 **Experiment (`Experiment` branch):** Backtesting & Strategy Lab only — Live orders & background AutoTrade are safely disabled.")
+    st.sidebar.caption("**Experiment (`Experiment` branch):** Backtesting & Strategy Lab only — Live orders & background AutoTrade are safely disabled.")
 elif _is_staging_env:
     if _auto_cfg.get("enabled"):
         _auto_cfg = coindcx_engine.save_autotrade_config({"enabled": False, "paper_autotrade_enabled": True})
@@ -950,13 +1113,13 @@ elif _is_staging_env:
         get_cached_positions.clear()
 
     autotrade_on = st.sidebar.toggle(
-        "📝 Enable Paper AutoTrade (1-Coin • 5x)",
+        "Enable Paper AutoTrade (1-Coin • 5x)",
         value=_disk_paper_auto,
         key="sidebar_paper_autotrade_toggle",
         on_change=_on_sidebar_paper_autotrade_change,
         help="Staging Variation C (Row #2): Trades 1 coin at a time using 100% of ₹30k daily-reset Paper Wallet @ 5x with 5% Daily SL Lock (₹1,500) on live market data, logging to 'Staging_Trades'.",
     )
-    st.sidebar.caption("📝 **Staging Variation C (Row #2):** 1 coin at a time • **100% ₹30k @ 5x** • **5% Daily SL Lock (`₹1,500`)** • Daily `05:30 IST` reset → **`Staging_Trades`**.")
+    st.sidebar.caption("**Staging Variation C (Row #2):** 1 coin at a time • **100% ₹30k @ 5x** • **5% Daily SL Lock (`₹1,500`)** • Daily `05:30 IST` reset → **`Staging_Trades`**.")
 else:
     # Sync stale browser session toggle state if v9 disarmed AutoTrade on disk
     _disk_auto_enabled = bool(_auto_cfg.get("enabled", False))
@@ -977,7 +1140,11 @@ else:
         on_change=_on_sidebar_autotrade_toggle_change,
         help="Main LIVE Variation C (Row #2): Trades 1 coin at a time using full Futures Wallet (98% fee-safe cap) @ 5x with 5% Daily SL Lock on CoinDCX Futures.",
     )
-    st.sidebar.caption("🟢 **Main LIVE (Row #2):** 1 coin at a time • **Full Wallet @ 5x** • **5% Daily SL Lock** → **`Live_Trades`** / **`Closed_Trades`**.")
+    st.sidebar.html(
+        f'<div style="font-size:0.78rem;color:{_sb_sub};line-height:1.4;margin-bottom:6px;">'
+        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Main LIVE (Row #2):</b> 1 coin at a time • Full Wallet @ 5x • 5% Daily SL Lock → <code>Live_Trades</code> / <code>Closed_Trades</code>.'
+        f'</div>'
+    )
 
 _auto_mode_keys = [k for k, _ in strategy_registry.AUTOTRADE_MODE_CHOICES]
 _auto_mode_labels = dict(strategy_registry.AUTOTRADE_MODE_CHOICES)
@@ -1010,10 +1177,14 @@ selected_autotrade_mode = st.sidebar.selectbox(
 )
 _live_regime_info = get_cached_market_regime()
 _active_mode_strats = strategy_registry.autotrade_mode_strategy_ids(selected_autotrade_mode)
-st.sidebar.caption(f"🎯 **Mode:** `{_auto_mode_labels.get(selected_autotrade_mode, selected_autotrade_mode)}`")
-st.sidebar.caption(
-    f"🧭 **Market Trend:** {_live_regime_info.get('emoji', '🟡')} **{_live_regime_info.get('label', 'RANGING / CHOP')}** "
-    f"(`14d {_live_regime_info.get('median_14d_pct', 0.0):+.1f}%` • `2d {_live_regime_info.get('median_2d_pct', 0.0):+.1f}%`)"
+_reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
+_reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
+st.sidebar.html(
+    f'<div style="font-size:0.78rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
+    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">Mode:</b> <code>{_auto_mode_labels.get(selected_autotrade_mode, selected_autotrade_mode)}</code></div>'
+    f'<div style="margin-top:4px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
+    f'(<code>14d {_live_regime_info.get("median_14d_pct", 0.0):+.1f}%</code> • <code>2d {_live_regime_info.get("median_2d_pct", 0.0):+.1f}%</code>)</div>'
+    f'</div>'
 )
 
 if (
@@ -1034,48 +1205,86 @@ _slot_max = int(_slot_status.get("max_slots", coindcx_engine.get_effective_max_c
 _slot_pairs_list = _slot_status.get("active_pairs") or ([_slot_status.get("active_pair")] if _slot_status.get("active_pair") else [])
 _slot_pairs_str = ", ".join(clean_sym(p) for p in _slot_pairs_list if p)
 if _slot_status.get("is_occupied"):
-    st.sidebar.warning(f"🔒 **{_slot_max}-Slot Full ({_slot_cnt}/{_slot_max}):** `{_slot_pairs_str}`")
-    if st.sidebar.button("🔓 Release App Trade Lock", key="btn_clear_autotrade_lock", use_container_width=True):
+    st.sidebar.html(
+        ui_icons.banner_3d_html(
+            "lock",
+            f"{_slot_max}-Slot Full ({_slot_cnt}/{_slot_max})",
+            f"Active coin: {_slot_pairs_str}",
+            tone="warning",
+            is_light=_sb_is_light,
+            compact=True,
+        )
+    )
+    if st.sidebar.button("Release App Trade Lock", icon=":material/lock_open:", key="btn_clear_autotrade_lock", use_container_width=True):
         coindcx_engine.clear_autotrade_active_lock()
         st.rerun()
 elif _slot_cnt > 0:
-    st.sidebar.info(f"🟢 **Active ({_slot_cnt}/{_slot_max} Slots):** `{_slot_pairs_str}` • **{_slot_max - _slot_cnt} Free**")
-    if st.sidebar.button("🔓 Clear Saved Lock", key="btn_clear_autotrade_lock", use_container_width=True):
+    st.sidebar.html(
+        ui_icons.banner_3d_html(
+            "bull",
+            f"Active ({_slot_cnt}/{_slot_max} Slots)",
+            f"{_slot_pairs_str} • {_slot_max - _slot_cnt} Free",
+            tone="info",
+            is_light=_sb_is_light,
+            compact=True,
+        )
+    )
+    if st.sidebar.button("Clear Saved Lock", icon=":material/lock_open:", key="btn_clear_autotrade_lock", use_container_width=True):
         coindcx_engine.clear_autotrade_active_lock()
         st.rerun()
 else:
-    st.sidebar.caption(f"🟢 **App Slots Free (0/{_slot_max})** • AutoTrade: **{'ON' if autotrade_on else 'OFF'}**")
+    st.sidebar.html(
+        f'<div style="font-size:0.78rem;color:{_sb_sub};margin:4px 0 8px 0;">'
+        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">App Slots Free (0/{_slot_max})</b> • AutoTrade: <b style="color:{_sb_txt};">{"ON" if autotrade_on else "OFF"}</b>'
+        f'</div>'
+    )
 
 if st.session_state.get("_sb_autotrade_unlocked_msg"):
-    st.sidebar.success(st.session_state.pop("_sb_autotrade_unlocked_msg"))
+    st.sidebar.success(st.session_state.pop("_sb_autotrade_unlocked_msg"), icon=":material/check_circle:")
 
 _dl_blocked_sb, _dl_msg_sb, _dl_info_sb = coindcx_engine.check_live_daily_loss_stop(wallet_data)
 if _dl_blocked_sb:
-    st.sidebar.warning(
-        f"🛑 **AutoTrade Locked (5% Stop):** ₹{float(_dl_info_sb.get('day_start_inr', 0.0)):,.0f} → "
-        f"₹{float(_dl_info_sb.get('current_inr', 0.0)):,.0f}"
+    st.sidebar.html(
+        ui_icons.banner_3d_html(
+            "shield",
+            "AutoTrade Locked (5% Stop)",
+            f"₹{float(_dl_info_sb.get('day_start_inr', 0.0)):,.0f} → ₹{float(_dl_info_sb.get('current_inr', 0.0)):,.0f}",
+            tone="danger",
+            is_light=_sb_is_light,
+            compact=True,
+        )
     )
 if st.sidebar.button(
-    "🔓 Unlock AutoTrade",
-    key="btn_sidebar_unlock_autotrade",
-    type="primary" if _dl_blocked_sb else "secondary",
-    use_container_width=True,
+    "Unlock AutoTrade", icon=":material/lock_open:", key="btn_sidebar_unlock_autotrade",
+    type="primary" if _dl_blocked_sb else "secondary", use_container_width=True,
     help="Unlocks AutoTrade when blocked until the 05:30 AM IST Box refresh (00:00 UTC) by the 5% Daily Loss Stop (e.g. after withdrawing daily morning profit > ₹30k from Futures Wallet to INR Wallet) by syncing today's start balance to your current Futures Wallet.",
 ):
     _new_ds = coindcx_engine.unlock_autotrade_daily_loss_stop(wallet_data)
-    st.session_state["_sb_autotrade_unlocked_msg"] = f"✅ Unlocked! Start wallet synced to ₹{float(_new_ds['inr']):,.2f}"
+    st.session_state["_sb_autotrade_unlocked_msg"] = f"Unlocked! Start wallet synced to ₹{float(_new_ds['inr']):,.2f}"
     get_cached_signals_scan.clear()
     st.rerun()
 
 if wallet_data.get("is_live_api") and coindcx_engine._PERSIST.get("session_verified"):
-    st.sidebar.caption("✅ **CoinDCX Live API:** Connected & Ready")
+    st.sidebar.html(
+        f'<div style="font-size:0.78rem;color:{_sb_sub};margin:6px 0;">'
+        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Connected &amp; Ready'
+        f'</div>'
+    )
 else:
     _api_err = wallet_data.get("api_error", "") or coindcx_engine._PERSIST.get("last_auth_error", "")
     if _api_err:
-        st.sidebar.caption(f"⚠️ **CoinDCX API Notice:** `{_api_err}`")
+        st.sidebar.html(
+            f'<div style="font-size:0.78rem;color:{_sb_sub};margin:6px 0;">'
+            f'{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">CoinDCX API Notice:</b> <code>{_api_err}</code>'
+            f'</div>'
+        )
     else:
-        st.sidebar.caption("🔄 **CoinDCX Live API:** Pinning Cloud NAT session...")
-    if st.sidebar.button("🔄 Reconnect & Refresh Live Wallet", key="btn_rescan_coindcx_nat", use_container_width=True):
+        st.sidebar.html(
+            f'<div style="font-size:0.78rem;color:{_sb_sub};margin:6px 0;">'
+            f'{ui_icons.orb_3d("cyan", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Pinning Cloud NAT session...'
+            f'</div>'
+        )
+    if st.sidebar.button("Reconnect & Refresh Live Wallet", icon=":material/refresh:", key="btn_rescan_coindcx_nat", use_container_width=True):
         coindcx_engine._PERSIST["last_nat_probe_ts"] = 0.0
         coindcx_engine._WALLET_BALANCE_CACHE["data"] = None
         coindcx_engine._WALLET_BALANCE_CACHE["last_good_live"] = None
@@ -1085,12 +1294,7 @@ else:
         coindcx_engine._fetch_coindcx_active_positions_sync()
         st.rerun()
 
-with st.sidebar.expander("⚙️ Watchlist, Theme & Tools", expanded=False):
-    chart_theme = st.radio(
-        "Theme",
-        ["🌙 Dark Pro Terminal", "☀️ Crisp Light Theme"],
-        index=0
-    )
+with st.sidebar.expander("Watchlist & Tools", expanded=False, icon=":material/tune:"):
     _saved_email_on = bool(_auto_cfg.get("email_alerts_enabled", False if (_is_staging_env or _is_experiment_env) else True))
     if "monitor_on" not in st.session_state:
         st.session_state["monitor_on"] = _saved_email_on
@@ -1120,11 +1324,11 @@ with st.sidebar.expander("⚙️ Watchlist, Theme & Tools", expanded=False):
         default=[p for p in _default_watch if p in GLOBAL_FUTURES_PAIRS],
         key="monitor_pairs"
     )
-    if st.button("📧 Send Test Email", key="btn_send_test_email", use_container_width=True):
+    if st.button("Send Test Email", icon=":material/mail:", key="btn_send_test_email", use_container_width=True):
         test_ticker = get_cached_ticker(st.session_state.selected_pair)
         ok, msg = send_test_trade_email(st.session_state.selected_pair, test_ticker.get("last_price", 100.0), margin_inr)
         (st.success if ok else st.error)(msg)
-    if st.button("📋 Test Google Sheet Log", key="btn_test_sheet_sidebar", use_container_width=True):
+    if st.button("Test Google Sheet Log", icon=":material/description:", key="btn_test_sheet_sidebar", use_container_width=True):
         ok, msg = log_trade_to_google_sheet({
             "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
             "pair": st.session_state.selected_pair,
@@ -1135,71 +1339,215 @@ with st.sidebar.expander("⚙️ Watchlist, Theme & Tools", expanded=False):
         (st.success if ok else st.error)(msg)
     _seen_list = coindcx_engine._PERSIST.get("seen_coindcx_ips") or []
     _pinned_ip_str = coindcx_engine._PERSIST.get("pinned_ip") or (", ".join(_seen_list) if _seen_list else "Scanning...")
-    _verified_badge = "✅" if coindcx_engine._PERSIST.get("session_verified") else "⚠️ Not Allowlisted"
-    st.caption(f"🌐 **Server Outbound IP(s) (for CoinDCX API):** `{_pinned_ip_str}` ({_verified_badge})")
-    st.caption("🛡️ **Permanent Static IP Proxy:** `35.230.95.39` (Auto-Active)")
-    if st.button("🔒 Lock Session", use_container_width=True):
+    _verified_badge = "Verified" if coindcx_engine._PERSIST.get("session_verified") else "Not Allowlisted"
+    st.caption(f"**Server Outbound IP(s):** `{_pinned_ip_str}` ({_verified_badge})")
+    st.caption("**Permanent Static IP Proxy:** `35.230.95.39` (Auto-Active)")
+    if st.button("Lock Session", icon=":material/lock:", use_container_width=True):
         st.session_state.authenticated = False
         st.rerun()
 
 is_light_theme = "Light" in chart_theme
+_bg_data_uri = ui_icons.load_bg_data_uri(is_light_theme, compact=False)
+_bg_compact_uri = ui_icons.load_bg_data_uri(is_light_theme, compact=True) or _bg_data_uri
+_spinner_3d_uri = ui_icons.load_favicon_data_uri()
 
 if is_light_theme:
-    bg_main = "#f8fafc"
-    card_bg = "#ffffff"
-    card_border = "#cbd5e1"
+    bg_main = "#eef2f7"
+    card_bg = "rgba(255, 255, 255, 0.84)"
+    card_bg_solid = "#ffffff"
+    sidebar_bg = "rgba(248, 250, 252, 0.90)"
+    header_bg = "rgba(248, 250, 252, 0.80)"
+    card_border = "rgba(148, 163, 184, 0.42)"
     text_color = "#0f172a"
     subtext_color = "#475569"
-    banner_bg = "#f1f5f9"
-    plot_paper = "#ffffff"
-    plot_bg = "#fafbfd"
-    plot_grid = "#edf2f7"
+    banner_bg = "rgba(241, 245, 249, 0.92)"
+    plot_paper = "rgba(255, 255, 255, 0.92)"
+    plot_bg = "rgba(248, 250, 252, 0.88)"
+    plot_grid = "#e2e8f0"
     axis_font = "#334155"
     candle_up = "#089981"
     candle_down = "#f23645"
     nav_bg = "#ffffff"
+    btn_hover_bg = "#eff6ff"
+    btn_border = "#cbd5e1"
     nav_active_bg = "#2563eb"
     nav_active_txt = "#ffffff"
+    overlay_bg = "rgba(241, 245, 249, 0.56)"
+    overlay_card_bg = "rgba(255, 255, 255, 0.92)"
+    card_shadow = "0 8px 24px rgba(15, 23, 42, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.75)"
+    _scrim_css = "linear-gradient(180deg, rgba(248,250,252,0.44) 0%, rgba(241,245,249,0.54) 55%, rgba(248,250,252,0.64) 100%)"
 else:
-    bg_main = "#0b0f17"
-    card_bg = "#111827"
-    card_border = "#263244"
+    bg_main = "#070b14"
+    card_bg = "rgba(13, 21, 36, 0.80)"
+    card_bg_solid = "#101827"
+    sidebar_bg = "rgba(9, 15, 27, 0.88)"
+    header_bg = "rgba(8, 13, 24, 0.76)"
+    card_border = "rgba(148, 163, 184, 0.22)"
     text_color = "#f8fafc"
     subtext_color = "#94a3b8"
-    banner_bg = "#1e293b"
-    plot_paper = "#111827"
-    plot_bg = "#0b0f17"
+    banner_bg = "rgba(20, 31, 52, 0.86)"
+    plot_paper = "rgba(13, 21, 36, 0.88)"
+    plot_bg = "rgba(9, 14, 25, 0.82)"
     plot_grid = "#1e293b"
     axis_font = "#94a3b8"
     candle_up = "#10b981"
     candle_down = "#ef4444"
-    nav_bg = "#161f30"
+    nav_bg = "#131e33"
+    btn_hover_bg = "#1e2f4d"
+    btn_border = "rgba(148, 163, 184, 0.28)"
     nav_active_bg = "#2563eb"
     nav_active_txt = "#ffffff"
+    overlay_bg = "rgba(6, 11, 22, 0.54)"
+    overlay_card_bg = "rgba(13, 21, 36, 0.92)"
+    card_shadow = "0 10px 30px rgba(0, 0, 0, 0.40), inset 0 1px 0 rgba(255, 255, 255, 0.06)"
+    _scrim_css = "linear-gradient(180deg, rgba(6,11,22,0.46) 0%, rgba(7,12,24,0.56) 55%, rgba(6,11,22,0.68) 100%)"
 
-# ----------------- RESPONSIVE CSS (DESKTOP HORIZONTAL NAV / IPHONE VERTICAL NAV) -----------------
+_app_bg_wide_css = (
+    f"background-image: {_scrim_css}, url('{_bg_data_uri}') !important;"
+    if _bg_data_uri
+    else f"background-color: {bg_main} !important;"
+)
+_app_bg_compact_css = (
+    f"background-image: {_scrim_css}, url('{_bg_compact_uri}') !important;"
+    if _bg_compact_uri
+    else f"background-color: {bg_main} !important;"
+)
+
+# ----------------- RESPONSIVE CSS (3D BULL/BEAR BACKDROP + FROSTED GLASS + 3D SPINNING OVERLAY) -----------------
 st.html(f"""
 <style>
-    /* Global anti-horizontal-scroll enforcement & top header theme sync */
-    html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {{
+    /* Global Fixed 3D Bull/Bear Backdrop via ::before (zero iOS Safari zoom bugs + responsive desktop/tablet/mobile framing!) */
+    html, body, .stApp {{
         overflow-x: hidden !important;
         max-width: 100vw !important;
         background-color: {bg_main} !important;
         color: {text_color} !important;
     }}
+    .stApp::before {{
+        content: "";
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        pointer-events: none;
+        {_app_bg_wide_css}
+        background-size: cover !important;
+        background-position: center center !important;
+        background-repeat: no-repeat !important;
+    }}
+    @media (max-width: 1180px), (max-aspect-ratio: 4/3) {{
+        .stApp::before {{
+            {_app_bg_compact_css}
+            background-size: cover !important;
+            background-position: center center !important;
+        }}
+    }}
+    [data-testid="stAppViewContainer"],
+    [data-testid="stMain"],
+    [data-testid="stMainBlockContainer"],
+    .main {{
+        position: relative;
+        z-index: 1;
+        background: transparent !important;
+        color: {text_color} !important;
+    }}
     header[data-testid="stHeader"] {{
-        background-color: {bg_main} !important;
+        background: {header_bg} !important;
+        backdrop-filter: blur(12px) !important;
+        -webkit-backdrop-filter: blur(12px) !important;
         color: {text_color} !important;
         border-bottom: 1px solid {card_border} !important;
     }}
-    /* Left Sidebar full theme synchronization (Dark & Crisp Light Mode) */
-    section[data-testid="stSidebar"],
+    header[data-testid="stHeader"] button,
+    header[data-testid="stHeader"] span,
+    header[data-testid="stHeader"] svg {{
+        color: {text_color} !important;
+        fill: {text_color} !important;
+    }}
+    [data-testid="stStatusWidget"] {{
+        background: {card_bg_solid} !important;
+        color: {text_color} !important;
+        border: 1px solid {card_border} !important;
+        border-radius: 999px !important;
+        padding: 2px 10px !important;
+    }}
+    [data-testid="stStatusWidget"] span,
+    [data-testid="stStatusWidget"] label,
+    [data-testid="stStatusWidget"] button {{
+        color: {text_color} !important;
+    }}
+
+    /* Full-Page Frosted 3D Spinning Bull/Bear Loading Overlay (replaces jarring dark scan bar!) */
+    @keyframes bullBearSpin3D {{
+        0% {{ transform: perspective(520px) rotateY(0deg) scale(1); }}
+        50% {{ transform: perspective(520px) rotateY(180deg) scale(1.07); }}
+        100% {{ transform: perspective(520px) rotateY(360deg) scale(1); }}
+    }}
+    div[data-testid="stSpinner"] {{
+        position: fixed !important;
+        inset: 0 !important;
+        z-index: 999999 !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        background: {overlay_bg} !important;
+        backdrop-filter: blur(8px) !important;
+        -webkit-backdrop-filter: blur(8px) !important;
+        margin: 0 !important;
+        padding: 16px !important;
+    }}
+    div[data-testid="stSpinner"] > div {{
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: center !important;
+        justify-content: center !important;
+        gap: 12px !important;
+        background: {overlay_card_bg} !important;
+        border: 1px solid {'rgba(37,99,235,0.28)' if is_light_theme else 'rgba(56,189,248,0.32)'} !important;
+        border-radius: 18px !important;
+        padding: 24px 34px !important;
+        box-shadow: {'0 18px 44px rgba(15,23,42,0.16)' if is_light_theme else '0 22px 54px rgba(0,0,0,0.62)'} !important;
+        max-width: 340px !important;
+        text-align: center !important;
+    }}
+    div[data-testid="stSpinner"] > div::before {{
+        content: "";
+        display: block;
+        width: 58px;
+        height: 58px;
+        border-radius: 50%;
+        background-image: url('{_spinner_3d_uri}');
+        background-size: cover;
+        background-position: center;
+        box-shadow: 0 0 22px rgba(16, 185, 129, 0.42), 0 0 22px rgba(239, 68, 68, 0.36);
+        animation: bullBearSpin3D 1.6s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+    }}
+    div[data-testid="stSpinner"] i,
+    div[data-testid="stSpinner"] svg,
+    div[data-testid="stSpinner"] [data-testid="stSpinnerIcon"],
+    div[data-testid="stSpinner"] [role="progressbar"] {{
+        display: none !important;
+    }}
+    div[data-testid="stSpinner"] p,
+    div[data-testid="stSpinner"] span {{
+        color: {text_color} !important;
+        font-weight: 700 !important;
+        font-size: 0.92rem !important;
+        margin: 0 !important;
+    }}
+
+    /* Left Sidebar Frosted Glass Synchronization (Dark & Crisp Light Mode) */
+    section[data-testid="stSidebar"] {{
+        background: {sidebar_bg} !important;
+        backdrop-filter: blur(16px) !important;
+        -webkit-backdrop-filter: blur(16px) !important;
+        color: {text_color} !important;
+        border-right: 1px solid {card_border} !important;
+    }}
     section[data-testid="stSidebar"] > div,
     div[data-testid="stSidebarContent"],
     div[data-testid="stSidebarUserContent"] {{
-        background-color: {card_bg} !important;
+        background: transparent !important;
         color: {text_color} !important;
-        border-right: 1px solid {card_border} !important;
     }}
     section[data-testid="stSidebar"] h1,
     section[data-testid="stSidebar"] h2,
@@ -1216,135 +1564,193 @@ st.html(f"""
         border-color: {card_border} !important;
     }}
     .block-container {{
-        padding-top: 1.4rem !important;
+        padding-top: 4.4rem !important;
         padding-bottom: 2.5rem !important;
         padding-left: 1rem !important;
         padding-right: 1rem !important;
         max-width: 1420px !important;
         overflow-x: hidden !important;
     }}
+    div[data-testid="stTooltipContent"],
+    div[data-testid="stTooltipContent"] *,
+    div[data-baseweb="tooltip"] > div,
+    [role="tooltip"],
+    [role="tooltip"] * {{
+        background-color: #0f172a !important;
+        color: #f8fafc !important;
+        -webkit-text-fill-color: #f8fafc !important;
+    }}
 
     /* =========================================================================
-       SECTION NAVIGATION: HORIZONTAL ON DESKTOP, VERTICAL ON MOBILE / IPHONE
+       SECTION DROPDOWN BAR & FROSTED GLASS CONTAINERS
        ========================================================================= */
-    .st-key-active_nav_section div[role="radiogroup"] {{
-        display: flex !important;
-        flex-direction: row !important;
-        flex-wrap: nowrap !important;
-        gap: 8px !important;
-        width: 100% !important;
-        background: {card_bg};
-        padding: 6px;
-        border-radius: 12px;
-        border: 1px solid {card_border};
-        box-sizing: border-box;
-    }}
-    .st-key-active_nav_section div[role="radiogroup"] > label {{
-        flex: 1 1 0% !important;
-        background: {nav_bg} !important;
+    .st-key-nav_dropdown_shell {{
+        background: {card_bg} !important;
+        backdrop-filter: blur(14px) !important;
+        -webkit-backdrop-filter: blur(14px) !important;
         border: 1px solid {card_border} !important;
-        border-radius: 8px !important;
-        padding: 9px 8px !important;
-        margin: 0 !important;
-        cursor: pointer !important;
-        display: flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-        transition: all 0.15s ease !important;
-        min-height: 40px !important;
-        box-sizing: border-box !important;
+        border-radius: 12px !important;
+        padding: 8px 12px !important;
+        margin: 8px 0 12px 0 !important;
+        box-shadow: {card_shadow} !important;
     }}
-    /* Hide the default circular radio dot inside the main section navigator */
-    .st-key-active_nav_section div[role="radiogroup"] > label > div:first-child,
-    .st-key-active_nav_section div[data-baseweb="radio"] > div:first-child {{
-        display: none !important;
-    }}
-    .st-key-active_nav_section div[role="radiogroup"] > label p {{
+    .st-key-active_nav_section div[data-baseweb="select"] > div {{
+        background: {nav_bg} !important;
+        border: 1px solid {'rgba(37, 99, 235, 0.40)' if is_light_theme else 'rgba(56, 189, 248, 0.35)'} !important;
+        border-radius: 9px !important;
         font-weight: 700 !important;
-        font-size: 0.9rem !important;
-        color: {text_color} !important;
-        margin: 0 !important;
-        white-space: nowrap !important;
+        min-height: 40px !important;
     }}
-    .st-key-active_nav_section div[role="radiogroup"] > label:has(input:checked) {{
-        background: {nav_active_bg} !important;
-        border-color: {nav_active_bg} !important;
-        box-shadow: 0 3px 10px rgba(37, 99, 235, 0.35) !important;
-    }}
-    .st-key-active_nav_section div[role="radiogroup"] > label:has(input:checked) p {{
-        color: {nav_active_txt} !important;
+    div[data-testid="stVerticalBlockBorderWrapper"] {{
+        background: {card_bg} !important;
+        backdrop-filter: blur(12px) !important;
+        -webkit-backdrop-filter: blur(12px) !important;
+        border-color: {card_border} !important;
+        border-radius: 12px !important;
+        box-shadow: {card_shadow} !important;
     }}
 
-    /* High-contrast Secondary & Primary Buttons across Desktop & Mobile */
+    /* Unified Theme-Synced Secondary & Primary Buttons across ALL button types (Main, Sidebar, Download, Form, Uploader) */
     .stButton > button[kind="secondary"],
-    .stButton > button:not([kind="primary"]) {{
+    .stButton > button:not([kind="primary"]),
+    .stDownloadButton > button,
+    div[data-testid="stFileUploader"] button,
+    button[data-testid="stBaseButton-secondary"],
+    button[data-testid="stBaseButton-secondaryFormSubmit"],
+    section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"],
+    section[data-testid="stSidebar"] .stButton > button:not([kind="primary"]) {{
+        background: {nav_bg} !important;
         background-color: {nav_bg} !important;
         color: {text_color} !important;
-        border: 1px solid {card_border} !important;
+        border: 1px solid {btn_border} !important;
         font-weight: 700 !important;
-        border-radius: 8px !important;
+        border-radius: 9px !important;
+        box-shadow: {'0 2px 8px rgba(15,23,42,0.06)' if is_light_theme else '0 3px 10px rgba(0,0,0,0.32)'} !important;
+        transition: all 0.16s ease !important;
     }}
     .stButton > button[kind="secondary"] p,
-    .stButton > button:not([kind="primary"]) p {{
+    .stButton > button[kind="secondary"] span,
+    .stButton > button:not([kind="primary"]) p,
+    .stButton > button:not([kind="primary"]) span,
+    .stDownloadButton > button p,
+    .stDownloadButton > button span,
+    div[data-testid="stFileUploader"] button p,
+    div[data-testid="stFileUploader"] button span,
+    button[data-testid="stBaseButton-secondary"] p,
+    button[data-testid="stBaseButton-secondary"] span,
+    button[data-testid="stBaseButton-secondary"] svg,
+    section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] p,
+    section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"] span {{
         color: {text_color} !important;
+        fill: {text_color} !important;
         font-weight: 700 !important;
     }}
     .stButton > button[kind="secondary"]:hover,
-    .stButton > button:not([kind="primary"]):hover {{
-        border-color: #3b82f6 !important;
-        background-color: {banner_bg} !important;
+    .stButton > button:not([kind="primary"]):hover,
+    .stDownloadButton > button:hover,
+    div[data-testid="stFileUploader"] button:hover,
+    button[data-testid="stBaseButton-secondary"]:hover,
+    section[data-testid="stSidebar"] button[data-testid="stBaseButton-secondary"]:hover {{
+        border-color: #2563eb !important;
+        background: {btn_hover_bg} !important;
+        background-color: {btn_hover_bg} !important;
+        color: {text_color} !important;
+        transform: translateY(-1px);
     }}
-    .stButton > button[kind="primary"] {{
+    .stButton > button[kind="secondary"]:active,
+    .stButton > button[kind="secondary"]:focus,
+    button[data-testid="stBaseButton-secondary"]:active,
+    button[data-testid="stBaseButton-secondary"]:focus {{
+        border-color: #2563eb !important;
+        background: {btn_hover_bg} !important;
+        color: {text_color} !important;
+    }}
+    .stButton > button[kind="primary"],
+    .stFormSubmitButton > button,
+    button[data-testid="stBaseButton-primary"],
+    button[data-testid="stBaseButton-primaryFormSubmit"],
+    section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] {{
+        background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%) !important;
         background-color: #2563eb !important;
         color: #ffffff !important;
-        border: 1px solid #3b82f6 !important;
+        border: 1px solid #60a5fa !important;
         font-weight: 700 !important;
-        border-radius: 8px !important;
+        border-radius: 9px !important;
+        box-shadow: 0 4px 14px rgba(37, 99, 235, 0.36) !important;
+        transition: all 0.16s ease !important;
     }}
-    .stButton > button[kind="primary"] p {{
+    .stButton > button[kind="primary"] p,
+    .stButton > button[kind="primary"] span,
+    .stButton > button[kind="primary"] svg,
+    .stFormSubmitButton > button p,
+    .stFormSubmitButton > button span,
+    button[data-testid="stBaseButton-primary"] p,
+    button[data-testid="stBaseButton-primary"] span,
+    button[data-testid="stBaseButton-primary"] svg,
+    section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] p,
+    section[data-testid="stSidebar"] button[data-testid="stBaseButton-primary"] span {{
         color: #ffffff !important;
+        fill: #ffffff !important;
         font-weight: 700 !important;
+    }}
+    .stButton > button[kind="primary"]:hover,
+    .stFormSubmitButton > button:hover,
+    button[data-testid="stBaseButton-primary"]:hover {{
+        background: linear-gradient(135deg, #1d4ed8 0%, #1e40af 100%) !important;
+        border-color: #93c5fd !important;
+        transform: translateY(-1px);
+        box-shadow: 0 6px 18px rgba(37, 99, 235, 0.48) !important;
+    }}
+    .stButton > button:disabled,
+    button[data-testid="stBaseButton-secondary"]:disabled {{
+        opacity: 0.55 !important;
+        background: {banner_bg} !important;
+        color: {subtext_color} !important;
+        border-color: {card_border} !important;
     }}
 
     /* Pro Terminal Cards & Badges */
     .pro-card {{
         background: {card_bg};
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
         border: 1px solid {card_border};
-        border-radius: 10px;
-        padding: 10px 14px;
+        border-radius: 12px;
+        padding: 11px 15px;
         box-sizing: border-box;
         width: 100%;
+        box-shadow: {card_shadow};
     }}
     .badge-live {{
-        background-color: {'#dcfce7' if is_light_theme else 'rgba(16,185,129,0.15)'};
+        background-color: {'rgba(220,252,231,0.92)' if is_light_theme else 'rgba(16,185,129,0.18)'};
         color: {'#15803d' if is_light_theme else '#34d399'};
-        border: 1px solid {'#86efac' if is_light_theme else 'rgba(16,185,129,0.35)'};
+        border: 1px solid {'#86efac' if is_light_theme else 'rgba(16,185,129,0.40)'};
         font-weight: 700;
-        padding: 2px 8px;
+        padding: 2px 9px;
         border-radius: 12px;
         font-size: 0.72rem;
         display: inline-flex;
         align-items: center;
-        gap: 4px;
+        gap: 5px;
     }}
     .badge-funding-pos {{
-        background-color: {'#ecfdf5' if is_light_theme else 'rgba(16,185,129,0.12)'};
+        background-color: {'rgba(236,253,245,0.92)' if is_light_theme else 'rgba(16,185,129,0.14)'};
         color: {'#059669' if is_light_theme else '#34d399'};
         font-weight: 600;
-        padding: 2px 6px;
+        padding: 2px 7px;
         border-radius: 6px;
         font-size: 0.72rem;
     }}
     .badge-funding-neg {{
-        background-color: {'#fff1f2' if is_light_theme else 'rgba(244,63,94,0.15)'};
+        background-color: {'rgba(255,241,242,0.92)' if is_light_theme else 'rgba(244,63,94,0.16)'};
         color: {'#e11d48' if is_light_theme else '#fb7185'};
         font-weight: 600;
-        padding: 2px 6px;
+        padding: 2px 7px;
         border-radius: 6px;
         font-size: 0.72rem;
     }}
     .badge-buy {{
-        background-color: {'#dcfce7' if is_light_theme else 'rgba(16,185,129,0.18)'};
+        background-color: {'rgba(220,252,231,0.94)' if is_light_theme else 'rgba(16,185,129,0.20)'};
         color: {'#16a34a' if is_light_theme else '#34d399'};
         border: 1px solid {'#86efac' if is_light_theme else '#059669'};
         font-weight: 700;
@@ -1353,7 +1759,7 @@ st.html(f"""
         font-size: 0.82rem;
     }}
     .badge-sell {{
-        background-color: {'#fee2e2' if is_light_theme else 'rgba(239,68,68,0.18)'};
+        background-color: {'rgba(254,226,226,0.94)' if is_light_theme else 'rgba(239,68,68,0.20)'};
         color: {'#dc2626' if is_light_theme else '#f87171'};
         border: 1px solid {'#fca5a5' if is_light_theme else '#dc2626'};
         font-weight: 700;
@@ -1371,18 +1777,24 @@ st.html(f"""
     }}
     .mover-pill {{
         background: {card_bg};
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
         border: 1px solid {card_border};
-        border-radius: 8px;
-        padding: 8px 10px;
+        border-radius: 10px;
+        padding: 9px 11px;
         display: flex;
         flex-direction: column;
         justify-content: space-between;
+        box-shadow: {card_shadow};
     }}
     div[data-testid="stMetric"] {{
         background: {card_bg};
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
         border: 1px solid {card_border};
-        border-radius: 8px;
-        padding: 8px 10px !important;
+        border-radius: 10px;
+        padding: 9px 11px !important;
+        box-shadow: {card_shadow};
     }}
     div[data-testid="stMetricLabel"],
     div[data-testid="stMetricLabel"] > div,
@@ -1401,33 +1813,7 @@ st.html(f"""
         color: {text_color} !important;
     }}
 
-    /* High-contrast text for all Radio Buttons (Nav, Timeframes 1m/5m/15m/1h/4h/1d, Tickets) */
-    div[role="radiogroup"] label,
-    div[role="radiogroup"] label p,
-    div[role="radiogroup"] label span,
-    div[data-baseweb="radio"] div,
-    div[data-baseweb="radio"] p,
-    div[data-baseweb="radio"] span {{
-        color: {text_color} !important;
-        font-weight: 700 !important;
-    }}
-    div[role="radiogroup"] > label {{
-        background: {nav_bg} !important;
-        border: 1px solid {card_border} !important;
-        border-radius: 8px !important;
-        padding: 5px 10px !important;
-        margin-right: 4px !important;
-    }}
-    div[role="radiogroup"] > label:has(input:checked) {{
-        background: {nav_active_bg} !important;
-        border-color: #3b82f6 !important;
-    }}
-    div[role="radiogroup"] > label:has(input:checked) p,
-    div[role="radiogroup"] > label:has(input:checked) span {{
-        color: #ffffff !important;
-    }}
-
-    /* High-contrast text for all Widget Labels, Markdown, Captions, Expanders, Selectboxes & Inputs */
+    /* High-contrast text for Widget Labels, Markdown, Captions, Expanders, Selectboxes & Inputs */
     div[data-testid="stWidgetLabel"] p,
     div[data-testid="stWidgetLabel"] label,
     div[data-testid="stMarkdownContainer"] p,
@@ -1457,85 +1843,238 @@ st.html(f"""
     div[data-testid="stExpander"],
     div[data-testid="stExpander"] details,
     div[data-testid="stExpander"] summary {{
-        background-color: {card_bg} !important;
+        background: {card_bg} !important;
+        backdrop-filter: blur(12px) !important;
+        -webkit-backdrop-filter: blur(12px) !important;
         color: {text_color} !important;
         border-color: {card_border} !important;
-        border-radius: 8px !important;
+        border-radius: 10px !important;
     }}
-    div[data-testid="stAlert"] {{
+    div[data-testid="stAlert"],
+    div[data-testid="stAlertContainer"],
+    div[data-testid="stAlert"] > div {{
+        background: {banner_bg} !important;
         background-color: {banner_bg} !important;
+        backdrop-filter: blur(12px) !important;
+        -webkit-backdrop-filter: blur(12px) !important;
         color: {text_color} !important;
         border: 1px solid {card_border} !important;
+        border-radius: 10px !important;
     }}
+    div[data-testid="stAlert"] > div {{
+        border: none !important;
+    }}
+    div[data-testid="stBottom"],
+    div[data-testid="stBottom"] > div,
+    div[data-testid="stBottomBlockContainer"] {{
+        background: transparent !important;
+        background-color: transparent !important;
+    }}
+    div[data-testid="stChatInput"],
+    div[data-testid="stChatInput"] > div,
+    div[data-testid="stChatInput"] textarea {{
+        background: {card_bg_solid if is_light_theme else nav_bg} !important;
+        background-color: {card_bg_solid if is_light_theme else nav_bg} !important;
+        color: {text_color} !important;
+        -webkit-text-fill-color: {text_color} !important;
+        border-color: {card_border} !important;
+    }}
+    div[data-testid="stChatInput"] textarea::placeholder {{
+        color: {subtext_color} !important;
+        -webkit-text-fill-color: {subtext_color} !important;
+        opacity: 0.85 !important;
+    }}
+    div[data-testid="stChatInput"] button {{
+        background: transparent !important;
+        color: {text_color} !important;
+    }}
+    div[data-testid="stChatInput"] button svg {{
+        fill: {text_color} !important;
+        color: {text_color} !important;
+    }}
+    div[data-testid="stSelectbox"] div[data-baseweb="select"] > div,
+    div[data-testid="stMultiSelect"] div[data-baseweb="select"] > div,
+    section[data-testid="stSidebar"] div[data-baseweb="select"] > div,
     div[data-baseweb="select"] > div,
+    div[data-testid="stSelectbox"] div[role="group"],
+    div[data-testid="stMultiSelect"] div[role="group"],
+    .react-aria-ComboBox div[role="group"],
     div[data-baseweb="input"],
     div[data-baseweb="base-input"],
     div[data-testid="stNumberInputContainer"],
+    div[data-testid="stTextInputRootElement"],
     button[data-testid="stNumberInputStepDown"],
     button[data-testid="stNumberInputStepUp"] {{
-        background-color: {nav_bg} !important;
+        background: {card_bg_solid if is_light_theme else nav_bg} !important;
+        background-color: {card_bg_solid if is_light_theme else nav_bg} !important;
         color: {text_color} !important;
-        border-color: {card_border} !important;
+        border: 1px solid {card_border} !important;
+        border-radius: 8px !important;
+    }}
+    div[data-baseweb="select"] > div > div,
+    div[data-testid="stSelectbox"] div[role="group"] > div,
+    div[data-testid="stMultiSelect"] div[role="group"] > div {{
+        background: transparent !important;
+        background-color: transparent !important;
+        color: {text_color} !important;
     }}
     div[data-baseweb="select"] span,
-    div[data-baseweb="select"] div,
+    div[data-baseweb="select"] input,
+    div[data-baseweb="select"] svg,
+    div[data-testid="stSelectbox"] div[role="group"] input,
+    div[data-testid="stSelectbox"] div[role="group"] span,
+    div[data-testid="stSelectbox"] div[role="group"] button,
+    div[data-testid="stSelectbox"] div[role="group"] svg,
+    div[data-testid="stMultiSelect"] div[role="group"] input,
+    div[data-testid="stMultiSelect"] div[role="group"] button,
+    div[data-testid="stMultiSelect"] div[role="group"] svg,
+    .react-aria-ComboBox input,
+    .react-aria-ComboBox svg,
     div[data-baseweb="input"] input,
     div[data-baseweb="base-input"] input,
+    div[data-testid="stNumberInput"] input,
+    div[data-testid="stTextInput"] input,
+    textarea,
     button[data-testid="stNumberInputStepDown"] svg,
     button[data-testid="stNumberInputStepUp"] svg {{
         background-color: transparent !important;
         color: {text_color} !important;
         fill: {text_color} !important;
         -webkit-text-fill-color: {text_color} !important;
+        caret-color: {text_color} !important;
+    }}
+    span[data-baseweb="tag"],
+    div[data-testid="stMultiSelect"] span[data-tag],
+    div[data-testid="stMultiSelect"] span[role="button"],
+    div[data-testid="stMultiSelect"] [data-testid="stMultiSelectTag"] {{
+        background-color: #2563eb !important;
+        color: #ffffff !important;
+    }}
+    span[data-baseweb="tag"] span,
+    span[data-baseweb="tag"] svg,
+    div[data-testid="stMultiSelect"] span[data-tag],
+    div[data-testid="stMultiSelect"] span[data-tag] span,
+    div[data-testid="stMultiSelect"] span[data-tag] button,
+    div[data-testid="stMultiSelect"] span[data-tag] svg,
+    section[data-testid="stSidebar"] div[data-testid="stMultiSelect"] span[data-tag] span,
+    section[data-testid="stSidebar"] div[data-testid="stMultiSelect"] span[data-tag] svg,
+    div[data-testid="stMultiSelect"] [data-testid="stMultiSelectTag"] span,
+    div[data-testid="stMultiSelect"] [data-testid="stMultiSelectTag"] svg {{
+        color: #ffffff !important;
+        fill: #ffffff !important;
+        -webkit-text-fill-color: #ffffff !important;
+    }}
+    div[data-baseweb="input"] input::placeholder,
+    div[data-testid="stTextInput"] input::placeholder {{
+        color: {subtext_color} !important;
+        -webkit-text-fill-color: {subtext_color} !important;
+        opacity: 0.85 !important;
     }}
     div[data-baseweb="popover"] div,
+    div[data-testid="stSelectboxVirtualDropdown"],
+    div[role="listbox"],
     ul[role="listbox"],
+    div[role="option"],
     li[role="option"] {{
-        background-color: {card_bg} !important;
+        background-color: {card_bg_solid} !important;
         color: {text_color} !important;
     }}
+    div[role="option"]:hover,
+    div[role="option"][data-focused="true"],
     li[role="option"]:hover {{
-        background-color: {banner_bg} !important;
+        background-color: {'#e2e8f0' if is_light_theme else '#1e293b'} !important;
     }}
+    /* Crisp Light Theme overrides for Metric Delta Pills, Toggles (BaseWeb + React Aria), Sliders & Tabs */
+    {'''
+    div[data-testid="stMetricDelta"] {
+        background-color: rgba(241, 245, 249, 0.95) !important;
+        border: 1px solid #cbd5e1 !important;
+        border-radius: 999px !important;
+        padding: 1px 8px !important;
+        width: fit-content !important;
+    }
+    div[data-testid="stMetricDelta"] > div,
+    div[data-testid="stMetricDelta"] span,
+    div[data-testid="stMetricDelta"] p {
+        color: #0f172a !important;
+        font-weight: 700 !important;
+    }
+    div[data-testid="stMetricDelta"] svg {
+        fill: #0f766e !important;
+    }
+    div[data-testid="stCheckbox"] label > div:first-of-type,
+    section[data-testid="stSidebar"] div[data-testid="stCheckbox"] label > div:first-of-type,
+    label[data-baseweb="checkbox"] > div:first-of-type {
+        background: #94a3b8 !important;
+        background-color: #94a3b8 !important;
+        border: 1px solid #64748b !important;
+    }
+    div[data-testid="stCheckbox"] label[data-selected="true"] > div:first-of-type,
+    div[data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type,
+    section[data-testid="stSidebar"] div[data-testid="stCheckbox"] label[data-selected="true"] > div:first-of-type,
+    section[data-testid="stSidebar"] div[data-testid="stCheckbox"] label:has(input:checked) > div:first-of-type,
+    label[data-baseweb="checkbox"]:has(input:checked) > div:first-of-type {
+        background: #2563eb !important;
+        background-color: #2563eb !important;
+        border-color: #1d4ed8 !important;
+    }
+    div[data-testid="stCheckbox"] label > div:first-of-type > div,
+    section[data-testid="stSidebar"] div[data-testid="stCheckbox"] label > div:first-of-type > div,
+    label[data-baseweb="checkbox"] > div:first-of-type > div {
+        background: #ffffff !important;
+        background-color: #ffffff !important;
+        box-shadow: 0 1px 3px rgba(15,23,42,0.40) !important;
+    }
+    div[data-testid="stTabs"] button p {
+        color: #334155 !important;
+        font-weight: 700 !important;
+    }
+    div[data-testid="stTabs"] button[aria-selected="true"] p {
+        color: #2563eb !important;
+    }
+    ''' if is_light_theme else ''}
 
-    /* Pro Terminal Native HTML Tables (Dark & Crisp Light Mode, Zero Row Clipping) */
+    /* Pro Terminal Native HTML Tables (Frosted Glass Dark & Crisp Light Mode) */
     .pro-table-wrap {{
         width: 100%;
         overflow-x: auto;
         background: {card_bg};
+        backdrop-filter: blur(12px);
+        -webkit-backdrop-filter: blur(12px);
         border: 1px solid {card_border};
-        border-radius: 10px;
+        border-radius: 12px;
         margin-top: 6px;
         margin-bottom: 12px;
+        box-shadow: {card_shadow};
     }}
     table.pro-table {{
         width: 100%;
         border-collapse: collapse;
-        font-size: 0.84rem;
+        font-size: 0.81rem;
         color: {text_color};
-        background: {card_bg};
+        background: transparent;
     }}
     table.pro-table thead th {{
         background: {banner_bg};
         color: {subtext_color};
         font-weight: 700;
         text-align: left;
-        padding: 9px 12px;
+        padding: 9px 9px;
         border-bottom: 1px solid {card_border};
         white-space: nowrap;
-        font-size: 0.78rem;
+        font-size: 0.75rem;
         text-transform: uppercase;
-        letter-spacing: 0.02em;
+        letter-spacing: 0.025em;
     }}
     table.pro-table tbody td {{
-        padding: 8px 12px;
+        padding: 8px 9px;
         border-bottom: 1px solid {card_border};
         color: {text_color};
         white-space: nowrap;
         font-weight: 600;
     }}
     table.pro-table tbody tr:hover td {{
-        background: {nav_bg};
+        background: {'rgba(37,99,235,0.06)' if is_light_theme else 'rgba(56,189,248,0.08)'};
     }}
     table.pro-table tfoot td {{
         background: {banner_bg};
@@ -1549,37 +2088,10 @@ st.html(f"""
 
     /* =========================================================================
        MOBILE & IPHONE AIR RESPONSIVE RULES (<= 768px)
-       - Vertical Section Selector on iPhone/Mobile
-       - 3-per-row Quick-Tap Asset Switcher Buttons
        ========================================================================= */
     @media only screen and (max-width: 768px) {{
         .block-container {{
-            padding: 0.8rem 0.55rem 2rem 0.55rem !important;
-        }}
-        /* Vertical section selection on Mobile & iPhone */
-        .st-key-active_nav_section div[role="radiogroup"] {{
-            flex-direction: column !important;
-            gap: 6px !important;
-            padding: 8px !important;
-        }}
-        .st-key-active_nav_section div[role="radiogroup"] > label {{
-            width: 100% !important;
-            flex: 1 1 100% !important;
-            justify-content: flex-start !important;
-            padding: 11px 14px !important;
-            min-height: 44px !important;
-        }}
-        .st-key-active_nav_section div[role="radiogroup"] > label p {{
-            font-size: 0.95rem !important;
-            width: 100% !important;
-            display: flex !important;
-            justify-content: space-between !important;
-            align-items: center !important;
-        }}
-        .st-key-active_nav_section div[role="radiogroup"] > label p::after {{
-            content: "›";
-            font-size: 1.2rem;
-            opacity: 0.75;
+            padding: 3.6rem 0.55rem 2rem 0.55rem !important;
         }}
         /* Keep Quick-Switch Asset buttons in a compact 3-column grid on iPhone */
         .st-key-quick_asset_bar div[data-testid="stHorizontalBlock"] {{
@@ -1629,8 +2141,20 @@ st.html(f"""
 </style>
 """)
 
+if not st.session_state.get("_main_fav_synced"):
+    st.session_state["_main_fav_synced"] = True
+    try:
+        import streamlit.components.v1 as _st_comp_fav2
+        _st_comp_fav2.html(
+            """<script>(function(){try{const d=window.parent.document;const url=window.parent.location.origin+'/app/static/favicon_bull_bear.png?v=bb2';d.querySelectorAll("link[rel*='icon']").forEach(el=>el.remove());['icon','shortcut icon','apple-touch-icon'].forEach(rel=>{const l=d.createElement('link');l.rel=rel;l.type='image/png';l.href=url;d.head.appendChild(l);});}catch(e){}})();</script>""",
+            height=0,
+            width=0,
+        )
+    except Exception:
+        pass
+
 # ==============================================================================
-# 1. PROMINENT ASSET SWITCHER + LIVE PRICE & MATCHED PNL HEADER
+# 1. UNIFIED TOP BAR: SECTION DROPDOWN (LEFT) + TOTAL PNL (UPPER-RIGHT) + THEME
 # ==============================================================================
 # Ensure dropdown widget state is always synced with st.session_state.selected_pair
 if st.session_state.get("pair_selector_widget") != st.session_state.selected_pair:
@@ -1647,146 +2171,6 @@ for _sp in list(_slot_info.get("active_pairs") or []) + ([_slot_info.get("active
     if _sp in GLOBAL_FUTURES_PAIRS and _sp not in _active_pos_pairs:
         _active_pos_pairs.append(_sp)
 
-# Top Quick-Switch Asset Bar (Always visible on iPhone Air & Desktop!)
-with st.container(key="quick_asset_bar"):
-    sw_col_drop, sw_col_btns = st.columns([1.2, 2.2])
-    with sw_col_drop:
-        st.selectbox(
-            "🪙 Switch Crypto Asset (All 25+ Futures)",
-            GLOBAL_FUTURES_PAIRS,
-            format_func=lambda p: f"🪙 {clean_sym(p)} / USDT  ({'🟢 OPEN TRADE' if p in _active_pos_pairs else p})",
-            key="pair_selector_widget",
-            on_change=_on_pair_dropdown_change,
-        )
-    with sw_col_btns:
-        st.markdown(
-            f"<div style='font-size:0.78rem; font-weight:700; color:{subtext_color}; margin-bottom:4px;'>"
-            f"⚡ 1-TAP SWITCH ASSET (Active: <b style='color:#3b82f6;'>{asset_name}/USDT</b>)</div>",
-            unsafe_allow_html=True,
-        )
-        # Build 6 quick-switch asset buttons: prioritize any active trade coin + current coin + top favorites
-        quick_coins = []
-        for ap in _active_pos_pairs:
-            if ap not in quick_coins:
-                quick_coins.append(ap)
-        for fp in ["B-ETH_USDT", "B-BTC_USDT", "B-SOL_USDT", "B-INJ_USDT", "B-DOGE_USDT", "B-XRP_USDT"]:
-            if fp not in quick_coins and len(quick_coins) < 6:
-                quick_coins.append(fp)
-        if selected_pair not in quick_coins:
-            quick_coins[-1] = selected_pair
-
-        q_cols = st.columns(len(quick_coins))
-        for idx_qc, qc_pair in enumerate(quick_coins):
-            qc_sym = clean_sym(qc_pair)
-            is_cur = (qc_pair == selected_pair)
-            is_open_tr = (qc_pair in _active_pos_pairs)
-            btn_prefix = "🟢 " if is_open_tr else ("✅ " if is_cur else "")
-            q_cols[idx_qc].button(
-                f"{btn_prefix}{qc_sym}",
-                key=f"top_qswitch_{qc_pair}",
-                on_click=_switch_pair_and_nav,
-                args=(qc_pair, None, None),
-                type="primary" if is_cur else "secondary",
-                use_container_width=True,
-            )
-
-# Single Unified Live Header Fragment (Live Price + Selected Asset PnL side-by-side)
-@st.fragment(run_every="30s")
-def render_unified_live_header(pair: str):
-    sym = clean_sym(pair)
-    tick = get_cached_ticker(pair)
-    fund = get_cached_funding(pair)
-    lp = float(tick.get("last_price", 0.0))
-    chg = float(tick.get("change_24h", 0.0))
-    chg_col = "#10b981" if chg >= 0 else "#ef4444"
-    chg_sgn = "+" if chg >= 0 else ""
-    fund_badge_class = "badge-funding-pos" if fund["is_positive"] else "badge-funding-neg"
-
-    live_positions = get_cached_positions() or []
-    matching_live = next((p for p in live_positions if p["pair"] == pair), None)
-    other_live = [p for p in live_positions if p["pair"] != pair]
-
-    h_price_col, h_pnl_col = st.columns(2)
-    with h_price_col:
-        st.html(f"""
-            <div class="pro-card">
-                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                    <span class="badge-live">● {sym}/USDT LIVE PRICE</span>
-                    <span class="{fund_badge_class}">Fund: {fund['funding_rate_str']} ({fund['countdown']})</span>
-                </div>
-                <div style="margin-top:4px; display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
-                    <span style="font-size:1.35rem; font-weight:800; color:{text_color};">{fmt_px(lp)}</span>
-                    <span style="font-size:0.88rem; font-weight:700; color:{chg_col};">{chg_sgn}{chg:.2f}% (24h)</span>
-                </div>
-            </div>
-        """)
-
-    with h_pnl_col:
-        active_card_pos = matching_live or (other_live[0] if other_live else None)
-        if active_card_pos:
-            card_sym = clean_sym(active_card_pos["pair"])
-            pnl_inr = float(active_card_pos["pnl_inr"])
-            roe_pct = float(active_card_pos["roe_pct"])
-            entry_p = float(active_card_pos["entry_price"])
-            dir_str = active_card_pos["direction"]
-            pnl_col = "#10b981" if pnl_inr >= 0 else "#ef4444"
-            pnl_sgn = "+" if pnl_inr >= 0 else ""
-            extra_count_str = f" (+{len(live_positions)-1} more)" if len(live_positions) > 1 else ""
-            st.html(f"""
-                <div class="pro-card" style="border-color:{pnl_col};">
-                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                        <span style="font-weight:700; color:{pnl_col}; font-size:0.76rem;">● {card_sym} ACTIVE TRADE ({dir_str} {active_card_pos['leverage']}x){extra_count_str}</span>
-                        <span style="font-size:0.74rem; color:{subtext_color};">Entry: {fmt_px(entry_p)}</span>
-                    </div>
-                    <div style="margin-top:4px; display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
-                        <span style="font-size:1.35rem; font-weight:800; color:{pnl_col};">{pnl_sgn}₹{pnl_inr:,.2f}</span>
-                        <span style="font-size:0.88rem; font-weight:700; color:{pnl_col};">({pnl_sgn}{roe_pct:.2f}% ROE)</span>
-                    </div>
-                </div>
-            """)
-        else:
-            pos = st.session_state.active_position
-            if pos and pos.get("pair") == pair and lp > 0 and pos.get("status") in ("LIVE_FILLED", "PAPER_FILLED"):
-                entry_p = float(pos.get("entry", 0.0))
-                qty = float(pos.get("crypto_qty", 0.0))
-                pos_dir = pos.get("direction") or pos.get("signal", "BUY")
-                is_buy = str(pos_dir).upper() in ["BUY", "LONG"]
-                u_inr = float(pos.get("usd_inr", 85.0))
-                m_inr = float(pos.get("margin_inr", 100000))
-                price_diff = (lp - entry_p) if is_buy else (entry_p - lp)
-                pnl_usd = price_diff * qty
-                pnl_inr = pnl_usd * u_inr
-                roe_pct = (pnl_usd / (m_inr / u_inr)) * 100.0 if m_inr > 0 else 0.0
-                pnl_col = "#10b981" if pnl_inr >= 0 else "#ef4444"
-                pnl_sgn = "+" if pnl_inr >= 0 else ""
-                st.html(f"""
-                    <div class="pro-card" style="border-color:{pnl_col};">
-                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                            <span style="font-weight:700; color:{pnl_col}; font-size:0.76rem;">● {sym} PAPER ({pos_dir})</span>
-                            <span style="font-size:0.74rem; color:{subtext_color};">Entry: {fmt_px(entry_p)}</span>
-                        </div>
-                        <div style="margin-top:4px; display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
-                            <span style="font-size:1.35rem; font-weight:800; color:{pnl_col};">{pnl_sgn}₹{pnl_inr:,.2f}</span>
-                            <span style="font-size:0.88rem; font-weight:700; color:{pnl_col};">({pnl_sgn}{roe_pct:.2f}% ROE)</span>
-                        </div>
-                    </div>
-                """)
-            else:
-                other_note = f"Wallet: ₹{wallet_data['total_inr']:,.2f} • AutoTrade: {'ON 🚀' if autotrade_on else 'OFF'}"
-                st.html(f"""
-                    <div class="pro-card">
-                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:4px;">
-                            <span style="font-weight:700; color:{subtext_color}; font-size:0.76rem;">● {sym}/USDT POSITION</span>
-                            <span style="font-size:0.74rem; color:{subtext_color};">{other_note}</span>
-                        </div>
-                        <div style="margin-top:4px; display:flex; align-items:baseline; gap:8px; flex-wrap:wrap;">
-                            <span style="font-size:1.25rem; font-weight:800; color:{subtext_color};">FLAT (No {sym} Position)</span>
-                        </div>
-                    </div>
-                """)
-
-render_unified_live_header(selected_pair)
-
 if not wallet_data.get("is_live_api"):
     coindcx_engine._trigger_bg_wallet_refresh()
     coindcx_engine._trigger_bg_positions_refresh()
@@ -1794,19 +2178,137 @@ if not wallet_data.get("is_live_api"):
 ticker = get_cached_ticker(selected_pair)
 live_price = float(ticker.get("last_price", 0.0))
 
-# ==============================================================================
-# 2. RESPONSIVE SECTION SELECTOR (VERTICAL ON MOBILE/IPHONE, HORIZONTAL ON DESKTOP)
-# ==============================================================================
+
+def _toggle_ui_theme():
+    cur_t = str(st.session_state.get("sidebar_chart_theme_select", "Dark Pro Terminal"))
+    st.session_state["sidebar_chart_theme_select"] = (
+        "Dark Pro Terminal" if "Light" in cur_t else "Crisp Light Theme"
+    )
+
+
 if st.session_state.get("active_nav_section") not in NAV_SECTIONS:
     st.session_state.active_nav_section = "🧪 Backtest" if _is_experiment_env else NAV_SECTIONS[0]
 
-active_section = st.radio(
-    "Navigate Section",
-    NAV_SECTIONS,
-    horizontal=True,
-    label_visibility="collapsed",
-    key="active_nav_section",
-)
+_top_nav_col, _top_pnl_col, _top_theme_col = st.columns([1.55, 1.15, 0.34], vertical_alignment="center")
+with _top_nav_col:
+    with st.container(key="nav_dropdown_shell"):
+        _nav_ic_col, _nav_sel_col = st.columns([0.45, 5.55], vertical_alignment="center")
+        _cur_nav_key = st.session_state.get("active_nav_section", NAV_SECTIONS[0])
+        with _nav_ic_col:
+            st.html(
+                f'<div style="display:flex;align-items:center;justify-content:center;">'
+                f'{ui_icons.icon_3d(ui_icons.NAV_SECTION_ICON.get(_cur_nav_key, "signals"), size=30, margin_right=0)}'
+                f'</div>'
+            )
+        with _nav_sel_col:
+            active_section = st.selectbox(
+                "Navigate Section",
+                NAV_SECTIONS,
+                format_func=lambda s: ui_icons.NAV_SECTION_DISPLAY.get(s, s),
+                label_visibility="collapsed",
+                key="active_nav_section",
+            )
+
+
+@st.fragment(run_every="30s")
+def render_unified_live_pnl_header():
+    live_positions = get_cached_positions() or []
+    if live_positions:
+        total_pnl_inr = sum(float(p.get("pnl_inr", 0.0) or 0.0) for p in live_positions)
+        total_margin_inr = sum(float(p.get("locked_margin_inr", 0.0) or 0.0) for p in live_positions)
+        if len(live_positions) == 1:
+            p0 = live_positions[0]
+            roe_pct = float(p0.get("roe_pct", 0.0) or 0.0)
+            pos_tag = f"{clean_sym(p0['pair'])} {p0['direction']} {p0['leverage']}x"
+            right_meta = f"Entry: {fmt_px(float(p0['entry_price']))}"
+        else:
+            roe_pct = (total_pnl_inr / total_margin_inr * 100.0) if total_margin_inr > 0 else 0.0
+            syms_s = ", ".join(clean_sym(p["pair"]) for p in live_positions[:3])
+            pos_tag = f"{len(live_positions)} LIVE ({syms_s})"
+            right_meta = f"Margin: ₹{total_margin_inr:,.0f}"
+        pnl_col = "#10b981" if total_pnl_inr >= 0 else "#ef4444"
+        pnl_sgn = "+" if total_pnl_inr >= 0 else ""
+        orb_t = "bull" if total_pnl_inr >= 0 else "bear"
+        st.html(f"""
+            <div class="pro-card" style="border-color:{pnl_col};padding:8px 13px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span style="font-weight:700;color:{pnl_col};font-size:0.74rem;display:inline-flex;align-items:center;gap:5px;">
+                        {ui_icons.orb_3d(orb_t, size=8)} TOTAL PNL • {pos_tag}
+                    </span>
+                    <span style="font-size:0.72rem;color:{subtext_color};">{right_meta}</span>
+                </div>
+                <div style="margin-top:2px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+                    <span style="font-size:1.18rem;font-weight:800;color:{pnl_col};">{pnl_sgn}₹{total_pnl_inr:,.2f}</span>
+                    <span style="font-size:0.82rem;font-weight:700;color:{pnl_col};">({pnl_sgn}{roe_pct:.2f}% ROE)</span>
+                </div>
+            </div>
+        """)
+    else:
+        pos = st.session_state.active_position
+        if pos and pos.get("status") in ("LIVE_FILLED", "PAPER_FILLED"):
+            p_pair = pos.get("pair") or selected_pair
+            p_sym = clean_sym(p_pair)
+            p_lp = float((get_cached_ticker(p_pair) or {}).get("last_price", 0.0) or 0.0)
+            entry_p = float(pos.get("entry", 0.0) or 0.0)
+            qty = float(pos.get("crypto_qty", 0.0) or 0.0)
+            pos_dir = pos.get("direction") or pos.get("signal", "BUY")
+            is_buy = str(pos_dir).upper() in ("BUY", "LONG")
+            u_inr = float(pos.get("usd_inr", 85.0) or 85.0)
+            m_inr = float(pos.get("margin_inr", 100000) or 100000)
+            if p_lp > 0 and entry_p > 0:
+                price_diff = (p_lp - entry_p) if is_buy else (entry_p - p_lp)
+                pnl_usd = price_diff * qty
+                pnl_inr = pnl_usd * u_inr
+                roe_pct = (pnl_usd / (m_inr / u_inr)) * 100.0 if m_inr > 0 else 0.0
+            else:
+                pnl_inr, roe_pct = 0.0, 0.0
+            pnl_col = "#10b981" if pnl_inr >= 0 else "#ef4444"
+            pnl_sgn = "+" if pnl_inr >= 0 else ""
+            orb_t = "bull" if pnl_inr >= 0 else "bear"
+            st.html(f"""
+                <div class="pro-card" style="border-color:{pnl_col};padding:8px 13px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="font-weight:700;color:{pnl_col};font-size:0.74rem;display:inline-flex;align-items:center;gap:5px;">
+                            {ui_icons.orb_3d(orb_t, size=8)} TOTAL PNL • PAPER {p_sym} ({pos_dir})
+                        </span>
+                        <span style="font-size:0.72rem;color:{subtext_color};">Entry: {fmt_px(entry_p)}</span>
+                    </div>
+                    <div style="margin-top:2px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+                        <span style="font-size:1.18rem;font-weight:800;color:{pnl_col};">{pnl_sgn}₹{pnl_inr:,.2f}</span>
+                        <span style="font-size:0.82rem;font-weight:700;color:{pnl_col};">({pnl_sgn}{roe_pct:.2f}% ROE)</span>
+                    </div>
+                </div>
+            """)
+        else:
+            other_note = f"Wallet: ₹{wallet_data['total_inr']:,.2f} • AutoTrade: {'ON' if autotrade_on else 'OFF'}"
+            st.html(f"""
+                <div class="pro-card" style="padding:8px 13px;">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <span style="font-weight:700;color:{subtext_color};font-size:0.74rem;display:inline-flex;align-items:center;gap:5px;">
+                            {ui_icons.orb_3d('neutral', size=8)} TOTAL PNL
+                        </span>
+                        <span style="font-size:0.72rem;color:{subtext_color};">{other_note}</span>
+                    </div>
+                    <div style="margin-top:2px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
+                        <span style="font-size:1.12rem;font-weight:800;color:{text_color};">₹0.00</span>
+                        <span style="font-size:0.78rem;font-weight:600;color:{subtext_color};">(FLAT • No Open Position)</span>
+                    </div>
+                </div>
+            """)
+
+
+with _top_pnl_col:
+    render_unified_live_pnl_header()
+
+with _top_theme_col:
+    st.button(
+        "Dark" if is_light_theme else "Light",
+        icon=":material/dark_mode:" if is_light_theme else ":material/light_mode:",
+        key="btn_top_toggle_theme",
+        on_click=_toggle_ui_theme,
+        use_container_width=True,
+        help="Switch between Dark Pro Terminal and Crisp Light Theme",
+    )
 
 levels = get_cached_box_levels(selected_pair) if active_section in ("🎯 Execute", "📈 Chart & Levels") else None
 
@@ -1815,7 +2317,7 @@ levels = get_cached_box_levels(selected_pair) if active_section in ("🎯 Execut
 # ==============================================================================
 if active_section == "⚡ Signals":
     if not monitor_pairs or not monitor_strategy_ids:
-        st.info("Select at least one derivative and strategy in the sidebar settings.")
+        st.info("Select at least one derivative and strategy in the sidebar settings.", icon=":material/info:")
     else:
         hdr_s1, hdr_s2 = st.columns([3.2, 1.0])
         with hdr_s1:
@@ -1825,22 +2327,37 @@ if active_section == "⚡ Signals":
             _s_list = slot_now.get("active_pairs") or ([slot_now.get("active_pair")] if slot_now.get("active_pair") else [])
             _s_pairs = ", ".join(clean_sym(p) for p in _s_list if p)
             if slot_now.get("is_occupied"):
-                st.warning(
-                    f"🔒 **{_s_max}-Slot Wallet Full ({_s_cnt}/{_s_max} Active):** `{_s_pairs}` • "
-                    f"All {_s_max} concurrent trade {'slots are' if _s_max != 1 else 'slot is'} currently occupied."
+                st.html(
+                    ui_icons.banner_3d_html(
+                        "lock",
+                        f"{_s_max}-Slot Wallet Full ({_s_cnt}/{_s_max} Active): {_s_pairs}",
+                        f"All {_s_max} concurrent trade {'slots are' if _s_max != 1 else 'slot is'} currently occupied.",
+                        tone="warning",
+                        is_light=is_light_theme,
+                        compact=True,
+                    )
                 )
             elif _s_cnt > 0:
-                st.info(
-                    f"🟢 **Active Trades ({_s_cnt}/{_s_max} Slots):** `{_s_pairs}` • **{_s_max - _s_cnt} Slot(s) Available** • "
-                    f"Single-Trade Margin: **₹{margin_inr:,.2f}** (`{leverage}x`) • AutoTrade: **{'ON 🚀' if autotrade_on else 'OFF'}**"
+                st.html(
+                    ui_icons.banner_3d_html(
+                        "bull",
+                        f"Active Trades ({_s_cnt}/{_s_max} Slots): {_s_pairs} • {_s_max - _s_cnt} Slot(s) Available",
+                        f"Single-Trade Margin: ₹{margin_inr:,.2f} ({leverage}x) • AutoTrade: {'ON' if autotrade_on else 'OFF'}",
+                        tone="info",
+                        is_light=is_light_theme,
+                        compact=True,
+                    )
                 )
             else:
-                st.caption(
-                    f"🟢 **App Slots Free (0/{_s_max})** • Wallet: **₹{wallet_data['total_inr']:,.2f}** • Single-Trade Margin: **₹{margin_inr:,.2f}** (`{leverage}x`) • "
-                    f"AutoTrade: **{'ON 🚀' if autotrade_on else 'OFF'}**"
+                st.html(
+                    f'<div style="display:flex;align-items:center;gap:8px;font-size:0.84rem;color:{subtext_color};padding:6px 2px;">'
+                    f'{ui_icons.orb_3d("bull", size=10)}'
+                    f'<span><b style="color:{text_color};">App Slots Free (0/{_s_max})</b> • Wallet: <b style="color:{text_color};">₹{wallet_data["total_inr"]:,.2f}</b> • '
+                    f'Single-Trade Margin: <b style="color:{text_color};">₹{margin_inr:,.2f}</b> (<code>{leverage}x</code>) • '
+                    f'AutoTrade: <b style="color:{"#10b981" if autotrade_on else subtext_color};">{"ON" if autotrade_on else "OFF"}</b></span></div>'
                 )
         with hdr_s2:
-            if st.button("🔄 Scan Now", key="btn_force_rescan_signals", use_container_width=True):
+            if st.button("Scan Now", icon=":material/refresh:", key="btn_force_rescan_signals", use_container_width=True):
                 try:
                     if signal_monitor and hasattr(signal_monitor, "_LAST_SCAN_CACHE"):
                         signal_monitor._LAST_SCAN_CACHE["ts"] = 0.0
@@ -1851,7 +2368,13 @@ if active_section == "⚡ Signals":
                 get_cached_signals_scan.clear()
                 st.rerun()
 
-        st.caption(f"🧭 **Detected Market Trend:** {_live_regime_info.get('summary', '')}")
+        _reg_sum_clean = ui_icons.strip_emojis(_live_regime_info.get("summary", ""))
+        _reg_strip_tone = "bull" if "UPTREND" in _reg_sum_clean.upper() else ("bear" if "DOWNTREND" in _reg_sum_clean.upper() else "amber")
+        st.html(
+            f'<div style="display:flex;align-items:center;gap:8px;font-size:0.81rem;color:{subtext_color};margin:2px 0 10px 0;line-height:1.45;">'
+            f'{ui_icons.icon_3d("compass", size=20, margin_right=0)}'
+            f'<span><b style="color:{text_color};">Detected Market Trend:</b> {ui_icons.orb_3d(_reg_strip_tone, size=9)} {_reg_sum_clean}</span></div>'
+        )
 
         # Top 6 High-Volatility Movers Grid
         top_movers = get_cached_top_movers(tuple(monitor_pairs), top_n=min(6, len(monitor_pairs)))
@@ -1869,10 +2392,11 @@ if active_section == "⚡ Signals":
                 )
             st.html(f"<div class='movers-grid'>{''.join(cards_html)}</div>")
 
-        results = get_cached_signals_scan(
-            tuple(monitor_pairs), round(float(margin_inr), 0), int(leverage), round(float(usd_inr), 0),
-            tuple(monitor_strategy_ids), bool(monitor_on), bool(autotrade_on)
-        )
+        with st.spinner("Scanning live markets & signals..."):
+            results = get_cached_signals_scan(
+                tuple(monitor_pairs), round(float(margin_inr), 0), int(leverage), round(float(usd_inr), 0),
+                tuple(monitor_strategy_ids), bool(monitor_on), bool(autotrade_on)
+            )
         active_signals = [r for r in results if r.get("signal") and r["signal"].get("signal") not in (None, "NEUTRAL")]
 
         # If AutoTrade is ON and the 1-Slot is still free (e.g., scan came from 45s cache before AutoTrade ran),
@@ -1881,7 +2405,7 @@ if active_section == "⚡ Signals":
             _just_autotraded = next((r for r in results if r.get("autotraded")), None)
             if _just_autotraded:
                 st.session_state["last_autotrade_banner"] = (
-                    f"🚀 **AutoTrade Executed ({clean_sym(_just_autotraded['pair'])}):** {_just_autotraded.get('message', '')}"
+                    f"**AutoTrade Executed ({clean_sym(_just_autotraded['pair'])}):** {_just_autotraded.get('message', '')}"
                 )
                 get_cached_positions.clear()
                 get_cached_balance.clear()
@@ -1917,7 +2441,7 @@ if active_section == "⚡ Signals":
                 )
                 if _ok_now:
                     st.session_state["last_autotrade_banner"] = (
-                        f"🚀 **AutoTrade Executed ({clean_sym(_top_r['pair'])}):** {_msg_now}"
+                        f"**AutoTrade Executed ({clean_sym(_top_r['pair'])}):** {_msg_now}"
                     )
                     get_cached_signals_scan.clear()
                     get_cached_positions.clear()
@@ -1927,17 +2451,18 @@ if active_section == "⚡ Signals":
                     _top_r["autotrade_error"] = _msg_now
 
         if st.session_state.get("last_autotrade_banner"):
-            st.success(st.session_state.pop("last_autotrade_banner"))
+            st.success(st.session_state.pop("last_autotrade_banner"), icon=":material/rocket_launch:")
 
         for _err_r in active_signals:
             if _err_r.get("autotrade_error"):
-                st.warning(f"⚠️ **AutoTrade Notice ({clean_sym(_err_r['pair'])}):** {_err_r['autotrade_error']}")
+                st.warning(f"**AutoTrade Notice ({clean_sym(_err_r['pair'])}):** {_err_r['autotrade_error']}", icon=":material/warning:")
 
-        # 📲 iPhone Air CoinDCX Push Notification Reader & Synced Feed
+        # iPhone Air CoinDCX Push Notification Reader & Synced Feed
         _recent_push_list = coindcx_engine.get_recent_coindcx_notifications(limit=5)
         with st.expander(
-            f"📲 CoinDCX iPhone Air Notification Reader ({len(_recent_push_list)} Recent)",
+            f"CoinDCX iPhone Air Notification Reader ({len(_recent_push_list)} Recent)",
             expanded=True,
+            icon=":material/smartphone:",
         ):
             st.caption(
                 "Captures CoinDCX mobile push notifications from your **iPhone Air Shortcut** (`?coindcx_alert=...`) "
@@ -1948,12 +2473,12 @@ if active_section == "⚡ Signals":
             with _p_col1:
                 _manual_push_txt = st.text_input(
                     "Paste or Test a CoinDCX Notification",
-                    placeholder="e.g. 🚀 SOL/USDT surged +5.8% in 1h — Futures Bullish Breakout!",
+                    placeholder="e.g. SOL/USDT surged +5.8% in 1h — Futures Bullish Breakout",
                     key="manual_coindcx_push_input",
                     label_visibility="collapsed",
                 )
             with _p_col2:
-                if st.button("📲 Parse & Load", key="btn_parse_manual_push", type="primary", use_container_width=True):
+                if st.button("Parse & Load", icon=":material/smartphone:", key="btn_parse_manual_push", type="primary", use_container_width=True):
                     if _manual_push_txt and _manual_push_txt.strip():
                         _res_p = coindcx_engine.record_coindcx_push_notification(
                             _manual_push_txt.strip(),
@@ -1969,19 +2494,22 @@ if active_section == "⚡ Signals":
             if _recent_push_list:
                 for _idx_p, _item_p in enumerate(_recent_push_list[:3]):
                     if not _item_p.get("ok"):
-                        st.info(f"🕒 `{_item_p.get('timestamp', '')}` — Raw: `{_item_p.get('raw_text', '')}` ({_item_p.get('error', '')})")
+                        st.info(f"`{_item_p.get('timestamp', '')}` — Raw: `{_item_p.get('raw_text', '')}` ({_item_p.get('error', '')})", icon=":material/info:")
                         continue
                     _p_pair = _item_p["pair"]
                     _p_sym = clean_sym(_p_pair)
                     _p_sig = _item_p.get("signal", "LONG")
                     _p_badge = "badge-buy" if _p_sig == "LONG" else "badge-sell"
-                    _raw_clean = str(_item_p.get("raw_text", "")).replace("$", "&#36;")
+                    _raw_clean = ui_icons.strip_emojis(str(_item_p.get("raw_text", ""))).replace("$", "&#36;")
                     with st.container(border=True):
-                        st.markdown(
-                            f"<span class='{_p_badge}'>{_p_sig} {_p_sym}/USDT</span> &nbsp; "
-                            f"**📲 iPhone Air CoinDCX Alert** (`{_item_p.get('timestamp', '')}`) • Bias: **{_item_p.get('daily_bias', 'RANGE')}**<br>"
-                            f"<span style='font-size:0.82rem;opacity:0.85;'>Raw Notification: <code>{_raw_clean[:180]}</code></span>",
-                            unsafe_allow_html=True,
+                        st.html(
+                            f"<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;'>"
+                            f"<span class='{_p_badge}'>{_p_sig} {_p_sym}/USDT</span>"
+                            f"{ui_icons.icon_3d('mobile', size=18, margin_right=0)}"
+                            f"<b style='color:{text_color};'>iPhone Air CoinDCX Alert</b> "
+                            f"<span style='font-size:0.80rem;color:{subtext_color};'>(<code>{_item_p.get('timestamp', '')}</code>) • Bias: <b>{_item_p.get('daily_bias', 'RANGE')}</b></span>"
+                            f"</div>"
+                            f"<div style='font-size:0.82rem;color:{subtext_color};'>Raw Notification: <code>{_raw_clean[:180]}</code></div>"
                         )
                         pm1, pm2, pm3, pm4 = st.columns(4)
                         pm1.metric("Entry (100% Limit)", fmt_px(_item_p["entry"]))
@@ -1990,7 +2518,8 @@ if active_section == "⚡ Signals":
                         pm4.metric("Catastrophe SL", fmt_px(_item_p["stop_loss"]))
                         pb1, pb2 = st.columns(2)
                         if pb1.button(
-                            f"🎯 Load {_p_sym} into Execute",
+                            f"Load {_p_sym} into Execute",
+                            icon=":material/target:",
                             key=f"btn_load_push_{_idx_p}_{_p_pair}",
                             use_container_width=True,
                         ):
@@ -1998,7 +2527,8 @@ if active_section == "⚡ Signals":
                             st.session_state["_applied_push_ts"] = ""
                             st.rerun()
                         if pb2.button(
-                            f"🤖 Execute {_p_sym} 100% Limit + Runner (₹{margin_inr:,.0f} @ {leverage}x)",
+                            f"Execute {_p_sym} 100% Limit + Runner (₹{margin_inr:,.0f} @ {leverage}x)",
+                            icon=":material/rocket_launch:",
                             key=f"btn_exec_push_{_idx_p}_{_p_pair}",
                             type="primary",
                             use_container_width=True,
@@ -2011,7 +2541,7 @@ if active_section == "⚡ Signals":
                                 usd_inr=float(usd_inr),
                             )
                             if _ok_p:
-                                st.session_state["last_autotrade_banner"] = f"🚀 **Executed CoinDCX Push Alert ({_p_sym}):** {_msg_p}"
+                                st.session_state["last_autotrade_banner"] = f"**Executed CoinDCX Push Alert ({_p_sym}):** {_msg_p}"
                                 get_cached_positions.clear()
                                 get_cached_balance.clear()
                                 st.rerun()
@@ -2019,7 +2549,18 @@ if active_section == "⚡ Signals":
                                 st.error(_msg_p)
 
         if active_signals:
-            st.markdown(f"#### 🔥 Active Confirmed Signals ({len(active_signals)})")
+            st.html(
+                ui_icons.heading_3d_html(
+                    "signals",
+                    f"Active Confirmed Signals ({len(active_signals)})",
+                    size=24,
+                    font_size="1.10rem",
+                    text_color=text_color,
+                    sub_color=subtext_color,
+                    margin_top="8px",
+                    margin_bottom="6px",
+                )
+            )
             for r in active_signals:
                 pair_r = r["pair"]
                 name_r = clean_sym(pair_r)
@@ -2027,11 +2568,13 @@ if active_section == "⚡ Signals":
                 is_l = sig["signal"] == "LONG"
                 badge = "badge-buy" if is_l else "badge-sell"
                 with st.container(border=True):
-                    _trig_txt = str(sig.get("trigger_reason") or sig.get("trigger_zone") or "").replace("$", "&#36;")
-                    st.markdown(
-                        f"<span class='{badge}'>{sig['signal']} {name_r}/USDT</span> &nbsp; "
-                        f"**{r['strategy_name']}** • {_trig_txt}",
-                        unsafe_allow_html=True
+                    _trig_txt = ui_icons.strip_emojis(str(sig.get("trigger_reason") or sig.get("trigger_zone") or "")).replace("$", "&#36;")
+                    st.html(
+                        f"<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;'>"
+                        f"<span class='{badge}'>{sig['signal']} {name_r}/USDT</span>"
+                        f"<b style='color:{text_color};'>{r['strategy_name']}</b>"
+                        f"<span style='font-size:0.84rem;color:{subtext_color};'>• {_trig_txt}</span>"
+                        f"</div>"
                     )
                     m1, m2, m3, m4 = st.columns(4)
                     _is_ema_sig = (str(sig.get("strategy_id") or r.get("strategy_id")) == "ema50_200")
@@ -2042,14 +2585,16 @@ if active_section == "⚡ Signals":
 
                     b1, b2 = st.columns(2)
                     b1.button(
-                        f"🎯 Load {name_r} into Execute",
+                        f"Load {name_r} into Execute",
+                        icon=":material/target:",
                         key=f"btn_load_sig_{r['strategy_id']}_{pair_r}",
                         use_container_width=True,
                         on_click=_switch_pair_and_nav,
                         args=(pair_r, "🎯 Execute", r["strategy_name"]),
                     )
                     if b2.button(
-                        f"🤖 Auto-Execute {name_r} (₹{margin_inr:,.0f} @ {leverage}x)",
+                        f"Auto-Execute {name_r} (₹{margin_inr:,.0f} @ {leverage}x)",
+                        icon=":material/bolt:",
                         key=f"btn_auto_exec_{r['strategy_id']}_{pair_r}",
                         type="primary",
                         use_container_width=True,
@@ -2058,7 +2603,7 @@ if active_section == "⚡ Signals":
                             pair=pair_r, sig={**sig, "manual_override": True}, single_trade_margin_inr=margin_inr, leverage=leverage, usd_inr=usd_inr
                         )
                         if ok_a:
-                            st.session_state["last_autotrade_banner"] = f"🚀 **Auto-Executed ({name_r}):** {msg_a}"
+                            st.session_state["last_autotrade_banner"] = f"**Auto-Executed ({name_r}):** {msg_a}"
                             get_cached_signals_scan.clear()
                             get_cached_positions.clear()
                             get_cached_balance.clear()
@@ -2066,13 +2611,25 @@ if active_section == "⚡ Signals":
                         else:
                             st.error(msg_a)
 
-        # ✋ Manual Trade Signals Feed (Box Sweep + Shifted Flip • 15m 50/200 EMA • 15m 9 EMA + VWAP)
+        # Manual Trade Signals Feed (Box Sweep + Shifted Flip • 15m 50/200 EMA • 15m 9 EMA + VWAP)
         _manual_sigs_all = get_cached_manual_signals_scan(
             tuple(monitor_pairs), round(float(margin_inr), 0), int(leverage), round(float(usd_inr), 0)
         )
-        _ms_hdr_c1, _ms_hdr_c2, _ms_hdr_c3 = st.columns([2.2, 1.4, 1.0])
+        _ms_hdr_c1, _ms_hdr_c2, _ms_hdr_c3 = st.columns([2.2, 1.4, 1.0], vertical_alignment="center")
         with _ms_hdr_c1:
-            st.markdown(f"#### ✋ Manual Trade Signals ({len(_manual_sigs_all)}) — Box Sweep • 15m 50/200 EMA • 15m 9 EMA + VWAP")
+            st.html(
+                ui_icons.heading_3d_html(
+                    "manual",
+                    f"Manual Trade Signals ({len(_manual_sigs_all)})",
+                    "Box Sweep • 15m 50/200 EMA • 15m 9 EMA + VWAP",
+                    size=26,
+                    font_size="1.12rem",
+                    text_color=text_color,
+                    sub_color=subtext_color,
+                    margin_top="6px",
+                    margin_bottom="6px",
+                )
+            )
         with _ms_hdr_c2:
             _ms_filter = st.selectbox(
                 "Filter Manual Strategy",
@@ -2082,7 +2639,7 @@ if active_section == "⚡ Signals":
                 key="manual_signals_filter_sb",
             )
         with _ms_hdr_c3:
-            if st.button("📧 Email Signals Now", key="btn_email_manual_signals_now", use_container_width=True):
+            if st.button("Email Signals Now", icon=":material/mail:", key="btn_email_manual_signals_now", use_container_width=True):
                 if signal_monitor and hasattr(signal_monitor, "scan_manual_trade_signals"):
                     _em_res = signal_monitor.scan_manual_trade_signals(
                         pairs=list(monitor_pairs),
@@ -2094,9 +2651,9 @@ if active_section == "⚡ Signals":
                     )
                     _em_cnt = sum(1 for _x in _em_res if _x.get("emailed"))
                     if _em_cnt > 0:
-                        st.success(f"📧 Sent {_em_cnt} Manual Signal email alert(s) with 1-click Execute & Chart links!")
+                        st.success(f"Sent {_em_cnt} Manual Signal email alert(s) with 1-click Execute & Chart links!", icon=":material/mail:")
                     else:
-                        st.info("ℹ️ No new un-emailed Manual-Only signals right now (or 24/7 Email Alerts toggle is OFF in Sidebar).")
+                        st.info("No new un-emailed Manual-Only signals right now (or 24/7 Email Alerts toggle is OFF in Sidebar).", icon=":material/info:")
 
         _ms_filtered = []
         for _ms in _manual_sigs_all:
@@ -2117,16 +2674,19 @@ if active_section == "⚡ Signals":
                 _msid = _ms["strategy_id"]
                 _mis_l = _msig["signal"] == "LONG"
                 _mbadge = "badge-buy" if _mis_l else "badge-sell"
-                _mtag = _ms.get("execution_tag", "✋ Manual Only (No AutoTrade)")
+                _mtag = ui_icons.strip_emojis(str(_ms.get("execution_tag", "Manual Only (No AutoTrade)")))
                 _mtag_col = "#10b981" if _ms.get("autotrade_eligible") else "#f59e0b"
+                _mtag_icon = "sync" if "Flip" in _mtag else "manual"
                 with st.container(border=True):
-                    _mtrig = str(_msig.get("trigger_reason") or _msig.get("trigger_zone") or "").replace("$", "&#36;")
-                    st.markdown(
-                        f"<span class='{_mbadge}'>{_msig['signal']} {_mname}/USDT</span> &nbsp; "
-                        f"**{_ms['strategy_name']}** &nbsp; "
-                        f"<span style='font-size:0.75rem;padding:2px 8px;border-radius:10px;background:{_mtag_col}22;color:{_mtag_col};font-weight:700;'>{_mtag}</span><br>"
-                        f"<span style='font-size:0.84rem;opacity:0.9;'>{_mtrig}</span>",
-                        unsafe_allow_html=True,
+                    _mtrig = ui_icons.strip_emojis(str(_msig.get("trigger_reason") or _msig.get("trigger_zone") or "")).replace("$", "&#36;")
+                    st.html(
+                        f"<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;'>"
+                        f"<span class='{_mbadge}'>{_msig['signal']} {_mname}/USDT</span>"
+                        f"<b style='color:{text_color};font-size:0.95rem;'>{_ms['strategy_name']}</b>"
+                        f"<span style='display:inline-flex;align-items:center;gap:5px;font-size:0.75rem;padding:2px 9px;border-radius:10px;background:{_mtag_col}22;border:1px solid {_mtag_col}55;color:{_mtag_col};font-weight:700;'>"
+                        f"{ui_icons.icon_3d(_mtag_icon, size=15, margin_right=0)}<span>{_mtag}</span></span>"
+                        f"</div>"
+                        f"<div style='font-size:0.84rem;color:{subtext_color};line-height:1.4;margin-bottom:6px;'>{_mtrig}</div>"
                     )
                     mm1, mm2, mm3, mm4 = st.columns(4)
                     mm1.metric("Entry", fmt_px(_msig["entry"]))
@@ -2136,7 +2696,8 @@ if active_section == "⚡ Signals":
 
                     mb1, mb2, mb3 = st.columns(3)
                     mb1.button(
-                        f"🎯 Load {_mname} in Execute",
+                        f"Load {_mname} in Execute",
+                        icon=":material/target:",
                         key=f"btn_ms_exec_{_mi}_{_msid}_{_mpair}",
                         type="primary",
                         use_container_width=True,
@@ -2144,14 +2705,16 @@ if active_section == "⚡ Signals":
                         args=(_mpair, "🎯 Execute", _ms["strategy_name"], _msig, _msid),
                     )
                     mb2.button(
-                        f"📈 Chart & Quick-Execute",
+                        "Chart & Quick-Execute",
+                        icon=":material/candlestick_chart:",
                         key=f"btn_ms_chart_{_mi}_{_msid}_{_mpair}",
                         use_container_width=True,
                         on_click=_switch_pair_and_nav,
                         args=(_mpair, "📈 Chart & Levels", None, None, _msid),
                     )
                     if mb3.button(
-                        f"📧 Send Email Alert",
+                        "Send Email Alert",
+                        icon=":material/mail:",
                         key=f"btn_ms_email_{_mi}_{_msid}_{_mpair}",
                         use_container_width=True,
                     ):
@@ -2177,10 +2740,21 @@ if active_section == "⚡ Signals":
         else:
             st.caption(
                 "No live confirmed manual signals matching this filter right now. "
-                "You can still plan & manually execute **Box Sweep**, **15m 50/200 EMA**, or **15m 9 EMA + VWAP** anytime on **🎯 Execute** or **📈 Chart & Levels**."
+                "You can still plan & manually execute **Box Sweep**, **15m 50/200 EMA**, or **15m 9 EMA + VWAP** anytime on **Execute** or **Chart & Levels**."
             )
 
-        st.markdown("#### 📡 High-Volatility Watchlist Matrix")
+        st.html(
+            ui_icons.heading_3d_html(
+                "watchlist",
+                "High-Volatility Watchlist Matrix",
+                size=24,
+                font_size="1.10rem",
+                text_color=text_color,
+                sub_color=subtext_color,
+                margin_top="10px",
+                margin_bottom="4px",
+            )
+        )
         matrix_rows = []
         for pair_w in monitor_pairs:
             sym_w = clean_sym(pair_w)
@@ -2191,13 +2765,17 @@ if active_section == "⚡ Signals":
 
             if lv and px > 0:
                 if px >= lv["RH"]:
-                    zone = "🔴 Sell Zone" if px <= lv["SH"] else "🔴 Above SH"
+                    zone = ui_icons.orb_3d("bear", "Sell Zone" if px <= lv["SH"] else "Above SH", size=9)
                 elif px <= lv["RL"]:
-                    zone = "🟢 Buy Zone" if px >= lv["SL"] else "🟢 Below SL"
+                    zone = ui_icons.orb_3d("bull", "Buy Zone" if px >= lv["SL"] else "Below SL", size=9)
                 else:
-                    zone = "⚪ Mid-Range"
+                    zone = ui_icons.orb_3d("neutral", "Mid-Range", size=9)
                 tb = lv.get("trend_bias", "RANGE")
-                bias_lbl = "🟢 BULL" if tb == "BULLISH" else ("🔴 BEAR" if tb == "BEARISH" else "🟡 RANGE")
+                bias_lbl = (
+                    ui_icons.orb_3d("bull", "BULL", size=9)
+                    if tb == "BULLISH"
+                    else (ui_icons.orb_3d("bear", "BEAR", size=9) if tb == "BEARISH" else ui_icons.orb_3d("amber", "RANGE", size=9))
+                )
                 sh_s, rh_s, mid_s, rl_s, sl_s = fmt_px(lv["SH"]), fmt_px(lv["RH"]), fmt_px(lv["MID"]), fmt_px(lv["RL"]), fmt_px(lv["SL"])
             else:
                 zone, bias_lbl = "—", "—"
@@ -2208,8 +2786,17 @@ if active_section == "⚡ Signals":
                 {},
             )
             _raw_15m = str(sig_lv.get("ema_15m_trend") or "")
-            ema15_lbl = "🔴 50<200" if "BEAR" in _raw_15m else ("🟢 50>200" if "BULL" in _raw_15m else "—")
-            sig_status = f"🔥 {active_r['signal']['signal']} ({active_r.get('strategy_name', '')[:12]})" if active_r else "⏳ Watching"
+            ema15_lbl = (
+                ui_icons.orb_3d("bear", "50&lt;200", size=9)
+                if "BEAR" in _raw_15m
+                else (ui_icons.orb_3d("bull", "50&gt;200", size=9) if "BULL" in _raw_15m else "—")
+            )
+            if active_r:
+                _asig_dir = active_r["signal"]["signal"]
+                _asig_tone = "bull" if _asig_dir == "LONG" else "bear"
+                sig_status = ui_icons.orb_3d(_asig_tone, f"{_asig_dir} ({active_r.get('strategy_name', '')[:12]})", size=9)
+            else:
+                sig_status = ui_icons.orb_3d("blue", "Watching", size=8)
             matrix_rows.append({
                 "Asset": sym_w,
                 "Price": fmt_px(px),
@@ -2278,25 +2865,47 @@ elif active_section == "🎯 Execute":
     exec_left, exec_right = st.columns([1.05, 1.05])
 
     with exec_left:
-        st.markdown(f"#### 🎛️ Order Setup — {cur_asset}/USDT")
+        _ex_hdr_l, _ex_hdr_r = st.columns([1.35, 1.0], vertical_alignment="center")
+        with _ex_hdr_l:
+            st.html(
+                ui_icons.heading_3d_html(
+                    "settings",
+                    f"Order Setup — {cur_asset}/USDT",
+                    size=24,
+                    font_size="1.10rem",
+                    text_color=text_color,
+                    sub_color=subtext_color,
+                    margin_top="2px",
+                    margin_bottom="6px",
+                )
+            )
+        with _ex_hdr_r:
+            st.selectbox(
+                "Asset",
+                GLOBAL_FUTURES_PAIRS,
+                format_func=lambda p: f"{clean_sym(p)} / USDT{' (OPEN)' if p in _active_pos_pairs else ''}",
+                label_visibility="collapsed",
+                key="pair_selector_widget",
+                on_change=_on_pair_dropdown_change,
+            )
         _exec_brk = get_cached_shifted_box_state(selected_pair) or {}
         _exec_reconfig = _exec_brk.get("reconfig")
         if isinstance(_exec_reconfig, dict):
             if _exec_reconfig.get("state") == "SHIFTED_UP":
-                _rc_banner = (
-                    f"🔄 **Broken Upper Box ({_exec_reconfig['trigger']} — Manual Shifted-Box Flip):** "
-                    f"AutoTrade RH/SH short fades are **BLOCKED**. Old Resistance flipped to New Buy Zone "
-                    f"**RL {fmt_px(_exec_reconfig['RL'])} / SL {fmt_px(_exec_reconfig['SL'])}** → "
-                    f"MID **{fmt_px(_exec_reconfig['MID'])}** → New RH **{fmt_px(_exec_reconfig['RH'])}** (Manual Only — No AutoTrade)."
+                _rc_title = f"Broken Upper Box ({_exec_reconfig['trigger']} — Manual Shifted-Box Flip)"
+                _rc_body = (
+                    f"AutoTrade RH/SH short fades are BLOCKED. Old Resistance flipped to New Buy Zone "
+                    f"RL {fmt_px(_exec_reconfig['RL'])} / SL {fmt_px(_exec_reconfig['SL'])} → "
+                    f"MID {fmt_px(_exec_reconfig['MID'])} → New RH {fmt_px(_exec_reconfig['RH'])} (Manual Only — No AutoTrade)."
                 )
             else:
-                _rc_banner = (
-                    f"🔄 **Broken Lower Box ({_exec_reconfig['trigger']} — Manual Shifted-Box Flip):** "
-                    f"AutoTrade RL/SL long fades are **BLOCKED**. Old Support flipped to New Sell Zone "
-                    f"**RH {fmt_px(_exec_reconfig['RH'])} / SH {fmt_px(_exec_reconfig['SH'])}** → "
-                    f"MID **{fmt_px(_exec_reconfig['MID'])}** → New RL **{fmt_px(_exec_reconfig['RL'])}** (Manual Only — No AutoTrade)."
+                _rc_title = f"Broken Lower Box ({_exec_reconfig['trigger']} — Manual Shifted-Box Flip)"
+                _rc_body = (
+                    f"AutoTrade RL/SL long fades are BLOCKED. Old Support flipped to New Sell Zone "
+                    f"RH {fmt_px(_exec_reconfig['RH'])} / SH {fmt_px(_exec_reconfig['SH'])} → "
+                    f"MID {fmt_px(_exec_reconfig['MID'])} → New RL {fmt_px(_exec_reconfig['RL'])} (Manual Only — No AutoTrade)."
                 )
-            st.info(_rc_banner.replace("$", "\\$"))
+            st.html(ui_icons.banner_3d_html("sync", _rc_title, _rc_body, tone="info", is_light=is_light_theme, compact=True))
         avail_margin_int = max(1000, int(wallet["available_inr"]))
         margin_key = f"exec_margin_inr_{selected_pair}"
         if margin_key not in st.session_state:
@@ -2343,9 +2952,15 @@ elif active_section == "🎯 Execute":
         _pref = st.session_state.get("url_prefill")
         if _pref and _pref.get("pair") == selected_pair:
             if _pref.get("raw_text"):
-                st.info(
-                    f"📲 **Latest iPhone CoinDCX Alert Loaded (`{_pref.get('timestamp', 'Just now')}`):** "
-                    f"`{_pref.get('raw_text', '')[:160]}`"
+                st.html(
+                    ui_icons.banner_3d_html(
+                        "mobile",
+                        f"Latest iPhone CoinDCX Alert Loaded ({_pref.get('timestamp', 'Just now')})",
+                        ui_icons.strip_emojis(str(_pref.get("raw_text", "")))[:160],
+                        tone="info",
+                        is_light=is_light_theme,
+                        compact=True,
+                    )
                 )
             _ps = strategy_registry.get_strategy(_pref["strategy_id"])
             if _ps.id in [s.id for s in armed_strats]:
@@ -2359,7 +2974,7 @@ elif active_section == "🎯 Execute":
                     "tp1": _pref["tp1"], "tp2": _pref["tp2"], **_pm,
                     "strategy_id": _ps.id, "strategy_name": _ps.name, "trigger_reason": "Email Alert Link"
                 }
-                choices.append((f"📧 Alert {_pref['direction']} ({fmt_px(_pref['entry'])})", _pset, strategy_registry.setup_tag(_ps.id, "EMAIL"), _ps))
+                choices.append((f"Alert {_pref['direction']} ({fmt_px(_pref['entry'])})", _pset, strategy_registry.setup_tag(_ps.id, "EMAIL"), _ps))
 
         for _s in armed_strats:
             _sig = get_cached_strategy_signal(_s.id, selected_pair, trade_margin_inr, trade_leverage, trade_usd_inr)
@@ -2367,7 +2982,7 @@ elif active_section == "🎯 Execute":
             if _sig_live:
                 _sd = "BUY" if _sig["signal"] == "LONG" else "SELL"
                 choices.append((
-                    f"⚡ LIVE {_sig['signal']} ({fmt_px(_sig['entry'])})",
+                    f"LIVE {_sig['signal']} ({fmt_px(_sig['entry'])})",
                     {**_sig, "direction": _sd},
                     strategy_registry.setup_tag(_s.id, "SIGNAL"),
                     _s
@@ -2382,11 +2997,11 @@ elif active_section == "🎯 Execute":
                 " [Box]" if _s.id == "box_theory"
                 else (" [50/200 EMA]" if _s.id == "ema50_200" else " [9 EMA+VWAP Manual]")
             ) if _multi_plan_mode else ""
-            for _d, _ico in (("BUY", "🟢"), ("SELL", "🔴")):
+            for _d in ("BUY", "SELL"):
                 _st = _plan.get(_d)
                 if not _st or _st.get("signal_kind"):
                     continue
-                _p_lbl_prefix = f"🔄 {_d} Flip Plan" if _st.get("is_box_flip") else f"{_ico} {_d} Plan"
+                _p_lbl_prefix = f"{_d} Flip Plan" if _st.get("is_box_flip") else f"{_d} Plan"
                 choices.append((
                     f"{_p_lbl_prefix}{_plan_sfx} ({fmt_px(_st['entry'])})",
                     {**_st, "strategy_id": _st.get("strategy_id") or _s.id},
@@ -2400,7 +3015,10 @@ elif active_section == "🎯 Execute":
                 (i for i, c in enumerate(choices) if c[2].endswith("EMAIL")),
                 next((i for i, c in enumerate(choices) if c[2].endswith("SIGNAL")), 0)
             )
-            trade_choice = st.radio("Select Ticket", _labels, index=_def, horizontal=True, key=f"trade_choice_exec_{selected_pair}_{exec_strategy_mode}")
+            _tc_key = f"trade_choice_exec_{selected_pair}_{exec_strategy_mode}"
+            if _tc_key in st.session_state and st.session_state[_tc_key] not in _labels:
+                st.session_state[_tc_key] = _labels[_def]
+            trade_choice = st.selectbox("Select Ticket", _labels, index=_def, key=_tc_key)
             _, active_trade, setup_tag, active_strategy = choices[_labels.index(trade_choice)]
             trade_dir = "BUY" if str(active_trade.get("direction", "BUY")).upper() in ("BUY", "LONG") else "SELL"
             color_class = "badge-buy" if trade_dir == "BUY" else "badge-sell"
@@ -2546,12 +3164,23 @@ elif active_section == "🎯 Execute":
 
     with exec_right:
         if active_trade:
-            st.markdown("#### 🎫 Trade Execution Ticket")
+            st.html(
+                ui_icons.heading_3d_html(
+                    "ticket",
+                    "Trade Execution Ticket",
+                    size=24,
+                    font_size="1.10rem",
+                    text_color=text_color,
+                    sub_color=subtext_color,
+                    margin_top="2px",
+                    margin_bottom="6px",
+                )
+            )
             _e2_lvl = 0.0
             _has_e2 = False
             _is_full_runner = (_sig_sid == "ema9_retest")
             _exec_strat_name = "15m 50/200 EMA Pullback" if _sig_sid == "ema50_200" else strategy_registry.get_strategy(_sig_sid).name
-            _cur_fill_mode = str(st.session_state.get(f"e1_fill_mode_{selected_pair}", "📌 Limit"))
+            _cur_fill_mode = str(st.session_state.get(f"e1_fill_mode_{selected_pair}", "Limit"))
             _user_custom_e1 = abs(float(active_trade["entry"]) - float(_init_norm["entry"])) > 1e-6
             _user_custom_tp1 = abs(float(active_trade["tp1"]) - float(_formula_norm_for_e1["tp1"])) > 1e-6
             _disp_trade = dict(active_trade)
@@ -2628,26 +3257,31 @@ elif active_section == "🎯 Execute":
             trade_notional_inr = active_trade["crypto_qty"] * active_trade["entry"] * trade_usd_inr
             is_below_min_val = trade_notional_inr < 2448.0
             if is_below_min_val:
-                st.warning(f"⚠️ Notional (₹{trade_notional_inr:,.0f}) is below CoinDCX ₹2,448 minimum.")
+                st.warning(f"Notional (₹{trade_notional_inr:,.0f}) is below CoinDCX ₹2,448 minimum.", icon=":material/warning:")
 
             ctl1, ctl2, ctl3 = st.columns([1.2, 1.2, 0.8])
             with ctl1:
-                exec_mode = st.radio(
+                _em_opts = ["Live CoinDCX", "Paper Trade"]
+                _em_def_idx = 1 if (coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment()) else (0 if wallet["is_live_api"] else 1)
+                _em_key = f"exec_mode_choice_{selected_pair}"
+                if _em_key in st.session_state and st.session_state[_em_key] not in _em_opts:
+                    st.session_state[_em_key] = _em_opts[_em_def_idx]
+                exec_mode = st.selectbox(
                     "Target",
-                    ["⚡ Live CoinDCX", "📝 Paper Trade"],
-                    index=1 if (coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment()) else (0 if wallet["is_live_api"] else 1),
-                    horizontal=True,
-                    key=f"exec_mode_choice_{selected_pair}",
-                    label_visibility="collapsed"
+                    _em_opts,
+                    index=_em_def_idx,
+                    key=_em_key,
                 )
             with ctl2:
-                e1_fill_mode = st.radio(
+                _e1_opts = ["Market (Instant)", "Limit"]
+                _e1_key = f"e1_fill_mode_{selected_pair}"
+                if _e1_key in st.session_state and st.session_state[_e1_key] not in _e1_opts:
+                    st.session_state[_e1_key] = "Limit"
+                e1_fill_mode = st.selectbox(
                     "Entry 1 Type",
-                    ["⚡ Market (Instant)", "📌 Limit"],
+                    _e1_opts,
                     index=1,
-                    horizontal=True,
-                    key=f"e1_fill_mode_{selected_pair}",
-                    label_visibility="collapsed"
+                    key=_e1_key,
                 )
             with ctl3:
                 price_shield_pct = st.number_input(
@@ -2665,10 +3299,11 @@ elif active_section == "🎯 Execute":
             )
             if _pos_matches_dir:
                 _sync_lbl = (
-                    f"🛡️ Sync TP1 ({fmt_px(_disp_trade['tp1'])}) + TP2 ({fmt_px(_disp_trade['tp2'])}) + SL ({fmt_px(_disp_trade['stop_loss'])}) to Open {cur_asset} Position"
+                    f"Sync TP1 ({fmt_px(_disp_trade['tp1'])}) + TP2 ({fmt_px(_disp_trade['tp2'])}) + SL ({fmt_px(_disp_trade['stop_loss'])}) to Open {cur_asset} Position"
                 ).replace("$", "\\$")
                 if st.button(
                     _sync_lbl,
+                    icon=":material/shield:",
                     key=f"btn_sync_existing_{selected_pair}",
                     use_container_width=True,
                 ):
@@ -2689,12 +3324,12 @@ elif active_section == "🎯 Execute":
                         get_cached_positions.clear()
                         get_cached_open_orders.clear()
                         if s_ok:
-                            st.success(f"✅ Synced to CoinDCX: {s_msg}")
+                            st.success(f"Synced to CoinDCX: {s_msg}", icon=":material/check_circle:")
                         else:
-                            st.error(f"❌ Sync Notice: {s_msg}")
+                            st.error(f"Sync Notice: {s_msg}", icon=":material/error:")
 
-            btn_label = f"🚀 EXECUTE {trade_dir} {cur_asset} ({'LIVE' if 'Live' in exec_mode else 'PAPER'})"
-            if st.button(btn_label, key=f"btn_exec_{selected_pair}", type="primary", use_container_width=True):
+            btn_label = f"EXECUTE {trade_dir} {cur_asset} ({'LIVE' if 'Live' in exec_mode else 'PAPER'})"
+            if st.button(btn_label, icon=":material/bolt:", key=f"btn_exec_{selected_pair}", type="primary", use_container_width=True):
                 exec_time = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
                 live_api_msg = ""
                 order_placed_ok = True
@@ -2708,14 +3343,14 @@ elif active_section == "🎯 Execute":
 
                 if "Live" in exec_mode:
                     if not wallet["is_live_api"]:
-                        st.error("❌ CoinDCX API credentials not configured in .env.")
+                        st.error("CoinDCX API credentials not configured in .env.", icon=":material/error:")
                         order_placed_ok = False
                     elif is_below_min_val:
-                        st.error(f"❌ Order value (₹{trade_notional_inr:,.0f}) is below CoinDCX minimum ₹2,448.")
+                        st.error(f"Order value (₹{trade_notional_inr:,.0f}) is below CoinDCX minimum ₹2,448.", icon=":material/error:")
                         order_placed_ok = False
                     elif shield_blocked:
-                        _ps_msg = f"🛡️ Price Shield blocked order: Live {fmt_px(shield_live_px)} is {shield_dev:.2f}% from entry {fmt_px(active_trade['entry'])}."
-                        st.error(_ps_msg.replace("$", "\\$"))
+                        _ps_msg = f"Price Shield blocked order: Live {fmt_px(shield_live_px)} is {shield_dev:.2f}% from entry {fmt_px(active_trade['entry'])}."
+                        st.error(_ps_msg.replace("$", "\\$"), icon=":material/shield:")
                         order_placed_ok = False
                     else:
                         _use_market_e1 = "Market" in e1_fill_mode
@@ -2796,7 +3431,7 @@ elif active_section == "🎯 Execute":
                                 "details": api_extra or {}
                             })
                             if not ok:
-                                st.error(f"❌ CoinDCX Execution Failed: {api_msg}")
+                                st.error(f"CoinDCX Execution Failed: {api_msg}", icon=":material/error:")
 
                 if order_placed_ok:
                     is_live = "Live" in exec_mode
@@ -2847,10 +3482,10 @@ elif active_section == "🎯 Execute":
                             strategy_name=_sig_strat_obj.name, strategy_id=_sig_sid,
                             trigger_reason=active_trade.get("trigger_reason", "")
                         )
-                        msg_out = f"✅ {trade_dir} {active_trade['crypto_qty']} {cur_asset} @ {fmt_px(limit_entry_px)} ({live_api_msg or 'Filled'})"
+                        msg_out = f"{trade_dir} {active_trade['crypto_qty']} {cur_asset} @ {fmt_px(limit_entry_px)} ({live_api_msg or 'Filled'})"
                     else:
                         st.session_state.setdefault("paper_pending_orders", []).insert(0, order_record)
-                        msg_out = f"⏳ Resting Paper Limit {trade_dir} {cur_asset} @ {fmt_px(limit_entry_px)} queued."
+                        msg_out = f"Resting Paper Limit {trade_dir} {cur_asset} @ {fmt_px(limit_entry_px)} queued."
 
                     st.session_state.setdefault("trade_plans", {})[selected_pair] = {
                         "direction": "LONG" if trade_dir == "BUY" else "SHORT", "entry": limit_entry_px,
@@ -2865,7 +3500,7 @@ elif active_section == "🎯 Execute":
                     st.rerun()
 
     if st.session_state.executed_trades or st.session_state.api_error_logs:
-        with st.expander(f"📜 Session Orders ({len(st.session_state.executed_trades)}) & API Logs ({len(st.session_state.api_error_logs)})", expanded=False):
+        with st.expander(f"Session Orders ({len(st.session_state.executed_trades)}) & API Logs ({len(st.session_state.api_error_logs)})", expanded=False, icon=":material/description:"):
             if st.session_state.executed_trades:
                 st.dataframe(pd.DataFrame([
                     {
@@ -2908,7 +3543,7 @@ elif active_section == "📊 Positions":
     @st.fragment(run_every="15s")
     def _render_live_positions_tab_fragment():
         check_and_update_paper_orders()
-        pos_hdr_l, pos_hdr_r = st.columns([3.2, 1.1])
+        pos_hdr_l, pos_hdr_r = st.columns([3.2, 1.1], vertical_alignment="center")
         with pos_hdr_l:
             _pos_sync_ts = float(coindcx_engine._ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0) or 0.0)
             _pos_sync_lbl = (
@@ -2916,9 +3551,13 @@ elif active_section == "📊 Positions":
                 if _pos_sync_ts > 0
                 else "Syncing..."
             )
-            st.caption(f"🟢 Auto-refreshing every 15s • Last CoinDCX sync: `{_pos_sync_lbl}`")
+            st.html(
+                f'<div style="display:flex;align-items:center;gap:7px;font-size:0.82rem;color:{subtext_color};">'
+                f'{ui_icons.orb_3d("bull", size=9)}'
+                f'<span>Auto-refreshing every 15s • Last CoinDCX sync: <code>{_pos_sync_lbl}</code></span></div>'
+            )
         with pos_hdr_r:
-            if st.button("🔄 Refresh Positions & Orders", key="btn_refresh_pos_orders_now", use_container_width=True):
+            if st.button("Refresh Positions & Orders", icon=":material/refresh:", key="btn_refresh_pos_orders_now", use_container_width=True):
                 with st.spinner("Refreshing live CoinDCX positions & open orders..."):
                     coindcx_engine._fetch_coindcx_active_positions_sync()
                     coindcx_engine._fetch_coindcx_futures_balance_sync()
@@ -2937,7 +3576,7 @@ elif active_section == "📊 Positions":
                 live_positions = coindcx_engine.fetch_coindcx_active_positions(force_refresh=True) or []
             else:
                 coindcx_engine._trigger_bg_positions_refresh()
-                st.caption("🔄 Synchronizing live positions & Cloud NAT session with CoinDCX...")
+                st.caption("Synchronizing live positions & Cloud NAT session with CoinDCX...")
 
         paper = st.session_state.active_position
         plans = st.session_state.get("trade_plans", {})
@@ -2955,7 +3594,7 @@ elif active_section == "📊 Positions":
         s3.metric("Unrealized PnL", f"{'+' if total_unreal >= 0 else ''}₹{total_unreal:,.2f}", f"{unreal_pct:+.2f}%")
         s4.metric("Session Realized", f"{'+' if realized >= 0 else ''}₹{realized:,.2f}")
 
-        if live_positions and st.button("🚨 Emergency Close All Positions", key="lt_close_all", type="primary", use_container_width=True):
+        if live_positions and st.button("Emergency Close All Positions", icon=":material/cancel:", key="lt_close_all", type="primary", use_container_width=True):
             snapshot = list(live_positions)
             with st.spinner("Closing all positions on CoinDCX..."):
                 closed, total, msg = exit_all_coindcx_positions()
@@ -2975,15 +3614,16 @@ elif active_section == "📊 Positions":
             _key_mask = f"{_act_key[:6]}...{_act_key[-4:]}" if len(_act_key) >= 12 else "Not Set"
             if not coindcx_engine._PERSIST.get("session_verified") and _auth_err:
                 st.warning(
-                    f"⚠️ **CoinDCX Live Sync Notice (`{_auth_err}`)**\n\n"
+                    f"**CoinDCX Live Sync Notice (`{_auth_err}`)**\n\n"
                     f"- **Active API Key:** `{_key_mask}`\n"
                     f"- **Detected Outbound NAT IP(s):** `{_ip_diag.get('comma_separated') or 'Scanning...'}`\n"
                     f"- If you recently created a new CoinDCX API Key or Streamlit Cloud assigned a new outbound IP, "
-                    f"ensure the IP(s) above are allowlisted on your CoinDCX API Key (or update `COINDCX_API_KEY` & `COINDCX_API_SECRET` in Streamlit Secrets)."
+                    f"ensure the IP(s) above are allowlisted on your CoinDCX API Key (or update `COINDCX_API_KEY` & `COINDCX_API_SECRET` in Streamlit Secrets).",
+                    icon=":material/warning:",
                 )
             else:
-                st.info("No open positions or resting paper orders right now.")
-            if st.button("🔄 Force Live Position & NAT Sync Now", key="btn_force_live_pos_sync", use_container_width=True):
+                st.info("No open positions or resting paper orders right now.", icon=":material/info:")
+            if st.button("Force Live Position & NAT Sync Now", icon=":material/refresh:", key="btn_force_live_pos_sync", use_container_width=True):
                 with st.spinner("Scanning Cloud NAT pool & fetching live positions from CoinDCX..."):
                     coindcx_engine._PERSIST["last_nat_probe_ts"] = 0.0
                     coindcx_engine._fetch_coindcx_active_positions_sync()
@@ -3037,16 +3677,16 @@ elif active_section == "📊 Positions":
             e2_target = float(pos_norm["entry2_sweep"])
             sl_target = float(pos_norm["stop_loss"])
 
-            ratchet, target_sl = "⏳ Waiting for TP1", None
+            ratchet, target_sl = "Waiting for TP1", None
             if tp1 and tp2:
                 half = (tp1 + tp2) / 2.0
                 reached = (lambda lvl: mark_p >= lvl) if is_long else (lambda lvl: mark_p <= lvl)
                 tp1_lock_already_hit = bool(pair_lock.get("tp1_hit"))
                 if reached(half):
-                    ratchet, target_sl = "🔒 ≥50% to TP2: Ratchet SL to TP1", tp1
+                    ratchet, target_sl = "≥50% to TP2: Ratchet SL to TP1", tp1
                 elif reached(tp1) or tp1_lock_already_hit:
                     prof_sl = coindcx_engine.compute_tp1_profit_lock_sl(pr, p["direction"], entry_p, tp1)
-                    ratchet, target_sl = f"✅ TP1 reached: Lock SL in Profit ({fmt_px(prof_sl)})", prof_sl
+                    ratchet, target_sl = f"TP1 reached: Lock SL in Profit ({fmt_px(prof_sl)})", prof_sl
 
             pnl_inr, roe = float(p["pnl_inr"]), float(p["roe_pct"])
             col = "#10b981" if pnl_inr >= 0 else "#ef4444"
@@ -3069,14 +3709,15 @@ elif active_section == "📊 Positions":
 
                 b1, b2, b3, b4 = st.columns(4)
                 if b1.button(
-                    f"📈 View {sym_p} Chart",
+                    f"View {sym_p} Chart",
+                    icon=":material/candlestick_chart:",
                     key=f"lt_focus_{pid}",
                     use_container_width=True,
                     on_click=_switch_pair_and_nav,
                     args=(pr, "📈 Chart & Levels", None),
                 ):
                     st.rerun(scope="app")
-                if b2.button(f"🛡️ Sync TP1+TP2+SL", key=f"lt_sync_all_{pid}", use_container_width=True):
+                if b2.button("Sync TP1+TP2+SL", icon=":material/shield:", key=f"lt_sync_all_{pid}", use_container_width=True):
                     with st.spinner(f"Syncing TP1, TP2 & SL on CoinDCX for {sym_p}..."):
                         s_ok, s_msg, _ = coindcx_engine.sync_full_2entry_runner_to_position(
                             pair=pr,
@@ -3094,18 +3735,18 @@ elif active_section == "📊 Positions":
                         get_cached_positions.clear()
                         get_cached_open_orders.clear()
                     if s_ok:
-                        st.success(f"✅ {s_msg}")
+                        st.success(s_msg, icon=":material/check_circle:")
                         st.rerun()
                     else:
                         st.error(s_msg)
                 if target_sl is not None:
                     better = (cur_sl is None) or ((target_sl > float(cur_sl)) if is_long else (target_sl < float(cur_sl)))
-                    if better and b3.button("🔒 Ratchet SL", key=f"lt_ratchet_{pid}", use_container_width=True):
+                    if better and b3.button("Ratchet SL", icon=":material/lock:", key=f"lt_ratchet_{pid}", use_container_width=True):
                         ok, m = update_coindcx_position_tpsl(pid, cur_tp or tp2, target_sl, pair=pr)
                         get_cached_positions.clear()
                         get_cached_open_orders.clear()
                         (st.success if ok else st.error)(m)
-                if b4.button(f"❌ Close {sym_p}", key=f"lt_close_{pid}", use_container_width=True):
+                if b4.button(f"Close {sym_p}", icon=":material/close:", key=f"lt_close_{pid}", use_container_width=True):
                     with st.spinner(f"Closing {sym_p}..."):
                         ok, m = exit_coindcx_position(pid, pair=pr)
                     if ok:
@@ -3117,14 +3758,14 @@ elif active_section == "📊 Positions":
                     else:
                         st.error(m)
 
-                with st.expander(f"⚙️ Edit TP1 / TP2 / SL — {sym_p}"):
+                with st.expander(f"Edit TP1 / TP2 / SL — {sym_p}", icon=":material/tune:"):
                     step = 0.01 if mark_p > 1.0 else 0.0001
                     fmt_s = "%.3f" if mark_p > 1.0 else "%.4f"
                     e1, e2, e3 = st.columns(3)
                     new_tp1 = e1.number_input("TP1 50% Limit ($)", value=float(tp1), step=step, format=fmt_s, key=f"lt_tp1_{pid}")
                     new_tp2 = e2.number_input("TP2 Runner ($)", value=float(cur_tp or tp2), step=step, format=fmt_s, key=f"lt_tp_{pid}")
                     new_sl = e3.number_input("Stop Loss ($)", value=float(cur_sl or sl_target), step=step, format=fmt_s, key=f"lt_sl_{pid}")
-                    if st.button("💾 Save & Sync TP1 / TP2 / SL to CoinDCX", key=f"lt_save_{pid}", type="primary", use_container_width=True):
+                    if st.button("Save & Sync TP1 / TP2 / SL to CoinDCX", icon=":material/save:", key=f"lt_save_{pid}", type="primary", use_container_width=True):
                         s_ok, s_msg, _ = coindcx_engine.sync_full_2entry_runner_to_position(
                             pair=pr,
                             direction=p["direction"],
@@ -3141,33 +3782,44 @@ elif active_section == "📊 Positions":
                         get_cached_positions.clear()
                         get_cached_open_orders.clear()
                         if s_ok:
-                            st.success(f"✅ {s_msg}")
+                            st.success(s_msg, icon=":material/check_circle:")
                             st.rerun()
                         else:
                             st.error(s_msg)
 
         if live_open_orders:
-            st.markdown("#### 📋 Live CoinDCX Open Orders (Entry / TP1 50% Book & TP/SL Brackets)")
-            st.caption("Note: Opposite-side `🎯 TP1 50% Profit-Book Limit` orders are resting profit-taking orders for already-open positions, not pending entry orders.")
+            st.html(
+                ui_icons.heading_3d_html(
+                    "ledger",
+                    "Live CoinDCX Open Orders (Entry / TP1 50% Book & TP/SL Brackets)",
+                    size=22,
+                    font_size="1.05rem",
+                    text_color=text_color,
+                    sub_color=subtext_color,
+                    margin_top="8px",
+                    margin_bottom="4px",
+                )
+            )
+            st.caption("Note: Opposite-side `TP1 50% Profit-Book Limit` orders are resting profit-taking orders for already-open positions, not pending entry orders.")
             for o in live_open_orders:
                 o_id = o.get("id", "")
                 o_pair = o.get("pair", "")
                 o_side = str(o.get("side", "")).upper()
                 o_px = o.get("price") or o.get("stop_price") or 0
                 o_meta = coindcx_engine.classify_coindcx_open_order(o, live_positions=live_positions, locks_map=locks_map)
-                role_tag = o_meta["role_label"]
+                role_tag = ui_icons.strip_emojis(str(o_meta["role_label"]))
                 qty_str = (
                     f"{o_meta['remaining_qty']:g} / {o_meta['total_qty']:g} rem"
                     if o_meta["is_partial"]
                     else f"{o_meta['remaining_qty']:g}"
                 )
-                status_tag = o_meta["status_label"]
+                status_tag = ui_icons.strip_emojis(str(o_meta["status_label"]))
                 with st.container(border=True):
                     oc1, oc2 = st.columns([3.5, 1])
                     oc1.markdown(
                         f"**{o_side} {clean_sym(o_pair)}** ({role_tag}) • Qty `{qty_str}` @ `{fmt_px(float(o_px))}` • `{status_tag}`"
                     )
-                    if oc2.button("❌ Cancel Order", key=f"cancel_live_ord_{o_id}", use_container_width=True):
+                    if oc2.button("Cancel Order", icon=":material/close:", key=f"cancel_live_ord_{o_id}", use_container_width=True):
                         coindcx_engine.cancel_coindcx_open_entry_orders(o_pair, order_id=o_id)
                         get_cached_open_orders.clear()
                         st.rerun()
@@ -3180,26 +3832,37 @@ elif active_section == "📊 Positions":
             diff = (px - e_px) if is_b else (e_px - px)
             p_inr = diff * qty * float(paper.get("usd_inr", 85.0)) if px else 0.0
             with st.container(border=True):
-                st.markdown(f"📝 **Paper Position** — {'LONG' if is_b else 'SHORT'} {clean_sym(pr)} ({qty} @ {fmt_px(e_px)})")
+                st.markdown(f"**Paper Position** — {'LONG' if is_b else 'SHORT'} {clean_sym(pr)} ({qty} @ {fmt_px(e_px)})")
                 q1, q2, q3 = st.columns(3)
                 q1.metric("Mark Price", fmt_px(px) if px else "—")
                 q2.metric("SL / TP1", f"{fmt_px(float(paper.get('stop_loss', 0)))} / {fmt_px(float(paper.get('tp1', 0)))}")
                 q3.metric("Unrealized PnL", f"{'+' if p_inr >= 0 else ''}₹{p_inr:,.2f}")
-                if st.button("❌ Close Paper Position", key="lt_close_paper", use_container_width=True):
+                if st.button("Close Paper Position", icon=":material/close:", key="lt_close_paper", use_container_width=True):
                     st.session_state.realized_pnl_inr += p_inr
                     st.session_state.active_position = None
                     coindcx_engine.clear_autotrade_active_lock()
                     st.rerun(scope="app")
 
         if pending_paper:
-            st.markdown("#### ⏳ Resting Paper Limit Orders")
+            st.html(
+                ui_icons.heading_3d_html(
+                    "ledger",
+                    "Resting Paper Limit Orders",
+                    size=22,
+                    font_size="1.05rem",
+                    text_color=text_color,
+                    sub_color=subtext_color,
+                    margin_top="8px",
+                    margin_bottom="4px",
+                )
+            )
             for idx, p_ord in enumerate(list(pending_paper)):
                 p_pair = p_ord.get("pair", "")
                 p_entry = float(p_ord.get("entry", 0.0))
                 with st.container(border=True):
                     c1, c2 = st.columns([3, 1])
                     c1.markdown(f"**{p_ord.get('direction', 'BUY')} LIMIT {clean_sym(p_pair)}** • Qty `{p_ord['crypto_qty']}` @ `{fmt_px(p_entry)}`")
-                    if c2.button("❌ Cancel", key=f"lt_cancel_pending_{idx}", use_container_width=True):
+                    if c2.button("Cancel", icon=":material/close:", key=f"lt_cancel_pending_{idx}", use_container_width=True):
                         st.session_state.paper_pending_orders.remove(p_ord)
                         st.rerun()
 
@@ -3209,15 +3872,23 @@ elif active_section == "📊 Positions":
 # SECTION 3B: FUNDS, CAPITAL FLOWS & LIFETIME PORTFOLIO GROWTH
 # ==============================================================================
 elif active_section == "💰 Funds":
-    f_hdr_l, f_hdr_r = st.columns([3.2, 1.1])
+    f_hdr_l, f_hdr_r = st.columns([3.2, 1.1], vertical_alignment="center")
     with f_hdr_l:
-        st.markdown("### 💰 CoinDCX Futures Funds & Lifetime Capital Growth")
-        st.caption(
-            "Live audit of every CoinDCX Futures Wallet credit, debit, transfer, trade settlement, and funding fee "
-            "from Day 1 — reconciled directly against your current Futures Wallet equity."
+        st.html(
+            ui_icons.heading_3d_html(
+                "funds",
+                "CoinDCX Futures Funds & Lifetime Capital Growth",
+                "Live audit of every CoinDCX Futures Wallet credit, debit, transfer, trade settlement, and funding fee from Day 1.",
+                size=26,
+                font_size="1.18rem",
+                text_color=text_color,
+                sub_color=subtext_color,
+                margin_top="2px",
+                margin_bottom="6px",
+            )
         )
     with f_hdr_r:
-        if st.button("🔄 Refresh CoinDCX Ledger", key="btn_refresh_funds_ledger", type="primary", use_container_width=True):
+        if st.button("Refresh CoinDCX Ledger", icon=":material/refresh:", key="btn_refresh_funds_ledger", type="primary", use_container_width=True):
             with st.spinner("Fetching complete CoinDCX Futures transaction history from Day 1..."):
                 get_cached_futures_funds_ledger.clear()
                 coindcx_engine._fetch_coindcx_futures_balance_sync()
@@ -3233,10 +3904,11 @@ elif active_section == "💰 Funds":
 
     if not ledger_res.get("ok"):
         st.warning(
-            f"⚠️ **CoinDCX Futures Ledger Fetch Notice:** `{ledger_res.get('error') or 'Unable to load transaction history'}`\n\n"
+            f"**CoinDCX Futures Ledger Fetch Notice:** `{ledger_res.get('error') or 'Unable to load transaction history'}`\n\n"
             f"- Current Synced Futures Wallet Value: **₹{float(wallet_funds.get('total_inr', 0.0) or 0.0):,.2f}** "
             f"(Available: ₹{float(wallet_funds.get('available_inr', 0.0) or 0.0):,.2f})\n"
-            f"- Click **🔄 Refresh CoinDCX Ledger** above to retry, or upload your exported CoinDCX CSV in the **Bank / Spot Statement** tab below."
+            f"- Click **Refresh CoinDCX Ledger** above to retry, or upload your exported CoinDCX CSV in the **Bank / Spot Statement** tab below.",
+            icon=":material/warning:",
         )
 
     funds_summary = coindcx_engine.compute_futures_funds_summary(
@@ -3249,7 +3921,7 @@ elif active_section == "💰 Funds":
 
     if funds_summary["total_transactions"] > 0:
         st.caption(
-            f"📅 **Ledger Coverage:** `{funds_summary['first_tx_ist']}` → `{funds_summary['latest_tx_ist']}` • "
+            f"**Ledger Coverage:** `{funds_summary['first_tx_ist']}` → `{funds_summary['latest_tx_ist']}` • "
             f"**{funds_summary['total_transactions']:,} transactions** ({int(ledger_res.get('pages_fetched', 0) or 0)} page(s)) • "
             f"Synced: `{ledger_res.get('fetched_at_ist') or 'Live'}` • Live USDT/INR: `₹{funds_summary['usd_inr_rate']:.2f}`"
         )
@@ -3344,7 +4016,7 @@ elif active_section == "💰 Funds":
             hovertemplate="Date: %{x}<br>Wallet Equity: ₹%{y:,.2f}<extra></extra>",
         ))
         fig_funds.update_layout(
-            title=dict(text="📈 Futures Wallet Equity vs Net Capital Invested (₹)", font=dict(size=14, color=text_color)),
+            title=dict(text="Futures Wallet Equity vs Net Capital Invested (₹)", font=dict(size=14, color=text_color)),
             paper_bgcolor=plot_paper,
             plot_bgcolor=plot_bg,
             font=dict(color=axis_font),
@@ -3359,21 +4031,20 @@ elif active_section == "💰 Funds":
 
     # ---- 4 SUB-TABS FOR DETAILED CAPITAL FLOW, MONTHLY GROWTH, AUDIT & BANK CSV ----
     ftab_tr, ftab_mo, ftab_aud, ftab_csv = st.tabs([
-        "📥 Deposits & Withdrawals",
-        "📅 Monthly Growth",
-        "🧾 Full Ledger & Audit",
-        "🏦 Bank / Spot Statement CSV",
+        "Deposits & Withdrawals",
+        "Monthly Growth",
+        "Full Ledger & Audit",
+        "Bank / Spot Statement CSV",
     ])
 
     with ftab_tr:
         tr_rows = list(funds_summary.get("transfers_rows") or [])
         if not tr_rows:
-            st.info("No Futures Wallet deposit or withdrawal transfer records found yet.")
+            st.info("No Futures Wallet deposit or withdrawal transfer records found yet.", icon=":material/info:")
         else:
-            tr_filter = st.radio(
+            tr_filter = st.selectbox(
                 "Filter Transfers",
                 ["All Transfers", "Deposits Only", "Withdrawals Only"],
-                horizontal=True,
                 key="funds_transfers_filter",
                 label_visibility="collapsed",
             )
@@ -3389,7 +4060,8 @@ elif active_section == "💰 Funds":
             )
             st.dataframe(tr_df, use_container_width=True, hide_index=True)
             st.download_button(
-                "⬇️ Download Transfers CSV",
+                "Download Transfers CSV",
+                icon=":material/download:",
                 data=tr_df.to_csv(index=False).encode("utf-8"),
                 file_name=f"coindcx_futures_transfers_{datetime.now(IST).strftime('%Y%m%d')}.csv",
                 mime="text/csv",
@@ -3399,12 +4071,13 @@ elif active_section == "💰 Funds":
     with ftab_mo:
         mo_rows = list(funds_summary.get("monthly_rows") or [])
         if not mo_rows:
-            st.info("No monthly Futures transaction history available yet.")
+            st.info("No monthly Futures transaction history available yet.", icon=":material/info:")
         else:
             mo_df = pd.DataFrame(list(reversed(mo_rows)))  # latest month first
             st.dataframe(mo_df, use_container_width=True, hide_index=True)
             st.download_button(
-                "⬇️ Download Monthly Summary CSV",
+                "Download Monthly Summary CSV",
+                icon=":material/download:",
                 data=mo_df.to_csv(index=False).encode("utf-8"),
                 file_name=f"coindcx_futures_monthly_growth_{datetime.now(IST).strftime('%Y%m%d')}.csv",
                 mime="text/csv",
@@ -3415,7 +4088,18 @@ elif active_section == "💰 Funds":
         r_rows = list(funds_summary.get("reason_rows") or [])
         rec_bal = funds_summary["ledger_reconciled_balance_inr"]
         rec_diff = funds_summary["ledger_reconciliation_diff_inr"]
-        st.markdown("#### 🔍 CoinDCX Ledger Category Audit & Reconciliation")
+        st.html(
+            ui_icons.heading_3d_html(
+                "ledger",
+                "CoinDCX Ledger Category Audit & Reconciliation",
+                size=22,
+                font_size="1.05rem",
+                text_color=text_color,
+                sub_color=subtext_color,
+                margin_top="4px",
+                margin_bottom="6px",
+            )
+        )
         ac1, ac2, ac3 = st.columns(3)
         ac1.metric("Reconciled Ledger Net Sum", f"₹{rec_bal:,.2f}")
         ac2.metric("Live Realized Futures Wallet", f"₹{cur_realized_inr:,.2f}")
@@ -3424,12 +4108,34 @@ elif active_section == "💰 Funds":
             st.dataframe(pd.DataFrame(r_rows), use_container_width=True, hide_index=True)
 
         if funds_summary["spot_balances"]:
-            st.markdown("#### 🪙 CoinDCX Spot / Main Wallet Non-Zero Balances")
+            st.html(
+                ui_icons.heading_3d_html(
+                    "coin",
+                    "CoinDCX Spot / Main Wallet Non-Zero Balances",
+                    size=22,
+                    font_size="1.05rem",
+                    text_color=text_color,
+                    sub_color=subtext_color,
+                    margin_top="8px",
+                    margin_bottom="6px",
+                )
+            )
             st.dataframe(pd.DataFrame(funds_summary["spot_balances"]), use_container_width=True, hide_index=True)
 
         all_desc = list(funds_summary.get("all_rows_desc") or [])
         if all_desc:
-            st.markdown(f"#### 📜 Full Transaction Ledger (Showing latest {min(500, len(all_desc))} of {len(all_desc):,})")
+            st.html(
+                ui_icons.heading_3d_html(
+                    "ledger",
+                    f"Full Transaction Ledger (Showing latest {min(500, len(all_desc))} of {len(all_desc):,})",
+                    size=22,
+                    font_size="1.05rem",
+                    text_color=text_color,
+                    sub_color=subtext_color,
+                    margin_top="8px",
+                    margin_bottom="6px",
+                )
+            )
             search_tx = st.text_input(
                 "Filter ledger by reason, type, currency, or date (e.g. funding, universal, 2026-11)",
                 value="",
@@ -3452,7 +4158,8 @@ elif active_section == "💰 Funds":
                 full_df = full_df[mask_tx].reset_index(drop=True)
             st.dataframe(full_df.head(500), use_container_width=True, hide_index=True)
             st.download_button(
-                "⬇️ Download Complete Ledger CSV",
+                "Download Complete Ledger CSV",
+                icon=":material/download:",
                 data=full_df.to_csv(index=False).encode("utf-8"),
                 file_name=f"coindcx_futures_full_ledger_{datetime.now(IST).strftime('%Y%m%d')}.csv",
                 mime="text/csv",
@@ -3461,11 +4168,12 @@ elif active_section == "💰 Funds":
 
     with ftab_csv:
         st.info(
-            "ℹ️ **Why optional CSV upload?** CoinDCX's REST API exposes your complete **Futures Wallet** history "
+            "**Why optional CSV upload?** CoinDCX's REST API exposes your complete **Futures Wallet** history "
             "(Universal Wallet ↔ Futures transfers, orders & funding — shown automatically above), "
             "but does **not** expose **Bank ↔ CoinDCX Spot INR** deposits/withdrawals via API.\n\n"
             "If you also want to track your total Bank INR Deposits & Withdrawals, export your INR statement CSV from "
-            "**CoinDCX App/Web → Reports / Statement** and upload it below."
+            "**CoinDCX App/Web → Reports / Statement** and upload it below.",
+            icon=":material/info:",
         )
         up_csv = st.file_uploader(
             "Upload CoinDCX INR Deposit / Withdrawal Statement CSV",
@@ -3475,7 +4183,7 @@ elif active_section == "💰 Funds":
         if up_csv is not None:
             parsed_csv = coindcx_engine.parse_coindcx_statement_csv(up_csv.getvalue())
             if not parsed_csv.get("ok"):
-                st.error(f"❌ {parsed_csv.get('error')}")
+                st.error(f"{parsed_csv.get('error')}", icon=":material/error:")
             else:
                 bc1, bc2, bc3 = st.columns(3)
                 bc1.metric("Bank INR Deposited", f"₹{parsed_csv['total_deposited_inr']:,.2f}", f"{parsed_csv['deposit_count']} deposit(s)")
@@ -3491,7 +4199,7 @@ elif active_section == "📈 Chart & Levels":
     if levels:
         _bias = get_cached_bias(selected_pair)
         _bias_name = _bias["bias"]
-        _bias_icon = "🟢" if _bias_name == "BULLISH" else ("🔴" if _bias_name == "BEARISH" else "🟡")
+        _bias_tone = "bull" if _bias_name == "BULLISH" else ("bear" if _bias_name == "BEARISH" else "amber")
 
         k1, k2, k3, k4, k5 = st.columns(5)
         k1.metric("Swing High (SH)", fmt_px(levels["SH"]))
@@ -3500,18 +4208,33 @@ elif active_section == "📈 Chart & Levels":
         k4.metric("Range Low (RL)", fmt_px(levels["RL"]))
         k5.metric("Swing Low (SL)", fmt_px(levels["SL"]))
 
-        st.caption(f"**Daily Trend Bias ({asset_name}):** {_bias_icon} **{_bias_name}** — " + " • ".join(_bias["reasons"]))
+        _bias_reasons_html = ui_icons.md_code_to_html(" • ".join(_bias["reasons"]))
+        st.html(
+            f'<div style="display:flex;align-items:center;gap:8px;font-size:0.80rem;color:{subtext_color};margin:4px 0 8px 0;line-height:1.45;">'
+            f'{ui_icons.icon_3d("compass", size=19, margin_right=0)}'
+            f'<span><b style="color:{text_color};">Daily Trend Bias ({asset_name}):</b> '
+            f'{ui_icons.orb_3d(_bias_tone, size=9)} <b style="color:{text_color};">{_bias_name}</b> — {_bias_reasons_html}</span></div>'
+        )
 
         _ch_strat_opts = {
-            "box_theory": "📦 Box Theory Sweep (+ Shifted Flip)",
-            "ema50_200": "📈 15m 50/200 EMA Pullback",
-            "ema9_vwap_15m": "⚡ 15m 9 EMA + VWAP (Manual)",
+            "box_theory": "Box Theory Sweep (+ Shifted Flip)",
+            "ema50_200": "15m 50/200 EMA Pullback",
+            "ema9_vwap_15m": "15m 9 EMA + VWAP (Manual)",
         }
         _ch_strat_key = f"chart_strategy_{selected_pair}"
         if st.session_state.get(_ch_strat_key) not in _ch_strat_opts:
             st.session_state[_ch_strat_key] = "box_theory"
 
-        cs_col, tf_col, overlay_col, slider_col, live_col, reload_col = st.columns([1.6, 1.5, 1.3, 0.9, 0.9, 0.8])
+        pair_col, cs_col, tf_col, overlay_col, slider_col, live_col, reload_col = st.columns([1.15, 1.6, 0.78, 1.25, 0.85, 0.85, 0.82], vertical_alignment="center")
+        with pair_col:
+            st.selectbox(
+                "Asset",
+                GLOBAL_FUTURES_PAIRS,
+                format_func=lambda p: f"{clean_sym(p)}/USDT{' • OPEN' if p in _active_pos_pairs else ''}",
+                label_visibility="collapsed",
+                key="pair_selector_widget",
+                on_change=_on_pair_dropdown_change,
+            )
         with cs_col:
             chart_strat_id = st.selectbox(
                 "Chart Strategy",
@@ -3523,7 +4246,7 @@ elif active_section == "📈 Chart & Levels":
         with tf_col:
             tf_options = ["1m", "5m", "15m", "1h", "4h", "1d"]
             cur_tf_idx = tf_options.index(st.session_state.chart_timeframe) if st.session_state.chart_timeframe in tf_options else 2
-            selected_tf = st.radio("Timeframe", tf_options, index=cur_tf_idx, horizontal=True, label_visibility="collapsed", key=f"tf_radio_{selected_pair}")
+            selected_tf = st.selectbox("Timeframe", tf_options, index=cur_tf_idx, label_visibility="collapsed", key=f"tf_select_{selected_pair}")
             if selected_tf != st.session_state.chart_timeframe:
                 st.session_state.chart_timeframe = selected_tf
                 st.rerun()
@@ -3537,13 +4260,13 @@ elif active_section == "📈 Chart & Levels":
             candle_count = st.slider("Bars", min_value=30, max_value=150, value=75, step=15, label_visibility="collapsed", key=f"bars_{selected_pair}")
         with live_col:
             chart_auto_refresh = st.toggle(
-                "🟢 Live 10s",
+                "Live 10s",
                 value=True,
                 key=f"chart_auto_refresh_{selected_pair}",
-                help="Auto-refreshes live price line & active candle every 10 seconds while preserving your zoom.",
+                help="Updates only the live price & price-level readout in-place every 10s without refreshing or collapsing an expanded chart.",
             )
         with reload_col:
-            if st.button("🔄 Refresh", key=f"btn_chart_refresh_{selected_pair}", use_container_width=True):
+            if st.button("Refresh", icon=":material/refresh:", key=f"btn_chart_refresh_{selected_pair}", use_container_width=True):
                 get_cached_ticker.clear()
                 st.rerun()
 
@@ -3580,229 +4303,366 @@ elif active_section == "📈 Chart & Levels":
         active_tf = st.session_state.chart_timeframe
         _fetch_bars = max(int(candle_count), 700) if active_tf in ("5m", "15m", "1h") else int(candle_count)
 
+        # Lightweight 10s fragment: dynamically updates ONLY the Live Price & Level distances + in-place Plotly LIVE line.
+        # The Plotly chart itself stays OUTSIDE this fragment so Fullscreen Expand / Zoom / Pan NEVER collapses or resets!
         @st.fragment(run_every="10s" if chart_auto_refresh else None)
         def _render_live_chart_fragment():
             _fresh_tk = fetch_live_ticker(selected_pair) or {}
             _ch_live_px = float(_fresh_tk.get("last_price", 0.0) or 0.0)
             if _ch_live_px <= 0:
                 _ch_live_px = float(live_price or 0.0)
-            df_chart_raw = fetch_coindcx_candles(selected_pair, interval=active_tf, limit=_fetch_bars, sync_live_price=True)
-            if not df_chart_raw.empty:
-                df_chart_raw = df_chart_raw.copy()
-                if _ch_live_px > 0:
-                    _last_i = len(df_chart_raw) - 1
-                    df_chart_raw.at[_last_i, "close"] = _ch_live_px
-                    if _ch_live_px > float(df_chart_raw.at[_last_i, "high"]):
-                        df_chart_raw.at[_last_i, "high"] = _ch_live_px
-                    if _ch_live_px < float(df_chart_raw.at[_last_i, "low"]):
-                        df_chart_raw.at[_last_i, "low"] = _ch_live_px
-                df_chart_raw["EMA9_CALC"] = df_chart_raw["close"].ewm(span=9, adjust=False).mean()
+            _ch_24h = float(_fresh_tk.get("change_24h", 0.0) or 0.0)
+            _ch_24h_col = "#10b981" if _ch_24h >= 0 else "#ef4444"
+            _ch_upd_ts = datetime.now(IST).strftime("%H:%M:%S IST")
+            _ch_state_lbl = "Live price ticks: 10s ON (chart stays locked when expanded)" if chart_auto_refresh else "Live price ticks: Paused"
+            _dist_parts = []
+            if _ch_live_px > 0:
+                for _dk, _dlbl in (("RH", "RH"), ("MID", "MID"), ("RL", "RL")):
+                    _dv = float(levels.get(_dk, 0.0) or 0.0)
+                    if _dv > 0:
+                        _dpct = ((_ch_live_px - _dv) / _dv) * 100.0
+                        _dist_parts.append(f"{_dlbl}: <code>{_dpct:+.2f}%</code>")
+            _dist_html = (" &nbsp;•&nbsp; " + " | ".join(_dist_parts)) if _dist_parts else ""
+            st.html(
+                f'<div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;'
+                f'font-size:0.80rem;color:{subtext_color};margin:2px 0 6px 0;padding:6px 11px;'
+                f'background:{card_bg};border:1px solid {card_border};border-radius:9px;">'
+                f'<span style="display:inline-flex;align-items:center;gap:7px;flex-wrap:wrap;">'
+                f'{ui_icons.orb_3d("bull" if chart_auto_refresh else "neutral", size=9)}'
+                f'<b style="color:{text_color};">Live {asset_name}/USDT:</b> '
+                f'<b style="color:{text_color};font-size:0.92rem;">{fmt_px(_ch_live_px)}</b> '
+                f'<span style="color:{_ch_24h_col};font-weight:700;">({_ch_24h:+.2f}% 24h)</span>'
+                f'{_dist_html}'
+                f'</span>'
+                f'<span style="font-size:0.75rem;">Updated <code>{_ch_upd_ts}</code> • {_ch_state_lbl}</span>'
+                f'</div>'
+            )
+            if _ch_live_px > 0:
                 try:
-                    _vw_c, _vs_c, _ = strategy_registry._compute_weekly_vwap_and_std(df_chart_raw)
-                    df_chart_raw["VWAP_CALC"] = _vw_c
-                    df_chart_raw["VWAP_U05"] = _vw_c + 0.50 * _vs_c
-                    df_chart_raw["VWAP_L05"] = _vw_c - 0.50 * _vs_c
+                    import streamlit.components.v1 as _st_components
+                    _px_lbl = fmt_px(_ch_live_px).replace('"', "")
+                    _st_components.html(
+                        f"""
+                        <script>
+                        (function() {{
+                            try {{
+                                const livePx = {float(_ch_live_px)};
+                                const liveLbl = "<b>LIVE: {_px_lbl}</b>";
+                                const doc = window.parent.document;
+                                const plots = doc.querySelectorAll('.js-plotly-plot');
+                                if (!plots || !plots.length) return;
+                                const gd = doc.querySelector('.st-key-live_candlestick_chart_wrap .js-plotly-plot') || plots[0];
+                                const Plotly = window.parent.Plotly;
+                                if (gd && Plotly && gd.layout) {{
+                                    const relayoutUpdate = {{}};
+                                    const shapes = gd.layout.shapes || [];
+                                    for (let i = 0; i < shapes.length; i++) {{
+                                        const sh = shapes[i];
+                                        if (sh && sh.type === 'line' && sh.line && sh.line.color === '#3b82f6' && sh.line.dash === 'dashdot') {{
+                                            relayoutUpdate['shapes[' + i + '].y0'] = livePx;
+                                            relayoutUpdate['shapes[' + i + '].y1'] = livePx;
+                                        }}
+                                    }}
+                                    const anns = gd.layout.annotations || [];
+                                    for (let j = 0; j < anns.length; j++) {{
+                                        const an = anns[j];
+                                        if (an && typeof an.text === 'string' && an.text.indexOf('LIVE:') !== -1) {{
+                                            relayoutUpdate['annotations[' + j + '].y'] = livePx;
+                                            relayoutUpdate['annotations[' + j + '].text'] = liveLbl;
+                                        }}
+                                    }}
+                                    if (Object.keys(relayoutUpdate).length > 0) {{
+                                        Plotly.relayout(gd, relayoutUpdate);
+                                    }}
+                                    if (gd.data && gd.data.length > 0 && gd.data[0].type === 'candlestick') {{
+                                        const c0 = gd.data[0];
+                                        const n = (c0.close || []).length;
+                                        if (n > 0) {{
+                                            const newClose = Array.from(c0.close);
+                                            const newHigh = Array.from(c0.high);
+                                            const newLow = Array.from(c0.low);
+                                            newClose[n - 1] = livePx;
+                                            if (livePx > newHigh[n - 1]) newHigh[n - 1] = livePx;
+                                            if (livePx < newLow[n - 1]) newLow[n - 1] = livePx;
+                                            Plotly.restyle(gd, {{ close: [newClose], high: [newHigh], low: [newLow] }}, [0]);
+                                        }}
+                                    }}
+                                }} else if (gd) {{
+                                    // Fallback DOM label sync when Plotly is webpack-scoped: update LIVE badge text without re-mounting
+                                    const texts = gd.querySelectorAll('g.annotation-text-g text');
+                                    texts.forEach(function(t) {{
+                                        if (t.textContent && t.textContent.indexOf('LIVE:') !== -1) {{
+                                            t.textContent = 'LIVE: {_px_lbl}';
+                                        }}
+                                    }});
+                                }}
+                            }} catch (e) {{}}
+                        }})();
+                        </script>
+                        """,
+                        height=0,
+                        width=0,
+                    )
                 except Exception:
-                    df_chart_raw["VWAP_CALC"] = df_chart_raw["close"]
-                    df_chart_raw["VWAP_U05"] = df_chart_raw["close"]
-                    df_chart_raw["VWAP_L05"] = df_chart_raw["close"]
-                df_chart_raw["EMA50_CALC"] = df_chart_raw["close"].ewm(span=50, adjust=False).mean()
-                df_chart_raw["EMA200_CALC"] = df_chart_raw["close"].ewm(span=200, adjust=False).mean()
-                df_chart = df_chart_raw.iloc[-int(candle_count):].reset_index(drop=True)
-                ts_series = pd.to_datetime(df_chart["timestamp"], unit="ms")
-                _ch_upd_ts = datetime.now(IST).strftime("%H:%M:%S IST")
-                _ch_state_lbl = "Auto-refresh: 10s ON" if chart_auto_refresh else "Auto-refresh: Paused"
-                st.caption(
-                    f"🟢 **Live {asset_name}/USDT:** `{fmt_px(_ch_live_px)}` &nbsp;•&nbsp; "
-                    f"Updated `{_ch_upd_ts}` ({_ch_state_lbl})"
-                )
-                fig = go.Figure()
-
-                fig.add_hrect(y0=levels["RH"], y1=levels["SH"], fillcolor="rgba(239,68,68,0.12)", line_width=0, layer="below")
-                fig.add_hrect(y0=levels["SL"], y1=levels["RL"], fillcolor="rgba(16,185,129,0.12)", line_width=0, layer="below")
-                if isinstance(_ch_reconfig, dict):
-                    if _ch_reconfig.get("state") == "SHIFTED_UP":
-                        fig.add_hrect(y0=_ch_reconfig["SL"], y1=_ch_reconfig["RL"], fillcolor="rgba(6,182,212,0.14)", line_width=0, layer="below")
-                    elif _ch_reconfig.get("state") == "SHIFTED_DOWN":
-                        fig.add_hrect(y0=_ch_reconfig["RH"], y1=_ch_reconfig["SH"], fillcolor="rgba(245,158,11,0.14)", line_width=0, layer="below")
-
-                fig.add_trace(go.Candlestick(
-                    x=ts_series, open=df_chart["open"], high=df_chart["high"], low=df_chart["low"], close=df_chart["close"],
-                    name=f"{asset_name} ({active_tf})",
-                    increasing_line_color=candle_up, increasing_fillcolor=candle_up,
-                    decreasing_line_color=candle_down, decreasing_fillcolor=candle_down
-                ))
-
-                # Always plot 9 EMA, Weekly VWAP, 50 EMA, 200 EMA curves (highlight 9 EMA + VWAP or 50/200 per active chart strategy)
-                _w_9vwap = 2.4 if chart_strat_id == "ema9_vwap_15m" else 1.2
-                _w_50200 = 2.2 if chart_strat_id == "ema50_200" else 1.6
-                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA9_CALC"], mode="lines", name="9 EMA", line=dict(color="#06b6d4", width=_w_9vwap)))
-                fig.add_trace(go.Scatter(
-                    x=ts_series, y=df_chart["VWAP_CALC"], mode="lines", name="Weekly VWAP",
-                    line=dict(color="#facc15", width=_w_9vwap, dash="solid" if chart_strat_id == "ema9_vwap_15m" else "dash"),
-                ))
-                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name="50 EMA", line=dict(color="#8b5cf6", width=_w_50200)))
-                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA200_CALC"], mode="lines", name="200 EMA", line=dict(color="#f59e0b", width=_w_50200, dash="dot")))
-
-                # Plot ±0.5σ VWAP Balance Band and 9 EMA / VWAP crossovers when 15m 9 EMA + VWAP strategy is selected
-                if chart_strat_id == "ema9_vwap_15m":
-                    fig.add_trace(go.Scatter(
-                        x=ts_series, y=df_chart["VWAP_U05"], mode="lines", name="+0.5σ VWAP Band",
-                        line=dict(color="rgba(250,204,21,0.45)", width=1.0, dash="dot"),
-                    ))
-                    fig.add_trace(go.Scatter(
-                        x=ts_series, y=df_chart["VWAP_L05"], mode="lines", name="-0.5σ VWAP Band",
-                        line=dict(color="rgba(250,204,21,0.45)", width=1.0, dash="dot"),
-                        fill="tonexty", fillcolor="rgba(250,204,21,0.08)",
-                    ))
-                if chart_strat_id == "ema9_vwap_15m" and len(df_chart) >= 3:
-                    _e9_l = df_chart["EMA9_CALC"].tolist()
-                    _vw_l = df_chart["VWAP_CALC"].tolist()
-                    _up_x, _up_y, _dn_x, _dn_y = [], [], [], []
-                    for _ci in range(1, len(df_chart)):
-                        if _e9_l[_ci - 1] <= _vw_l[_ci - 1] and _e9_l[_ci] > _vw_l[_ci]:
-                            _up_x.append(ts_series.iloc[_ci])
-                            _up_y.append(float(df_chart.iloc[_ci]["low"]) * 0.9985)
-                        elif _e9_l[_ci - 1] >= _vw_l[_ci - 1] and _e9_l[_ci] < _vw_l[_ci]:
-                            _dn_x.append(ts_series.iloc[_ci])
-                            _dn_y.append(float(df_chart.iloc[_ci]["high"]) * 1.0015)
-                    if _up_x:
-                        fig.add_trace(go.Scatter(
-                            x=_up_x, y=_up_y, mode="markers", name="9/VWAP Bull Cross",
-                            marker=dict(symbol="triangle-up", size=11, color="#10b981"),
-                        ))
-                    if _dn_x:
-                        fig.add_trace(go.Scatter(
-                            x=_dn_x, y=_dn_y, mode="markers", name="9/VWAP Bear Cross",
-                            marker=dict(symbol="triangle-down", size=11, color="#ef4444"),
-                        ))
-
-                for lbl, key_l, col_l, dsh in [
-                    ("SH", "SH", "#ef4444", "dash"),
-                    ("RH", "RH", "#f97316", "solid"),
-                    ("MID", "MID", "#0284c7", "dot"),
-                    ("RL", "RL", "#10b981", "solid"),
-                    ("SL", "SL", "#059669", "dash"),
-                ]:
-                    fig.add_hline(
-                        y=levels[key_l], line_dash=dsh, line_color=col_l, line_width=1.8,
-                        annotation_text=f"<b>{lbl}: {fmt_px(levels[key_l])}</b>",
-                        annotation_position="top left" if key_l in ("SH", "RH", "MID") else "bottom left",
-                        annotation_bgcolor=col_l, annotation_font=dict(size=10, color="#ffffff")
-                    )
-                if isinstance(_ch_reconfig, dict):
-                    _rc_up = (_ch_reconfig.get("state") == "SHIFTED_UP")
-                    _flip_lines = (
-                        [
-                            ("Flip RH", "RH", "#06b6d4", "dashdot"),
-                            ("Flip MID", "MID", "#0ea5e9", "dot"),
-                            ("Flip RL (New Buy)", "RL", "#14b8a6", "dashdot"),
-                            ("Flip SL", "SL", "#0d9488", "dash"),
-                        ]
-                        if _rc_up
-                        else [
-                            ("Flip SH", "SH", "#d97706", "dash"),
-                            ("Flip RH (New Sell)", "RH", "#f59e0b", "dashdot"),
-                            ("Flip MID", "MID", "#0ea5e9", "dot"),
-                            ("Flip RL", "RL", "#fbbf24", "dashdot"),
-                        ]
-                    )
-                    for _flbl, _fkl, _fcol, _fdsh in _flip_lines:
-                        fig.add_hline(
-                            y=_ch_reconfig[_fkl], line_dash=_fdsh, line_color=_fcol, line_width=1.7, opacity=0.92,
-                            annotation_text=f"<b>🔄 {_flbl}: {fmt_px(_ch_reconfig[_fkl])}</b>",
-                            annotation_position="top left" if _fkl in ("SH", "RH", "MID") else "bottom left",
-                            annotation_bgcolor=_fcol, annotation_font=dict(size=9, color="#0f172a" if _fcol == "#fbbf24" else "#ffffff"),
-                        )
-
-                if _ch_live_px > 0:
-                    fig.add_hline(
-                        y=_ch_live_px, line_dash="dashdot", line_color="#3b82f6", line_width=2,
-                        annotation_text=f"<b>LIVE: {fmt_px(_ch_live_px)}</b>",
-                        annotation_position="top right", annotation_bgcolor="#2563eb",
-                        annotation_font=dict(size=11, color="#ffffff")
-                    )
-
-                if "BUY" in overlay_mode or "Both" in overlay_mode:
-                    fig.add_hline(y=b_setup["entry"], line_color="#10b981", line_width=1.6, annotation_text=f"BUY Entry: {fmt_px(b_setup['entry'])}", annotation_position="bottom right")
-                    fig.add_hline(y=b_setup["tp1"], line_dash="dot", line_color="#38bdf8", line_width=1.2, annotation_text=f"BUY TP1: {fmt_px(b_setup['tp1'])}", annotation_position="top right")
-                    fig.add_hline(y=b_setup["stop_loss"], line_dash="dash", line_color="#ef4444", line_width=1.5, annotation_text=f"BUY SL: {fmt_px(b_setup['stop_loss'])}", annotation_position="bottom right")
-                if "SELL" in overlay_mode or "Both" in overlay_mode:
-                    fig.add_hline(y=s_setup["entry"], line_color="#f43f5e", line_width=1.6, annotation_text=f"SELL Entry: {fmt_px(s_setup['entry'])}", annotation_position="top right")
-                    fig.add_hline(y=s_setup["tp1"], line_dash="dot", line_color="#38bdf8", line_width=1.2, annotation_text=f"SELL TP1: {fmt_px(s_setup['tp1'])}", annotation_position="bottom right")
-                    fig.add_hline(y=s_setup["stop_loss"], line_dash="dash", line_color="#f97316", line_width=1.5, annotation_text=f"SELL SL: {fmt_px(s_setup['stop_loss'])}", annotation_position="top right")
-
-                fig.update_layout(
-                    height=480,
-                    template="plotly_dark" if not is_light_theme else "plotly_white",
-                    paper_bgcolor=plot_paper, plot_bgcolor=plot_bg, showlegend=True,
-                    uirevision=f"{selected_pair}_{active_tf}_{chart_strat_id}",
-                    legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, font=dict(size=10)),
-                    xaxis=dict(rangeslider=dict(visible=False), gridcolor=plot_grid, tickfont=dict(color=axis_font, size=10)),
-                    yaxis=dict(gridcolor=plot_grid, side="right", tickfont=dict(color=axis_font, size=10)),
-                    margin=dict(l=10, r=10, t=28, b=15),
-                    hovermode="x unified"
-                )
-                st.plotly_chart(fig, use_container_width=True)
-            else:
-                st.error(f"Could not load {active_tf} candles for {selected_pair}.")
+                    pass
 
         _render_live_chart_fragment()
 
+        # Render the full candlestick Plotly figure ONCE outside the 10s fragment so Fullscreen Expand NEVER collapses!
+        _ch_live_px = float(live_price or 0.0)
+        df_chart_raw = fetch_coindcx_candles(selected_pair, interval=active_tf, limit=_fetch_bars, sync_live_price=True)
+        if not df_chart_raw.empty:
+            df_chart_raw = df_chart_raw.copy()
+            if _ch_live_px > 0:
+                _last_i = len(df_chart_raw) - 1
+                df_chart_raw.at[_last_i, "close"] = _ch_live_px
+                if _ch_live_px > float(df_chart_raw.at[_last_i, "high"]):
+                    df_chart_raw.at[_last_i, "high"] = _ch_live_px
+                if _ch_live_px < float(df_chart_raw.at[_last_i, "low"]):
+                    df_chart_raw.at[_last_i, "low"] = _ch_live_px
+            df_chart_raw["EMA9_CALC"] = df_chart_raw["close"].ewm(span=9, adjust=False).mean()
+            try:
+                _vw_c, _vs_c, _ = strategy_registry._compute_weekly_vwap_and_std(df_chart_raw)
+                df_chart_raw["VWAP_CALC"] = _vw_c
+                df_chart_raw["VWAP_U05"] = _vw_c + 0.50 * _vs_c
+                df_chart_raw["VWAP_L05"] = _vw_c - 0.50 * _vs_c
+            except Exception:
+                df_chart_raw["VWAP_CALC"] = df_chart_raw["close"]
+                df_chart_raw["VWAP_U05"] = df_chart_raw["close"]
+                df_chart_raw["VWAP_L05"] = df_chart_raw["close"]
+            df_chart_raw["EMA50_CALC"] = df_chart_raw["close"].ewm(span=50, adjust=False).mean()
+            df_chart_raw["EMA200_CALC"] = df_chart_raw["close"].ewm(span=200, adjust=False).mean()
+            df_chart = df_chart_raw.iloc[-int(candle_count):].reset_index(drop=True)
+            ts_series = pd.to_datetime(df_chart["timestamp"], unit="ms")
+            fig = go.Figure()
+
+            fig.add_hrect(y0=levels["RH"], y1=levels["SH"], fillcolor="rgba(239,68,68,0.12)", line_width=0, layer="below")
+            fig.add_hrect(y0=levels["SL"], y1=levels["RL"], fillcolor="rgba(16,185,129,0.12)", line_width=0, layer="below")
+            if isinstance(_ch_reconfig, dict):
+                if _ch_reconfig.get("state") == "SHIFTED_UP":
+                    fig.add_hrect(y0=_ch_reconfig["SL"], y1=_ch_reconfig["RL"], fillcolor="rgba(6,182,212,0.14)", line_width=0, layer="below")
+                elif _ch_reconfig.get("state") == "SHIFTED_DOWN":
+                    fig.add_hrect(y0=_ch_reconfig["RH"], y1=_ch_reconfig["SH"], fillcolor="rgba(245,158,11,0.14)", line_width=0, layer="below")
+
+            fig.add_trace(go.Candlestick(
+                x=ts_series, open=df_chart["open"], high=df_chart["high"], low=df_chart["low"], close=df_chart["close"],
+                name=f"{asset_name} ({active_tf})",
+                increasing_line_color=candle_up, increasing_fillcolor=candle_up,
+                decreasing_line_color=candle_down, decreasing_fillcolor=candle_down
+            ))
+
+            # Always plot 9 EMA, Weekly VWAP, 50 EMA, 200 EMA curves (highlight 9 EMA + VWAP or 50/200 per active chart strategy)
+            _w_9vwap = 2.4 if chart_strat_id == "ema9_vwap_15m" else 1.2
+            _w_50200 = 2.2 if chart_strat_id == "ema50_200" else 1.6
+            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA9_CALC"], mode="lines", name="9 EMA", line=dict(color="#06b6d4", width=_w_9vwap)))
+            fig.add_trace(go.Scatter(
+                x=ts_series, y=df_chart["VWAP_CALC"], mode="lines", name="Weekly VWAP",
+                line=dict(color="#facc15", width=_w_9vwap, dash="solid" if chart_strat_id == "ema9_vwap_15m" else "dash"),
+            ))
+            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name="50 EMA", line=dict(color="#8b5cf6", width=_w_50200)))
+            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA200_CALC"], mode="lines", name="200 EMA", line=dict(color="#f59e0b", width=_w_50200, dash="dot")))
+
+            # Plot ±0.5σ VWAP Balance Band and 9 EMA / VWAP crossovers when 15m 9 EMA + VWAP strategy is selected
+            if chart_strat_id == "ema9_vwap_15m":
+                fig.add_trace(go.Scatter(
+                    x=ts_series, y=df_chart["VWAP_U05"], mode="lines", name="+0.5σ VWAP Band",
+                    line=dict(color="rgba(250,204,21,0.45)", width=1.0, dash="dot"),
+                ))
+                fig.add_trace(go.Scatter(
+                    x=ts_series, y=df_chart["VWAP_L05"], mode="lines", name="-0.5σ VWAP Band",
+                    line=dict(color="rgba(250,204,21,0.45)", width=1.0, dash="dot"),
+                    fill="tonexty", fillcolor="rgba(250,204,21,0.08)",
+                ))
+            if chart_strat_id == "ema9_vwap_15m" and len(df_chart) >= 3:
+                _e9_l = df_chart["EMA9_CALC"].tolist()
+                _vw_l = df_chart["VWAP_CALC"].tolist()
+                _up_x, _up_y, _dn_x, _dn_y = [], [], [], []
+                for _ci in range(1, len(df_chart)):
+                    if _e9_l[_ci - 1] <= _vw_l[_ci - 1] and _e9_l[_ci] > _vw_l[_ci]:
+                        _up_x.append(ts_series.iloc[_ci])
+                        _up_y.append(float(df_chart.iloc[_ci]["low"]) * 0.9985)
+                    elif _e9_l[_ci - 1] >= _vw_l[_ci - 1] and _e9_l[_ci] < _vw_l[_ci]:
+                        _dn_x.append(ts_series.iloc[_ci])
+                        _dn_y.append(float(df_chart.iloc[_ci]["high"]) * 1.0015)
+                if _up_x:
+                    fig.add_trace(go.Scatter(
+                        x=_up_x, y=_up_y, mode="markers", name="9/VWAP Bull Cross",
+                        marker=dict(symbol="triangle-up", size=11, color="#10b981"),
+                    ))
+                if _dn_x:
+                    fig.add_trace(go.Scatter(
+                        x=_dn_x, y=_dn_y, mode="markers", name="9/VWAP Bear Cross",
+                        marker=dict(symbol="triangle-down", size=11, color="#ef4444"),
+                    ))
+
+            for lbl, key_l, col_l, dsh in [
+                ("SH", "SH", "#ef4444", "dash"),
+                ("RH", "RH", "#f97316", "solid"),
+                ("MID", "MID", "#0284c7", "dot"),
+                ("RL", "RL", "#10b981", "solid"),
+                ("SL", "SL", "#059669", "dash"),
+            ]:
+                fig.add_hline(
+                    y=levels[key_l], line_dash=dsh, line_color=col_l, line_width=1.8,
+                    annotation_text=f"<b>{lbl}: {fmt_px(levels[key_l])}</b>",
+                    annotation_position="top left" if key_l in ("SH", "RH", "MID") else "bottom left",
+                    annotation_bgcolor=col_l, annotation_font=dict(size=10, color="#ffffff")
+                )
+            if isinstance(_ch_reconfig, dict):
+                _rc_up = (_ch_reconfig.get("state") == "SHIFTED_UP")
+                _flip_lines = (
+                    [
+                        ("Flip RH", "RH", "#06b6d4", "dashdot"),
+                        ("Flip MID", "MID", "#0ea5e9", "dot"),
+                        ("Flip RL (New Buy)", "RL", "#14b8a6", "dashdot"),
+                        ("Flip SL", "SL", "#0d9488", "dash"),
+                    ]
+                    if _rc_up
+                    else [
+                        ("Flip SH", "SH", "#d97706", "dash"),
+                        ("Flip RH (New Sell)", "RH", "#f59e0b", "dashdot"),
+                        ("Flip MID", "MID", "#0ea5e9", "dot"),
+                        ("Flip RL", "RL", "#fbbf24", "dashdot"),
+                    ]
+                )
+                for _flbl, _fkl, _fcol, _fdsh in _flip_lines:
+                    fig.add_hline(
+                        y=_ch_reconfig[_fkl], line_dash=_fdsh, line_color=_fcol, line_width=1.7, opacity=0.92,
+                        annotation_text=f"<b>{_flbl}: {fmt_px(_ch_reconfig[_fkl])}</b>",
+                        annotation_position="top left" if _fkl in ("SH", "RH", "MID") else "bottom left",
+                        annotation_bgcolor=_fcol, annotation_font=dict(size=9, color="#0f172a" if _fcol == "#fbbf24" else "#ffffff"),
+                    )
+
+            if _ch_live_px > 0:
+                fig.add_hline(
+                    y=_ch_live_px, line_dash="dashdot", line_color="#3b82f6", line_width=2,
+                    annotation_text=f"<b>LIVE: {fmt_px(_ch_live_px)}</b>",
+                    annotation_position="top right", annotation_bgcolor="#2563eb",
+                    annotation_font=dict(size=11, color="#ffffff")
+                )
+
+            _ann_bg = "rgba(255,255,255,0.90)" if is_light_theme else "rgba(15,23,42,0.86)"
+            _ann_font = dict(size=10, color=text_color)
+            if "BUY" in overlay_mode or "Both" in overlay_mode:
+                fig.add_hline(y=b_setup["entry"], line_color="#10b981", line_width=1.6, annotation_text=f"BUY Entry: {fmt_px(b_setup['entry'])}", annotation_position="bottom right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
+                fig.add_hline(y=b_setup["tp1"], line_dash="dot", line_color="#0284c7" if is_light_theme else "#38bdf8", line_width=1.2, annotation_text=f"BUY TP1: {fmt_px(b_setup['tp1'])}", annotation_position="top right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
+                fig.add_hline(y=b_setup["stop_loss"], line_dash="dash", line_color="#ef4444", line_width=1.5, annotation_text=f"BUY SL: {fmt_px(b_setup['stop_loss'])}", annotation_position="bottom right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
+            if "SELL" in overlay_mode or "Both" in overlay_mode:
+                fig.add_hline(y=s_setup["entry"], line_color="#f43f5e", line_width=1.6, annotation_text=f"SELL Entry: {fmt_px(s_setup['entry'])}", annotation_position="top right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
+                fig.add_hline(y=s_setup["tp1"], line_dash="dot", line_color="#0284c7" if is_light_theme else "#38bdf8", line_width=1.2, annotation_text=f"SELL TP1: {fmt_px(s_setup['tp1'])}", annotation_position="bottom right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
+                fig.add_hline(y=s_setup["stop_loss"], line_dash="dash", line_color="#f97316", line_width=1.5, annotation_text=f"SELL SL: {fmt_px(s_setup['stop_loss'])}", annotation_position="top right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
+
+            fig.update_layout(
+                height=480,
+                template="plotly_dark" if not is_light_theme else "plotly_white",
+                paper_bgcolor=plot_paper, plot_bgcolor=plot_bg, showlegend=True,
+                dragmode="pan",
+                uirevision=f"{selected_pair}_{active_tf}_{chart_strat_id}",
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, font=dict(size=10)),
+                xaxis=dict(
+                    rangeslider=dict(visible=False),
+                    fixedrange=False,
+                    gridcolor=plot_grid,
+                    tickfont=dict(color=axis_font, size=10),
+                    showspikes=True,
+                    spikemode="across",
+                    spikesnap="cursor",
+                    spikethickness=1,
+                    spikecolor=subtext_color,
+                ),
+                yaxis=dict(
+                    fixedrange=False,
+                    gridcolor=plot_grid,
+                    side="right",
+                    tickfont=dict(color=axis_font, size=10),
+                    showspikes=True,
+                    spikemode="across",
+                    spikesnap="cursor",
+                    spikethickness=1,
+                    spikecolor=subtext_color,
+                ),
+                margin=dict(l=10, r=10, t=28, b=15),
+                hovermode="x",
+            )
+            with st.container(key="live_candlestick_chart_wrap"):
+                st.plotly_chart(
+                    fig,
+                    use_container_width=True,
+                    key=f"plotly_chart_{selected_pair}_{active_tf}_{chart_strat_id}",
+                    config={
+                        "scrollZoom": True,
+                        "displayModeBar": True,
+                        "displaylogo": False,
+                        "doubleClick": "reset",
+                        "responsive": True,
+                        "modeBarButtonsToRemove": ["lasso2d", "select2d"],
+                    },
+                )
+        else:
+            st.error(f"Could not load {active_tf} candles for {selected_pair}.")
+
         if isinstance(_ch_reconfig, dict):
             if _ch_reconfig.get("state") == "SHIFTED_UP":
-                _ch_rc_txt = (
-                    f"🔄 **Broken Upper Box ({_ch_reconfig['trigger']} — Manual Shifted-Box Flip):** "
-                    f"AutoTrade RH/SH short fades are **BLOCKED**. Old resistance flipped to Support: "
-                    f"Flip RL `{fmt_px(_ch_reconfig['RL'])}` / Flip SL `{fmt_px(_ch_reconfig['SL'])}` → "
-                    f"Flip MID `{fmt_px(_ch_reconfig['MID'])}` → Flip RH `{fmt_px(_ch_reconfig['RH'])}` (Manual Only)."
+                _ch_rc_title = f"Broken Upper Box ({_ch_reconfig['trigger']} — Manual Shifted-Box Flip)"
+                _ch_rc_body = (
+                    f"AutoTrade RH/SH short fades are BLOCKED. Old resistance flipped to Support: "
+                    f"Flip RL {fmt_px(_ch_reconfig['RL'])} / Flip SL {fmt_px(_ch_reconfig['SL'])} → "
+                    f"Flip MID {fmt_px(_ch_reconfig['MID'])} → Flip RH {fmt_px(_ch_reconfig['RH'])} (Manual Only)."
                 )
             else:
-                _ch_rc_txt = (
-                    f"🔄 **Broken Lower Box ({_ch_reconfig['trigger']} — Manual Shifted-Box Flip):** "
-                    f"AutoTrade RL/SL long fades are **BLOCKED**. Old support flipped to Resistance: "
-                    f"Flip RH `{fmt_px(_ch_reconfig['RH'])}` / Flip SH `{fmt_px(_ch_reconfig['SH'])}` → "
-                    f"Flip MID `{fmt_px(_ch_reconfig['MID'])}` → Flip RL `{fmt_px(_ch_reconfig['RL'])}` (Manual Only)."
+                _ch_rc_title = f"Broken Lower Box ({_ch_reconfig['trigger']} — Manual Shifted-Box Flip)"
+                _ch_rc_body = (
+                    f"AutoTrade RL/SL long fades are BLOCKED. Old support flipped to Resistance: "
+                    f"Flip RH {fmt_px(_ch_reconfig['RH'])} / Flip SH {fmt_px(_ch_reconfig['SH'])} → "
+                    f"Flip MID {fmt_px(_ch_reconfig['MID'])} → Flip RL {fmt_px(_ch_reconfig['RL'])} (Manual Only)."
                 )
-            st.info(_ch_rc_txt.replace("$", "\\$"))
+            st.html(ui_icons.banner_3d_html("sync", _ch_rc_title, _ch_rc_body, tone="info", is_light=is_light_theme, compact=True))
 
-        # ✋ Manual Quick-Execute directly from Chart & Levels tab (Box Sweep • 15m 50/200 EMA • 15m 9 EMA + VWAP)
+        # Manual Quick-Execute directly from Chart & Levels tab (Box Sweep • 15m 50/200 EMA • 15m 9 EMA + VWAP)
         if True:
             with st.container(border=True):
                 _ch_strat_obj = strategy_registry.get_strategy(chart_strat_id)
                 _ch_wallet = get_cached_balance()
-                _ch_man_badge = "✋ Manual Only (No AutoTrade)" if chart_strat_id == "ema9_vwap_15m" else "✋ Manual Execution Panel"
-                st.markdown(
-                    f"#### 🎯 Manual Quick-Execute from Chart — `{asset_name}/USDT` ({_ch_strat_obj.name}) "
-                    f"&nbsp;<span style='font-size:0.78rem;padding:2px 8px;border-radius:10px;background:rgba(245,158,11,0.16);color:#f59e0b;font-weight:700;'>{_ch_man_badge}</span>",
-                    unsafe_allow_html=True,
+                _ch_man_badge = "Manual Only (No AutoTrade)" if chart_strat_id == "ema9_vwap_15m" else "Manual Execution Panel"
+                st.html(
+                    f'<div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:8px;">'
+                    f'{ui_icons.icon_3d("manual", size=24, margin_right=0)}'
+                    f'<span style="font-size:1.06rem;font-weight:800;color:{text_color};">Manual Quick-Execute from Chart — <code>{asset_name}/USDT</code> ({_ch_strat_obj.name})</span>'
+                    f'<span style="font-size:0.75rem;padding:2px 9px;border-radius:10px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.38);color:#f59e0b;font-weight:700;">{_ch_man_badge}</span>'
+                    f'</div>'
                 )
-                cq_dir_col, cq_mode_col, cq_fill_col, cq_m_col, cq_l_col = st.columns([1.3, 1.3, 1.1, 1.0, 0.9])
+                cq_dir_col, cq_mode_col, cq_fill_col, cq_m_col, cq_l_col = st.columns([1.2, 1.2, 1.0, 1.0, 0.9])
                 _cq_dir_key = f"chart_quick_dir_{selected_pair}"
-                if st.session_state.get(_cq_dir_key) not in ("🟢 BUY / LONG", "🔴 SELL / SHORT"):
-                    st.session_state[_cq_dir_key] = "🟢 BUY / LONG" if _bias_name == "BULLISH" else "🔴 SELL / SHORT"
+                if st.session_state.get(_cq_dir_key) not in ("BUY / LONG", "SELL / SHORT"):
+                    st.session_state[_cq_dir_key] = "BUY / LONG" if _bias_name == "BULLISH" else "SELL / SHORT"
                 with cq_dir_col:
-                    _cq_dir_choice = st.radio(
+                    _cq_dir_choice = st.selectbox(
                         "Direction",
-                        ["🟢 BUY / LONG", "🔴 SELL / SHORT"],
-                        horizontal=True,
+                        ["BUY / LONG", "SELL / SHORT"],
                         key=_cq_dir_key,
                     )
                 with cq_mode_col:
-                    _cq_exec_mode = st.radio(
+                    _cq_mode_opts = ["Live CoinDCX", "Paper Trade"]
+                    _cq_mode_def = 1 if (coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment()) else (0 if _ch_wallet.get("is_live_api") else 1)
+                    _cq_mode_key = f"chart_quick_mode_{selected_pair}"
+                    if _cq_mode_key in st.session_state and st.session_state[_cq_mode_key] not in _cq_mode_opts:
+                        st.session_state[_cq_mode_key] = _cq_mode_opts[_cq_mode_def]
+                    _cq_exec_mode = st.selectbox(
                         "Target",
-                        ["⚡ Live CoinDCX", "📝 Paper Trade"],
-                        index=1 if (coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment()) else (0 if _ch_wallet.get("is_live_api") else 1),
-                        horizontal=True,
-                        key=f"chart_quick_mode_{selected_pair}",
+                        _cq_mode_opts,
+                        index=_cq_mode_def,
+                        key=_cq_mode_key,
                     )
                 with cq_fill_col:
-                    _cq_fill_mode = st.radio(
+                    _cq_fill_opts = ["Limit", "Market"]
+                    _cq_fill_key = f"chart_quick_fill_{selected_pair}"
+                    if _cq_fill_key in st.session_state and st.session_state[_cq_fill_key] not in _cq_fill_opts:
+                        st.session_state[_cq_fill_key] = "Limit"
+                    _cq_fill_mode = st.selectbox(
                         "Order Type",
-                        ["📌 Limit", "⚡ Market"],
+                        _cq_fill_opts,
                         index=0,
-                        horizontal=True,
-                        key=f"chart_quick_fill_{selected_pair}",
+                        key=_cq_fill_key,
                     )
                 with cq_m_col:
                     _cq_margin = st.number_input(
@@ -3858,7 +4718,8 @@ elif active_section == "📈 Chart & Levels":
                 cb1, cb2 = st.columns([1.6, 1.0])
                 with cb1:
                     if st.button(
-                        f"🚀 Execute {_cq_dir} {asset_name} from Chart ({'LIVE' if 'Live' in _cq_exec_mode else 'PAPER'} • {_cq_fill_mode})",
+                        f"Execute {_cq_dir} {asset_name} from Chart ({'LIVE' if 'Live' in _cq_exec_mode else 'PAPER'} • {_cq_fill_mode})",
+                        icon=":material/bolt:",
                         key=f"btn_chart_quick_exec_{selected_pair}_{chart_strat_id}",
                         type="primary",
                         use_container_width=True,
@@ -3870,10 +4731,10 @@ elif active_section == "📈 Chart & Levels":
                         _cq_synced_lock = False
                         if _cq_is_live:
                             if not _ch_wallet.get("is_live_api"):
-                                st.error("❌ CoinDCX API credentials not configured.")
+                                st.error("CoinDCX API credentials not configured.", icon=":material/error:")
                                 _cq_ok = False
                             elif _cq_notional_inr < 2448.0:
-                                st.error(f"❌ Order value (₹{_cq_notional_inr:,.0f}) is below CoinDCX minimum ₹2,448.")
+                                st.error(f"Order value (₹{_cq_notional_inr:,.0f}) is below CoinDCX minimum ₹2,448.", icon=":material/error:")
                                 _cq_ok = False
                             else:
                                 with st.spinner(f"Submitting Chart Manual {_cq_dir} order for {asset_name}..."):
@@ -3909,7 +4770,7 @@ elif active_section == "📈 Chart & Levels":
                                         get_cached_positions.clear()
                                         get_cached_open_orders.clear()
                                     else:
-                                        st.error(f"❌ CoinDCX Chart Execution Failed: {_cq_api_msg}")
+                                        st.error(f"CoinDCX Chart Execution Failed: {_cq_api_msg}", icon=":material/error:")
 
                         if _cq_ok:
                             _cq_ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
@@ -3973,13 +4834,15 @@ elif active_section == "📈 Chart & Levels":
                                     manual_only=(chart_strat_id == "ema9_vwap_15m"),
                                 )
                             st.success(
-                                f"✅ **Chart Manual {_cq_dir} Executed ({'LIVE' if _cq_is_live else 'PAPER'}):** "
+                                f"**Chart Manual {_cq_dir} Executed ({'LIVE' if _cq_is_live else 'PAPER'}):** "
                                 f"{_cq_qty} {asset_name} @ {fmt_px(_cq_e1)} | TP1 {fmt_px(_cq_tp1)} | TP2 {fmt_px(_cq_tp2)} | SL {fmt_px(_cq_sl)}"
-                                + (f" ({_cq_api_msg})" if _cq_api_msg else "")
+                                + (f" ({_cq_api_msg})" if _cq_api_msg else ""),
+                                icon=":material/check_circle:",
                             )
                 with cb2:
                     st.button(
-                        f"🎯 Open Full Ticket in Execute Tab",
+                        "Open Full Ticket in Execute Tab",
+                        icon=":material/target:",
                         key=f"btn_chart_to_exec_{selected_pair}_{chart_strat_id}",
                         use_container_width=True,
                         on_click=_switch_pair_and_nav,
@@ -4001,18 +4864,35 @@ elif active_section == "📈 Chart & Levels":
                         ),
                     )
     else:
-        st.warning(f"Key levels unavailable for {selected_pair}.")
+        st.warning(f"Key levels unavailable for {selected_pair}.", icon=":material/warning:")
 
 # ==============================================================================
 # SECTION 5: MAIN-PARITY 3-SLOT HIGH-VOLATILITY BACKTEST (EXPERIMENT & LAB)
 # ==============================================================================
 elif active_section == "🧪 Backtest":
-    _bt_hdr = (
-        "#### 🧪 Experiment Lab — Main-Parity 1-Slot Backtest (Mirrors Main Funds, Margin, Signals & SL Threshold)"
+    _bt_title = (
+        "Experiment Lab — Main-Parity 1-Slot Backtest"
         if _is_experiment_env
-        else "#### 🧪 1-Slot Portfolio High-Volatility Backtest (Main-Parity Guards & SL Threshold)"
+        else "1-Slot Portfolio High-Volatility Backtest"
     )
-    st.markdown(_bt_hdr)
+    _bt_sub = (
+        "Mirrors Main Funds, Margin, Signals & SL Threshold"
+        if _is_experiment_env
+        else "Main-Parity Guards & SL Threshold"
+    )
+    st.html(
+        ui_icons.heading_3d_html(
+            "backtest",
+            _bt_title,
+            _bt_sub,
+            size=26,
+            font_size="1.15rem",
+            text_color=text_color,
+            sub_color=subtext_color,
+            margin_top="2px",
+            margin_bottom="8px",
+        )
+    )
     _bt_mode_keys = [k for k, _ in strategy_registry.AUTOTRADE_MODE_CHOICES]
     _bt_mode_labels = dict(strategy_registry.AUTOTRADE_MODE_CHOICES)
     if st.session_state.get("bt_multi_strat_mode") not in _bt_mode_keys:
@@ -4070,13 +4950,13 @@ elif active_section == "🧪 Backtest":
         )
 
     st.caption(
-        f"🎯 **Selected Mode:** `{_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)}` • "
+        f"**Selected Mode:** `{_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)}` • "
         f"**Funds:** `₹{bt_wallet_inr:,.2f}` | **Margin/Trade:** `₹{bt_capital:,.0f}` @ `{bt_lev}x` | "
         f"**SL Threshold Lock:** `{bt_sl_threshold_pct:.1f}%/day` (`₹{bt_wallet_inr * bt_sl_threshold_pct / 100.0:,.0f}`) | "
         f"**Slots:** `{bt_max_slots}` (Max 2 EMA + 4h Zone Lock). *Backtest results use historical CoinDCX data and are hypothetical.*"
     )
 
-    if st.button("🏆 Run Main-Parity Portfolio Backtest (All 12 High-Vol Movers)", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
+    if st.button("Run Main-Parity Portfolio Backtest (All 12 High-Vol Movers)", icon=":material/emoji_events:", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
         days_p = int(bt_dur_label.split()[0])
         with st.spinner(f"Simulating {_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)} across 12 High-Vol pairs ({bt_dur_label} @ {bt_lev}x, {bt_sl_threshold_pct:.1f}% SL stop)..."):
             port_res = coindcx_engine.run_portfolio_single_slot_backtest(
@@ -4127,11 +5007,17 @@ elif active_section == "🧪 Backtest":
             _blk_fm = int(_ga.get("blocked_by_free_margin", 0) or 0)
             _blk_z4 = int(_ga.get("blocked_by_4h_zone_lock", 0) or 0)
             _lk_dates_s = ", ".join((_ga.get("locked_dates") or [])[:8])
-            st.info(
-                f"🛡️ **Main-Parity Guards Audit (`{_ga.get('daily_loss_stop_pct', 5.0):.1f}%` SL Threshold):** "
-                f"**{_lk_days} day(s)** hit Daily Loss Stop (`{_blk_sl}` trades blocked{f': {_lk_dates_s}' if _lk_dates_s else ''}) • "
-                f"Slot Cap Blocked: `{_blk_slot}` • Max 2 EMA Cap Blocked: `{_blk_ema}` • "
-                f"<90% Free-Margin Blocked: `{_blk_fm}` • 4h Zone Lock Blocked: `{_blk_z4}`"
+            st.html(
+                ui_icons.banner_3d_html(
+                    "shield",
+                    f"Main-Parity Guards Audit ({_ga.get('daily_loss_stop_pct', 5.0):.1f}% SL Threshold)",
+                    f"{_lk_days} day(s) hit Daily Loss Stop ({_blk_sl} trades blocked{f': {_lk_dates_s}' if _lk_dates_s else ''}) • "
+                    f"Slot Cap Blocked: {_blk_slot} • Max 2 EMA Cap Blocked: {_blk_ema} • "
+                    f"&lt;90% Free-Margin Blocked: {_blk_fm} • 4h Zone Lock Blocked: {_blk_z4}",
+                    tone="info",
+                    is_light=is_light_theme,
+                    compact=True,
+                )
             )
 
         _eq_curve = port_out.get("equity_curve") or []
@@ -4160,7 +5046,7 @@ elif active_section == "🧪 Backtest":
                 template="plotly_dark" if not is_light_theme else "plotly_white",
                 paper_bgcolor=plot_paper, plot_bgcolor=plot_bg,
                 margin=dict(l=10, r=10, t=22, b=10),
-                title=dict(text="📈 Portfolio Wallet Equity Curve (₹)", font=dict(size=13)),
+                title=dict(text="Portfolio Wallet Equity Curve (₹)", font=dict(size=13)),
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
                 hovermode="x unified",
             )
@@ -4172,19 +5058,30 @@ elif active_section == "🧪 Backtest":
             for _sbi, (_s_name, _s_stats) in enumerate(_sb.items()):
                 _sn = float(_s_stats.get("net_pnl_inr", 0.0))
                 _sb_cols[_sbi].metric(
-                    f"📌 {_s_name}",
+                    f"{_s_name}",
                     f"{'+' if _sn >= 0 else ''}₹{_sn:,.2f}",
                     f"{_s_stats.get('trades', 0)}T • {_s_stats.get('wins', 0)}W/{_s_stats.get('losses', 0)}L ({_s_stats.get('win_rate_pct', 0)}% WR)",
                 )
 
         if abs(_used_m - 100000.0) > 1.0:
             st.caption(
-                f"💡 **Margin Scale Note:** Simulated with **₹{_used_m:,.0f}** Single-Trade Margin (`{_used_l}x`) -> **+₹{_tot_net:,.2f}** (`{_tot_roi:+.2f}% ROI`). "
+                f"**Margin Scale Note:** Simulated with **₹{_used_m:,.0f}** Single-Trade Margin (`{_used_l}x`) -> **+₹{_tot_net:,.2f}** (`{_tot_roi:+.2f}% ROI`). "
                 f"At **₹1,00,000 (`₹1L`)** Single-Trade Margin, this exact same `{_tot_roi:+.2f}% ROI` equals **+₹{_eq_1l_profit:,.2f}**."
             )
 
-        # 1. 1-Slot Shared Portfolio Breakdown Table (All 12 Coins + Exact Total Row)
-        st.markdown("##### 1️⃣ 3-Slot Shared Portfolio Breakdown (All 12 Coins — Up to 3 Concurrent Trades Across Portfolio)")
+        # 1. Shared Portfolio Breakdown Table (All 12 Coins + Exact Total Row)
+        st.html(
+            ui_icons.heading_3d_html(
+                "positions",
+                "Shared Portfolio Breakdown (All 12 Coins)",
+                size=22,
+                font_size="1.02rem",
+                text_color=text_color,
+                sub_color=subtext_color,
+                margin_top="8px",
+                margin_bottom="4px",
+            )
+        )
         cs_df = port_out.get("coin_summary_df")
         if cs_df is not None and not cs_df.empty:
             _cs_rows = []
@@ -4237,7 +5134,7 @@ elif active_section == "🧪 Backtest":
         # 2. Standalone Per-Coin Backtest Table (Matches Section B of our 30-Day Report)
         st_df = port_out.get("standalone_summary_df")
         if st_df is not None and not st_df.empty:
-            with st.expander("📊 View Standalone Per-Coin Backtest (If Each Coin Is Traded Individually Without Sharing the 1-Slot Lock)", expanded=True):
+            with st.expander("View Standalone Per-Coin Backtest (If Each Coin Is Traded Individually Without Sharing the 1-Slot Lock)", expanded=True, icon=":material/analytics:"):
                 st.caption(
                     f"Each row below shows that coin's **standalone {bt_dur_label} backtest** (`₹{_used_m:,.0f}` margin @ `{_used_l}x` leverage) "
                     f"when taking all of its own valid setups without waiting on the other 11 coins."
@@ -4273,7 +5170,7 @@ elif active_section == "🧪 Backtest":
                 )
 
         # 3. Individual Portfolio Trades Log (Themed HTML Table)
-        with st.expander(f"📜 View Individual 1-Slot Portfolio Trades ({_tot_tr} Trades)"):
+        with st.expander(f"View Individual 1-Slot Portfolio Trades ({_tot_tr} Trades)", icon=":material/description:"):
             t_df = port_out.get("trades_df")
             if t_df is not None and not t_df.empty:
                 _tr_rows = []
@@ -4309,12 +5206,30 @@ elif active_section == "🧪 Backtest":
 # SECTION 6: GEMINI AI TRADE ADVISOR & GOOGLE SHEET JOURNAL READER
 # ==============================================================================
 elif active_section == "🤖 AI Advisor":
-    st.markdown("### 🤖 Gemini AI Trade Recommendation Bot & Google Sheet Reader")
-    st.caption(
-        "Reads all App-executed trades directly from your **`Crypto_Trades_Journal` Google Sheet** (`Live_Trades` & `Closed_Trades`) "
-        "plus live CoinDCX Futures positions, Daily Box Levels (`SH`, `RH`, `MID`, `RL`, `SL`), `15m 50/200 EMA` trend structure, and "
-        "Daily `50/200 EMA` bias to deliver personalized audits and real-time setup recommendations."
-    )
+    _ai_hdr_l, _ai_hdr_r = st.columns([3.2, 1.0], vertical_alignment="center")
+    with _ai_hdr_l:
+        st.html(
+            ui_icons.heading_3d_html(
+                "ai",
+                "Gemini AI Trade Recommendation Bot & Google Sheet Reader",
+                "Reads Crypto_Trades_Journal, live CoinDCX Futures positions, Daily Box Levels, and 15m 50/200 EMA trend structure.",
+                size=26,
+                font_size="1.18rem",
+                text_color=text_color,
+                sub_color=subtext_color,
+                margin_top="2px",
+                margin_bottom="8px",
+            )
+        )
+    with _ai_hdr_r:
+        st.selectbox(
+            "Focus Asset",
+            GLOBAL_FUTURES_PAIRS,
+            format_func=lambda p: f"{clean_sym(p)} / USDT{' (OPEN)' if p in _active_pos_pairs else ''}",
+            label_visibility="collapsed",
+            key="pair_selector_widget",
+            on_change=_on_pair_dropdown_change,
+        )
 
     # 1. Fetch Google Sheet Trades
     sheet_data = get_cached_sheet_trades()
@@ -4332,35 +5247,43 @@ elif active_section == "🤖 AI Advisor":
     _wr_sh = round((_w_cnt / _tot_cls) * 100.0, 1) if _tot_cls > 0 else 0.0
     _net_sh = float(sheet_data.get("net_realized_pnl_inr", 0.0))
 
-    sh_col1.metric("📄 Sheet Logged Trades", f"{_tot_log}", delta="Live_Trades Tab")
-    sh_col2.metric("✅ Audited Closed Trades", f"{_tot_cls}", delta=f"{_w_cnt}W / {_l_cnt}L ({_wr_sh}% WR)")
+    sh_col1.metric("Sheet Logged Trades", f"{_tot_log}", delta="Live_Trades Tab")
+    sh_col2.metric("Audited Closed Trades", f"{_tot_cls}", delta=f"{_w_cnt}W / {_l_cnt}L ({_wr_sh}% WR)")
     sh_col3.metric(
-        "💰 Sheet Realized PnL",
+        "Sheet Realized PnL",
         f"{'+' if _net_sh >= 0 else ''}₹{_net_sh:,.2f}",
         delta="Closed_Trades Tab",
         delta_color="normal" if _net_sh >= 0 else "inverse",
     )
-    sh_col4.metric("🪙 Active Terminal Pair", f"{asset_name}/USDT", delta=fmt_px(live_price))
+    sh_col4.metric("Active Terminal Pair", f"{asset_name}/USDT", delta=fmt_px(live_price))
 
-    btn_sc1, btn_sc2, btn_sc3 = st.columns([1.2, 1.5, 2.3])
-    if btn_sc1.button("🔄 Refresh Google Sheet", use_container_width=True):
+    btn_sc1, btn_sc2, btn_sc3 = st.columns([1.2, 1.5, 2.3], vertical_alignment="center")
+    if btn_sc1.button("Refresh Google Sheet", icon=":material/refresh:", use_container_width=True):
         get_cached_sheet_trades.clear()
         st.rerun()
-    if btn_sc2.button("📥 Sync App Trades to Sheet", use_container_width=True):
+    if btn_sc2.button("Sync App Trades to Sheet", icon=":material/cloud_sync:", use_container_width=True):
         ok_sync, msg_sync = sync_historical_app_trades_to_sheet()
         get_cached_sheet_trades.clear()
         if ok_sync:
-            st.success(msg_sync)
+            st.success(msg_sync, icon=":material/check_circle:")
         else:
-            st.error(msg_sync)
+            st.error(msg_sync, icon=":material/error:")
         st.rerun()
     with btn_sc3:
         if sheet_data.get("ok"):
-            st.success(f"🟢 Connected to Google Sheet **`{sheet_data.get('sheet_name', 'Crypto_Trades_Journal')}`**")
+            st.html(
+                ui_icons.banner_3d_html(
+                    "bull",
+                    f"Connected to Google Sheet: {sheet_data.get('sheet_name', 'Crypto_Trades_Journal')}",
+                    tone="success",
+                    is_light=is_light_theme,
+                    compact=True,
+                )
+            )
         else:
-            st.error(f"🔴 Sheet Read Error: {sheet_data.get('error')}")
+            st.error(f"Sheet Read Error: {sheet_data.get('error')}", icon=":material/error:")
 
-    with st.expander(f"📋 View All Trades Read from Google Sheet (`Crypto_Trades_Journal` — {_tot_log} Logged, {_tot_cls} Closed)", expanded=False):
+    with st.expander(f"View All Trades Read from Google Sheet (`Crypto_Trades_Journal` — {_tot_log} Logged, {_tot_cls} Closed)", expanded=False, icon=":material/table_chart:"):
         live_list = sheet_data.get("live_trades", [])
         closed_list = sheet_data.get("closed_trades", [])
         if live_list:
@@ -4491,7 +5414,7 @@ elif active_section == "🤖 AI Advisor":
                 import requests as _req
                 photo_url = sheets_logger.fetch_sheet_owner_photo_url()
                 if not photo_url:
-                    return "👤"
+                    return ":material/person:"
                 r = _req.get(photo_url, timeout=6)
                 if r.status_code == 200 and r.content and len(r.content) > 200:
                     try:
@@ -4511,7 +5434,7 @@ elif active_section == "🤖 AI Advisor":
                         return r.content
                 return photo_url
             except Exception:
-                return "👤"
+                return ":material/person:"
 
         @st.cache_data(ttl=86400, show_spinner=False)
         def _load_ai_advisor_avatar():
@@ -4523,7 +5446,7 @@ elif active_section == "🤖 AI Advisor":
                         return _f.read()
                 except Exception:
                     return p
-            return "⚡"
+            return ":material/smart_toy:"
 
         def _scroll_ai_chat_into_view(mode: str = "latest_answer", nonce: int = 0) -> None:
             """Smoothly moves the AI Advisor chat window UP into the viewport and focuses the newest turn."""
@@ -4591,15 +5514,15 @@ elif active_section == "🤖 AI Advisor":
             if st.session_state.get("gemini_model_selector") not in model_options:
                 st.session_state["gemini_model_selector"] = "auto"
             selected_gemini_model = st.selectbox(
-                "🧠 Gemini Model (Auto-Discovers Latest on Your Subscription)",
+                "Gemini Model (Auto-Discovers Latest on Your Subscription)",
                 options=model_options,
                 index=0,
-                format_func=lambda m: model_labels.get(m, m),
+                format_func=lambda m: ui_icons.strip_emojis(model_labels.get(m, m)),
                 key="gemini_model_selector",
             )
         with cfg_c_ref:
             st.markdown("<div style='height:28px;'></div>", unsafe_allow_html=True)
-            if st.button("🔄 Models", key="btn_refresh_gemini_models", help="Re-discover latest models unlocked on your Gemini subscription", use_container_width=True):
+            if st.button("Models", icon=":material/refresh:", key="btn_refresh_gemini_models", help="Re-discover latest models unlocked on your Gemini subscription", use_container_width=True):
                 gemini_advisor.discover_available_gemini_models(api_key=current_gem_key, force_refresh=True)
                 gemini_advisor.trigger_vertex_model_probe_bg(api_key=current_gem_key, force=True)
                 st.rerun()
@@ -4608,25 +5531,39 @@ elif active_section == "🤖 AI Advisor":
             _has_v_adc, _v_proj_ui = gemini_advisor.has_vertex_adc_credentials()
             if _has_v_adc:
                 _v_top_lbl = gemini_advisor._VERTEX_WORKING_MODEL_CACHE.get("model") or disc_info.get("top_model") or "gemini-4-hydrogen"
-                st.success(
-                    f"🟢 **Vertex AI Live (Cloud / AI Ultra Credits)** — Connected via Streamlit Server Secrets "
-                    f"(`{_v_proj_ui}`) • Auto-Latest: **`{_v_top_lbl}`**"
+                st.html(
+                    ui_icons.banner_3d_html(
+                        "ai",
+                        "Vertex AI Live (Cloud / AI Ultra Credits)",
+                        f"Connected via Streamlit Server Secrets ({_v_proj_ui}) • Auto-Latest: {_v_top_lbl}",
+                        tone="success",
+                        is_light=is_light_theme,
+                        compact=True,
+                    )
                 )
             elif current_gem_key and disc_info.get("ok"):
-                st.success(
-                    f"🟢 **Gemini LLM Live** — Connected via Streamlit Server Secrets • "
-                    f"Auto-Latest: **`{disc_info.get('top_model')}`** (`{len(disc_info.get('model_ids') or [])}` models unlocked)"
+                st.html(
+                    ui_icons.banner_3d_html(
+                        "ai",
+                        "Gemini LLM Live",
+                        f"Connected via Streamlit Server Secrets • Auto-Latest: {disc_info.get('top_model')} ({len(disc_info.get('model_ids') or [])} models unlocked)",
+                        tone="success",
+                        is_light=is_light_theme,
+                        compact=True,
+                    )
                 )
             elif current_gem_key and disc_info.get("error"):
                 st.warning(
-                    f"⚠️ **Connected via Streamlit Server Secrets (`GEMINI_API_KEY`) — Key Check Notice:** "
-                    f"`{str(disc_info.get('error'))[:120]}` *(using Live Quant fallback until resolved)*"
+                    f"**Connected via Streamlit Server Secrets (`GEMINI_API_KEY`) — Key Check Notice:** "
+                    f"`{str(disc_info.get('error'))[:120]}` *(using Live Quant fallback until resolved)*",
+                    icon=":material/warning:",
                 )
             else:
                 st.info(
-                    "🟡 **Connected via Streamlit Server Secrets (`gen-lang-client-0777980903`)** — "
+                    "**Connected via Streamlit Server Secrets (`gen-lang-client-0777980903`)** — "
                     "Intent-Routed **Live Quant + Sheet Engine** active "
-                    "*(add `VERTEX_ADC_JSON` or `GEMINI_API_KEY` to Streamlit Secrets to unlock live Gemini 4 Argon / Carbon / Hydrogen)*"
+                    "*(add `VERTEX_ADC_JSON` or `GEMINI_API_KEY` to Streamlit Secrets to unlock live Gemini 4 Argon / Carbon / Hydrogen)*",
+                    icon=":material/info:",
                 )
 
         # Initialize Chat History in Session State
@@ -4635,47 +5572,69 @@ elif active_section == "🤖 AI Advisor":
                 {
                     "role": "assistant",
                     "content": (
-                        f"👋 **Hello! I am connected to your `Crypto_Trades_Journal` Google Sheet** "
+                        f"**Connected to your `Crypto_Trades_Journal` Google Sheet** "
                         f"(`{_tot_log}` logged trades, `{_tot_cls}` audited closed trades: `{_w_cnt}W / {_l_cnt}L`) "
                         f"and live CoinDCX Futures data for **`{asset_name}/USDT`** (`{fmt_px(live_price)}`).\n\n"
-                        f"Click any quick action below or type a prompt to get trade audits, risk checks, and high-probability setup recommendations!"
+                        f"Click any quick action above or type a prompt below to get trade audits, risk checks, and high-probability setup recommendations."
                     ),
                     "model": "system",
                 }
             ]
+        elif (
+            st.session_state.gemini_chat_messages
+            and st.session_state.gemini_chat_messages[0].get("model") == "system"
+            and "Click any quick action below" in str(st.session_state.gemini_chat_messages[0].get("content", ""))
+        ):
+            st.session_state.gemini_chat_messages[0]["content"] = (
+                st.session_state.gemini_chat_messages[0]["content"].replace(
+                    "Click any quick action below or type a prompt",
+                    "Click any quick action above or type a prompt below",
+                )
+            )
         if "gemini_last_interaction_id" not in st.session_state:
             st.session_state.gemini_last_interaction_id = None
 
         # 3. Quick-Action Recommendation Prompts
-        st.markdown("##### ⚡ 1-Click AI Trade Recommendations & Sheet Audits")
+        st.html(
+            ui_icons.heading_3d_html(
+                "signals",
+                "1-Click AI Trade Recommendations & Sheet Audits",
+                size=21,
+                font_size="0.98rem",
+                text_color=text_color,
+                sub_color=subtext_color,
+                margin_top="4px",
+                margin_bottom="6px",
+            )
+        )
         qa_c1, qa_c2, qa_c3, qa_c4, qa_c5 = st.columns([1.25, 1.25, 1.25, 1.25, 0.7])
         quick_prompt = None
-        if qa_c1.button("📊 Audit All Sheet Trades", use_container_width=True):
+        if qa_c1.button("Audit All Sheet Trades", icon=":material/analytics:", use_container_width=True):
             quick_prompt = (
                 "Audit all of my App-executed trades from the Crypto_Trades_Journal Google Sheet (`Live_Trades` and `Closed_Trades`). "
                 "Break down: (1) Why my winning trades (`B-INJ_USDT LONG` and `B-FET_USDT LONG`) succeeded, "
                 "(2) The exact root causes of the losing trades (`B-SOL_USDT`, `B-ETH_USDT`, `B-AVAX_USDT`, `B-RENDER_USDT`, `B-FET_USDT`), "
                 "and (3) Concrete checklist rules I should follow today so I only take A+ setups."
             )
-        if qa_c2.button(f"🎯 Best Setup on {asset_name} Now", use_container_width=True):
+        if qa_c2.button(f"Best Setup on {asset_name} Now", icon=":material/target:", use_container_width=True):
             quick_prompt = (
                 f"Analyze `{selected_pair}` right now using its live price, Daily Box Levels (`SH`, `RH`, `MID`, `RL`, `SL`), "
                 f"`15m 50/200 EMA` pullback levels, active signal status, and our historical Google Sheet trades. Should I enter `LONG`, `SHORT`, or `WAIT`? "
                 f"Give exact Maker Limit Entry (100% slot), TP1 (50% book), TP2 (50% structural runner / RL / RH), and Stop Loss (Box SH/SL or 15m 200 EMA) levels."
             )
-        if qa_c3.button("🛡️ Review Open Position Risk", use_container_width=True):
+        if qa_c3.button("Review Open Position Risk", icon=":material/shield:", use_container_width=True):
             quick_prompt = (
                 "Check my currently open CoinDCX Futures positions and 3-Slot Portfolio Trade Locks. "
                 "Evaluate my current unrealized PnL, distance to TP1/TP2/SL, and recommend whether I should hold, "
                 "ratchet my Stop Loss, or close the trade based on lessons from our Google Sheet journal."
             )
-        if qa_c4.button("🏆 Top Coins to Trade Today", use_container_width=True):
+        if qa_c4.button("Top Coins to Trade Today", icon=":material/emoji_events:", use_container_width=True):
             quick_prompt = (
                 "Based on our Google Sheet trade history (`Crypto_Trades_Journal`) and our Combo 10x Strategy (`Box Theory Sweep` + `15m 50/200 EMA Pullback`), "
                 "which coins have performed best for us, which coins/conditions caused drawdowns, and what is the optimal single-trade margin "
                 "and execution gameplan for today's sessions?"
             )
-        if qa_c5.button("🗑️ Clear Chat", use_container_width=True):
+        if qa_c5.button("Clear Chat", icon=":material/delete:", use_container_width=True):
             st.session_state.gemini_chat_messages = st.session_state.gemini_chat_messages[:1]
             st.session_state.gemini_last_interaction_id = None
             st.rerun()
@@ -4700,7 +5659,7 @@ elif active_section == "🤖 AI Advisor":
                     st.markdown('<div id="ai-chat-latest-answer"></div>', unsafe_allow_html=True)
                 with st.chat_message(_role, avatar=_av):
                     if msg.get("model") and msg.get("model") != "system":
-                        st.caption(f"🧠 Model: `{msg['model']}` • 📊 Grounded on `Crypto_Trades_Journal` + Live CoinDCX Feed")
+                        st.caption(f"Model: `{msg['model']}` • Grounded on `Crypto_Trades_Journal` + Live CoinDCX Feed")
                     st.markdown(msg.get("content", ""))
 
             if active_prompt:
@@ -4720,7 +5679,7 @@ elif active_section == "🤖 AI Advisor":
                 with st.chat_message("assistant", avatar=ai_avatar):
                     _scroll_ai_chat_into_view(mode="bottom", nonce=_scroll_nonce)
                     try:
-                        with st.spinner(f"⚡ Consulting `{selected_gemini_model}` with live `Crypto_Trades_Journal` Sheet + `{selected_pair}` market data..."):
+                        with st.spinner(f"Consulting `{selected_gemini_model}` with live `Crypto_Trades_Journal` Sheet + `{selected_pair}` market data..."):
                             live_mkt_ctx = gemini_advisor.build_live_market_context(selected_pair=selected_pair)
                             resp = gemini_advisor.ask_gemini_trade_advisor(
                                 user_prompt=active_prompt,
@@ -4739,9 +5698,9 @@ elif active_section == "🤖 AI Advisor":
                         used_m = resp.get("model_used") or selected_gemini_model
                         fb_note = str(resp.get("fallback_reason") or "").strip()
                         st.session_state.gemini_last_interaction_id = resp.get("interaction_id")
-                        cap_txt = f"🧠 Model: `{used_m}` • 📊 Grounded on `Crypto_Trades_Journal` + Live CoinDCX Feed"
+                        cap_txt = f"Model: `{used_m}` • Grounded on `Crypto_Trades_Journal` + Live CoinDCX Feed"
                         if (_has_v_adc or active_key) and not resp.get("llm_used") and fb_note:
-                            cap_txt += f" • ⚠️ Gemini API fallback: `{fb_note[:140]}`"
+                            cap_txt += f" • Gemini API fallback: `{fb_note[:140]}`"
                         st.caption(cap_txt)
                         st.markdown(resp.get("text", ""))
                         st.session_state.gemini_chat_messages.append({
@@ -4750,8 +5709,8 @@ elif active_section == "🤖 AI Advisor":
                             "model": used_m,
                         })
                     else:
-                        err_msg = f"⚠️ **{resp.get('error', 'Failed to generate recommendation.')}**"
-                        st.error(err_msg)
+                        err_msg = f"**{resp.get('error', 'Failed to generate recommendation.')}**"
+                        st.error(err_msg, icon=":material/warning:")
                         st.session_state.gemini_chat_messages.append({
                             "role": "assistant",
                             "content": err_msg,

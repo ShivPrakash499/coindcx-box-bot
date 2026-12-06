@@ -27,6 +27,7 @@ if ROOT_DIR not in sys.path:
 
 CORE_MODULES = [
     "app.py",
+    "ui_icons.py",
     "coindcx_engine.py",
     "signal_monitor.py",
     "strategies.py",
@@ -455,9 +456,12 @@ def test_7_ui_render_and_navigation_tabs_integrity():
         f"_DAEMON_VERSION in app.py ({app_daemon_ver}) != _REQUIRED_DAEMON_VERSION in coindcx_engine.py ({eng._REQUIRED_DAEMON_VERSION})"
     )
 
-    # 2. Verify NO @st.fragment before `active_section = st.radio("Navigate Section"` calls st.rerun()
-    nav_idx = app_src.find('active_section = st.radio(\n    "Navigate Section"')
-    assert nav_idx > 0, "Could not locate `active_section = st.radio(\"Navigate Section\", ...)` in app.py"
+    # 2. Verify NO @st.fragment before `active_section = st.selectbox("Navigate Section"` calls st.rerun()
+    m_nav = re.search(r'active_section\s*=\s*st\.selectbox\(\s*"Navigate Section"', app_src)
+    assert m_nav is not None, "Could not locate `active_section = st.selectbox(\"Navigate Section\", ...)` in app.py"
+    nav_idx = m_nav.start()
+    assert "st.radio(" not in app_src, "All radio button selectors in app.py must be dropdowns (st.selectbox)"
+    assert "AutoTrade will use" not in app_src, "Removed sidebar AutoTrade margin cap notice should not reappear in app.py"
     before_nav = app_src[:nav_idx]
     assert "_auto_sync_live_account_fragment" not in app_src, (
         "CRITICAL UI BUG: `_auto_sync_live_account_fragment` found in app.py! "
@@ -509,7 +513,7 @@ def test_7_ui_render_and_navigation_tabs_integrity():
     # 6. Verify legacy "Smart Hybrid" / "2-Entry" UI labels are completely removed from app.py
     for stale_ui_label in ("Smart Hybrid", "10x 2-Entry", "Entry 2 @ Sweep", "Entry 2 / Trade 2"):
         assert stale_ui_label not in app_src, f"Stale UI label '{stale_ui_label}' found in app.py!"
-    assert "#### 🎫 Trade Execution Ticket" in app_src
+    assert "Trade Execution Ticket" in app_src
 
     # 7. Parse AST of app.py to ensure clean top-level structure
     tree = ast.parse(app_src, filename="app.py")
@@ -1274,7 +1278,7 @@ def test_12_sidebar_unlock_autotrade():
 
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
         app_src = f_app.read()
-    assert '"🔓 Unlock AutoTrade"' in app_src and "unlock_autotrade_daily_loss_stop" in app_src
+    assert '"Unlock AutoTrade"' in app_src and "unlock_autotrade_daily_loss_stop" in app_src
 
     today_s = eng.get_box_trading_day_str()
     with tempfile.TemporaryDirectory() as tmpdir:
