@@ -106,8 +106,19 @@ def _closed_15m(pair: str, limit: int) -> pd.DataFrame:
         closed = df.iloc[:-1].reset_index(drop=True)
     if not closed.empty:
         closed["EMA9"] = closed["close"].ewm(span=9, adjust=False).mean()
+        closed["EMA21"] = closed["close"].ewm(span=21, adjust=False).mean()
         closed["EMA50"] = closed["close"].ewm(span=50, adjust=False).mean()
         closed["EMA200"] = closed["close"].ewm(span=200, adjust=False).mean()
+        _prev_c = closed["close"].shift(1).fillna(closed["close"])
+        _tr15 = pd.concat(
+            [
+                (closed["high"] - closed["low"]),
+                (closed["high"] - _prev_c).abs(),
+                (closed["low"] - _prev_c).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        closed["ATR14"] = _tr15.ewm(alpha=1.0 / 14.0, adjust=False).mean()
     return closed.iloc[-limit:].reset_index(drop=True) if len(closed) > limit else closed
 
 
@@ -121,8 +132,19 @@ def _closed_5m(pair: str, limit: int) -> pd.DataFrame:
         closed = df.iloc[:-1].reset_index(drop=True)
     if not closed.empty:
         closed["EMA9"] = closed["close"].ewm(span=9, adjust=False).mean()
+        closed["EMA21"] = closed["close"].ewm(span=21, adjust=False).mean()
         closed["EMA50"] = closed["close"].ewm(span=50, adjust=False).mean()
         closed["EMA200"] = closed["close"].ewm(span=200, adjust=False).mean()
+        _prev_c = closed["close"].shift(1).fillna(closed["close"])
+        _tr15 = pd.concat(
+            [
+                (closed["high"] - closed["low"]),
+                (closed["high"] - _prev_c).abs(),
+                (closed["low"] - _prev_c).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        closed["ATR14"] = _tr15.ewm(alpha=1.0 / 14.0, adjust=False).mean()
     return closed.iloc[-limit:].reset_index(drop=True) if len(closed) > limit else closed
 
 
@@ -2145,7 +2167,24 @@ def _compute_warmed_15m_emas(df_sub: pd.DataFrame) -> tuple[list[float], list[fl
     )
 
 
+def _compute_warmed_15m_ribbon_and_atr(df_sub: pd.DataFrame) -> tuple[list[float], list[float], list[float]]:
+    """Computes warmed 15m EMA9, EMA21, and Wilder ATR14 with 100% live <-> backtest parity."""
+    df_full = df_sub.attrs.get("df_full_15m") if hasattr(df_sub, "attrs") else None
+    src = df_full if (df_full is not None and not df_full.empty and len(df_full) >= len(df_sub)) else df_sub
+    cl = src["close"].astype(float)
+    hi = src["high"].astype(float)
+    lo = src["low"].astype(float)
+    prev_cl = cl.shift(1).fillna(cl)
+    tr = pd.concat([(hi - lo), (hi - prev_cl).abs(), (lo - prev_cl).abs()], axis=1).max(axis=1)
+    e9 = cl.ewm(span=9, adjust=False).mean()
+    e21 = cl.ewm(span=21, adjust=False).mean()
+    atr14 = tr.ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    tail_n = len(df_sub)
+    return e9.iloc[-tail_n:].tolist(), e21.iloc[-tail_n:].tolist(), atr14.iloc[-tail_n:].tolist()
+
+
 EMA50_200_MAX_SL_DIST_PCT = 5.0  # Option A: 5.0% disaster SL cap when 15m 200 EMA gap exceeds 5%
+EMA50_200_MIN_RIBBON_ATR_MULT = 0.50  # P4 Anti-Tangle Guard: Ribbon(9,21,50) >= 0.50 x 15m ATR14
 
 
 def _detect_ema50_200_setup(
@@ -2158,13 +2197,18 @@ def _detect_ema50_200_setup(
     prior_e200: list[float],
     allow_bear: bool = True,
     allow_bull: bool = True,
+    ema9_val: float | None = None,
+    ema21_val: float | None = None,
+    atr14_val: float | None = None,
 ) -> dict | None:
     """
     Shared 15m 50/200 EMA Pullback detection (100% live <-> backtest parity):
+      - P4 Anti-Tangle Guard: requires 15m EMA 9/21/50 ribbon width >= 0.50 x ATR14 so compressed/post-reversal
+        coils (where 9/21/50 collapse together) are skipped.
       - Bearish Daily Bias -> SHORT when 15m EMA50 < EMA200, price pulls up from below into [50, 200] EMA,
-        and 15m candle rejects back below EMA50. SL placed above max(15m EMA200, reach_high); TP2 = RL.
+        and 15m candle rejects back below EMA50. SL placed above max(15m EMA200, reach_high) (capped at 5.0%); TP2 = RL.
       - Bullish Daily Bias -> LONG (Mirror Replica) when 15m EMA50 > EMA200, price pulls down from above
-        into [200, 50] EMA, and 15m candle rejects back above EMA50. SL placed below min(15m EMA200, reach_low); TP2 = RH.
+        into [200, 50] EMA, and 15m candle rejects back above EMA50. SL placed below min(15m EMA200, reach_low) (capped at 5.0%); TP2 = RH.
     """
     if idx < 6 or not box or len(prior_e50) < 4 or len(prior_e200) < 4:
         return None
@@ -2182,6 +2226,17 @@ def _detect_ema50_200_setup(
     candle = recs15[idx]
     prev = recs15[idx - 1]
     prior = recs15[idx - len(prior_e50):idx]
+
+    # P4 Anti-Tangle Guard: skip compressed/coiled 9/21/50 EMA ribbons (< 0.50 x 15m ATR14)
+    _e9_v = float(ema9_val) if ema9_val is not None else float(candle.get("EMA9", 0.0) or 0.0)
+    _e21_v = float(ema21_val) if ema21_val is not None else float(candle.get("EMA21", 0.0) or 0.0)
+    _atr_v = float(atr14_val) if atr14_val is not None else float(candle.get("ATR14", 0.0) or 0.0)
+    _ribbon_atr_ratio = None
+    if _e9_v > 0 and _e21_v > 0 and _atr_v > 0:
+        _ribbon_w = max(_e9_v, _e21_v, e50) - min(_e9_v, _e21_v, e50)
+        _ribbon_atr_ratio = round(_ribbon_w / _atr_v, 2)
+        if _ribbon_w < (EMA50_200_MIN_RIBBON_ATR_MULT * _atr_v):
+            return None
 
     c_open = float(candle.get("open", candle["close"]))
     c_high = float(candle["high"])
@@ -2378,6 +2433,9 @@ class Ema50200PullbackStrategy(Strategy):
         sig = _detect_ema50_200_setup(
             recs15, idx, levels, e50, e200, prior_e50, prior_e200,
             allow_bear=self.allow_bear, allow_bull=self.allow_bull,
+            ema9_val=float(cur.get("EMA9", 0.0) or 0.0) or None,
+            ema21_val=float(cur.get("EMA21", 0.0) or 0.0) or None,
+            atr14_val=float(cur.get("ATR14", 0.0) or 0.0) or None,
         )
         if sig:
             e_px = eng.round_asset_price(sig["entry"], ref_px)
@@ -2488,7 +2546,15 @@ class Ema50200PullbackStrategy(Strategy):
     def prepare_backtest(self, df, df_daily):
         box_ctx = BoxTheorySweep().prepare_backtest(df, df_daily)
         e50, e200 = _compute_warmed_15m_emas(df)
-        return {"boxes": box_ctx["boxes"], "ema50_15m": e50, "ema200_15m": e200}
+        e9, e21, atr14 = _compute_warmed_15m_ribbon_and_atr(df)
+        return {
+            "boxes": box_ctx["boxes"],
+            "ema9_15m": e9,
+            "ema21_15m": e21,
+            "ema50_15m": e50,
+            "ema200_15m": e200,
+            "atr14_15m": atr14,
+        }
 
     def backtest_has_context(self, candle, ctx):
         return bool(ctx["boxes"].get(candle["date_str"]))
@@ -2503,9 +2569,15 @@ class Ema50200PullbackStrategy(Strategy):
         e200 = float(ctx["ema200_15m"][idx])
         prior_e50 = ctx["ema50_15m"][idx - 6:idx]
         prior_e200 = ctx["ema200_15m"][idx - 6:idx]
+        e9_arr = ctx.get("ema9_15m")
+        e21_arr = ctx.get("ema21_15m")
+        atr_arr = ctx.get("atr14_15m")
         return _detect_ema50_200_setup(
             records, idx, box, e50, e200, prior_e50, prior_e200,
             allow_bear=self.allow_bear, allow_bull=self.allow_bull,
+            ema9_val=float(e9_arr[idx]) if e9_arr else None,
+            ema21_val=float(e21_arr[idx]) if e21_arr else None,
+            atr14_val=float(atr_arr[idx]) if atr_arr else None,
         )
 
 

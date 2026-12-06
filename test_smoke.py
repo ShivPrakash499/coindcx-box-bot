@@ -2844,6 +2844,73 @@ def test_24_ema50_200_5pct_disaster_sl_cap():
     print("  -> PASS: Option A (15m 50/200 EMA 5.0% Disaster SL Cap) verified across strategy, plans & Staging AutoTrade!")
 
 
+def test_25_ema50_200_p4_anti_tangle_ribbon_guard():
+    print("[25/25] Verifying P4 Anti-Tangle Ribbon Guard (15m EMA 9/21/50 >= 0.50 x ATR14)...")
+    import pandas as pd
+    import strategies as strat
+
+    assert abs(float(strat.EMA50_200_MIN_RIBBON_ATR_MULT) - 0.50) < 1e-6
+
+    # 1. Exact XRP 2026-12-06 00:45 IST tangled coil (ribbon = 0.27x ATR14 < 0.50x) -> MUST BE BLOCKED!
+    xrp_box = {"trend_bias": "BEARISH", "RH": 0.785, "RL": 0.6431, "MID": 0.714, "SH": 0.80, "SL": 0.63}
+    recs_xrp_bad = [{"open": 0.732, "high": 0.734, "low": 0.725, "close": 0.731} for _ in range(12)] + [
+        {"open": 0.7334, "high": 0.7334, "low": 0.7279, "close": 0.7321},
+        {"open": 0.7322, "high": 0.7338, "low": 0.7280, "close": 0.7295},
+    ]
+    sig_bad = strat._detect_ema50_200_setup(
+        recs_xrp_bad, 13, xrp_box,
+        ema50_val=0.73356, ema200_val=0.78263,
+        prior_e50=[0.7337] * 6, prior_e200=[0.783] * 6,
+        allow_bear=True, allow_bull=False,
+        ema9_val=0.73309, ema21_val=0.73096, atr14_val=0.00979,
+    )
+    assert sig_bad is None, f"Expected P4 to block tangled XRP coil (0.27x ATR14), got {sig_bad}"
+
+    # 2. Exact XRP 2026-12-05 20:00 IST clean bearish ribbon (ribbon = 0.92x ATR14 >= 0.50x) -> MUST PASS!
+    sig_good = strat._detect_ema50_200_setup(
+        recs_xrp_bad, 13, xrp_box,
+        ema50_val=0.73356, ema200_val=0.78263,
+        prior_e50=[0.7337] * 6, prior_e200=[0.783] * 6,
+        allow_bear=True, allow_bull=False,
+        ema9_val=0.7235, ema21_val=0.7270, atr14_val=0.00979,
+    )
+    assert sig_good is not None and sig_good["direction"] == "SHORT", f"Expected clean bearish ribbon (1.03x ATR14) allowed, got {sig_good}"
+
+    # 3. Symmetric LONG check: tangled (< 0.50x ATR) blocked; fanned (>= 0.50x ATR) allowed
+    bull_box = {"trend_bias": "BULLISH", "RH": 108.0, "RL": 85.0, "MID": 96.5, "SH": 110.0, "SL": 82.0}
+    recs_bull = [{"open": 101.5, "high": 102.5, "low": 100.8, "close": 101.6} for _ in range(12)] + [
+        {"open": 101.0, "high": 101.2, "low": 99.4, "close": 99.9},
+        {"open": 99.8, "high": 100.4, "low": 99.5, "close": 100.0},
+    ]
+    assert strat._detect_ema50_200_setup(
+        recs_bull, 13, bull_box, ema50_val=99.7, ema200_val=98.0,
+        prior_e50=[99.6] * 6, prior_e200=[97.9] * 6, allow_bear=False, allow_bull=True,
+        ema9_val=99.8, ema21_val=99.9, atr14_val=1.5,  # ribbon = 0.2 / 1.5 = 0.13x ATR -> BLOCK
+    ) is None, "Expected P4 to block tangled LONG ribbon (< 0.50x ATR)"
+    sig_bull_ok = strat._detect_ema50_200_setup(
+        recs_bull, 13, bull_box, ema50_val=99.7, ema200_val=98.0,
+        prior_e50=[99.6] * 6, prior_e200=[97.9] * 6, allow_bear=False, allow_bull=True,
+        ema9_val=101.2, ema21_val=100.5, atr14_val=1.5,  # ribbon = 1.5 / 1.5 = 1.0x ATR -> ALLOW
+    )
+    assert sig_bull_ok is not None and sig_bull_ok["direction"] == "LONG", sig_bull_ok
+
+    # 4. Verify live <-> backtest parity helper populates ema9_15m, ema21_15m, atr14_15m cleanly
+    n_b = 40
+    df_s = pd.DataFrame({
+        "timestamp": [1700000000000 + i * 900000 for i in range(n_b)],
+        "open": [100.0 + i * 0.1 for i in range(n_b)],
+        "high": [101.0 + i * 0.1 for i in range(n_b)],
+        "low": [99.0 + i * 0.1 for i in range(n_b)],
+        "close": [100.5 + i * 0.1 for i in range(n_b)],
+        "volume": [1000.0] * n_b,
+        "date_str": ["2026-12-05"] * n_b,
+    })
+    e9_l, e21_l, atr_l = strat._compute_warmed_15m_ribbon_and_atr(df_s)
+    assert len(e9_l) == len(e21_l) == len(atr_l) == n_b and atr_l[-1] > 0
+
+    print("  -> PASS: P4 Anti-Tangle Ribbon Guard (15m EMA 9/21/50 >= 0.50 x ATR14) verified for SHORT, LONG & backtest parity!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -2877,6 +2944,7 @@ if __name__ == "__main__":
     test_22_open_orders_filtering_and_positions_cache_sync()
     test_23_staging_row2_1coin_5x_daily_30k_reset()
     test_24_ema50_200_5pct_disaster_sl_cap()
+    test_25_ema50_200_p4_anti_tangle_ribbon_guard()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
