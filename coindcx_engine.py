@@ -5311,6 +5311,7 @@ def sync_full_2entry_runner_to_position(
     leverage: int = 10,
     usd_inr: float = None,
     strategy_id: str = "box_theory",
+    set_sl: bool = True,
 ) -> tuple[bool, str, dict]:
     """
     Synchronizes all components of the Smart Hybrid setup onto an active CoinDCX position:
@@ -5368,11 +5369,15 @@ def sync_full_2entry_runner_to_position(
     status_parts = []
     details = {"normalized_levels": norm}
 
-    # 1. Attach Position TP (TP2 Runner) and SL (Catastrophe SL) on the active position
-    tpsl_ok, tpsl_msg = update_coindcx_position_tpsl(pos_id, tp_price=tp2_val, sl_price=sl_val, pair=pair)
+    # 1. Attach Position TP (TP2 Runner) and initial SL ONCE on the active position
+    _sl_to_send = sl_val if set_sl else None
+    tpsl_ok, tpsl_msg = update_coindcx_position_tpsl(pos_id, tp_price=tp2_val, sl_price=_sl_to_send, pair=pair)
     details["tpsl_ok"] = tpsl_ok
     details["tpsl_msg"] = tpsl_msg
-    status_parts.append(f"Bracket TP2=${tp2_val} & SL=${sl_val}: {'Set' if tpsl_ok else tpsl_msg}")
+    if set_sl:
+        status_parts.append(f"Bracket TP2=${tp2_val} & SL=${sl_val}: {'Set' if tpsl_ok else tpsl_msg}")
+    else:
+        status_parts.append(f"Bracket TP2=${tp2_val} (Initial SL already set once): {'Set' if tpsl_ok else tpsl_msg}")
 
     # Inspect existing open limit orders for this pair so we don't duplicate
     open_orders = fetch_coindcx_open_orders() or []
@@ -5476,6 +5481,7 @@ def sync_full_2entry_runner_to_position(
         strategy_id=strat_id,
         entry1_pending=False,
         entry2_filled=already_full_2entry_sized,
+        initial_sl_set=bool(not set_sl or tpsl_ok or matched_pos.get("stop_loss") is not None),
     )
     details["lock"] = lock_info
     _invalidate_active_positions_cache()
@@ -5502,12 +5508,14 @@ def register_app_trade_lock(
     entry1_order_id: str = "",
     entry1_pending: bool = False,
     entry2_filled: bool = False,
+    initial_sl_set: bool | None = None,
 ) -> dict:
     """
     Registers an active 1-Crypto-at-a-Time lock strictly for trades executed via our App/API.
     Manual trades placed directly on CoinDCX outside our App/API do NOT trigger this lock.
     """
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    _init_sl_flag = (not bool(entry1_pending)) if initial_sl_set is None else bool(initial_sl_set)
     lock_info = {
         "pair": pair,
         "direction": str(direction).upper(),
@@ -5515,6 +5523,7 @@ def register_app_trade_lock(
         "entry": float(entry or 0.0),
         "entry1_order_id": str(entry1_order_id or ""),
         "entry1_pending": bool(entry1_pending),
+        "initial_sl_set": _init_sl_flag,
         "entry2_sweep": float(entry2_sweep or 0.0),
         "entry2_filled": bool(entry2_filled),
         "entry2_cancelled": False,
@@ -5837,15 +5846,16 @@ def _find_matching_app_trade_record(pos: dict) -> dict | None:
 
 def _auto_protect_live_position_tp1_sl(pos: dict) -> None:
     """
-    Safeguards open CoinDCX positions while strictly respecting Manual CoinDCX Trades:
+    Manages in-profit SL ratchets (80% TP1 breakeven, TP1 profit-lock, halfway-to-TP2 runner)
+    for App/AutoTrade positions while NEVER reinforcing/re-attaching SL on open positions:
       1. MANUAL COINDCX TRADES (`_find_matching_app_trade_record(pos) is None`):
-         - NEVER overwrite, ratchet, or modify `cur_sl` or `cur_tp` if the user already has a Stop Loss (`cur_sl > 0`).
+         - NEVER touch, attach, overwrite, or reinforce TP or SL (even if `cur_sl <= 0`).
          - NEVER cancel open orders or market-exit a manual trade.
-         - Only if the user left `cur_sl <= 0` (no SL set at all on CoinDCX), attach a catastrophe safety SL
-           while preserving the user's `cur_tp`.
       2. APP / AUTOTRADE POSITIONS (`app_rec is not None`):
-         - Uses the exact `opened_ts`, `tp1`, `tp2`, and `qty1` from `app_rec` (never looking back 45m before entry).
-         - Never clamps `runner_sl` onto the losing (negative) side of `entry_p`.
+         - Initial SL is set strictly ONCE at entry/fill — NEVER auto-heal or re-attach catastrophe SL
+           if the user later modifies or removes SL on CoinDCX.
+         - Still performs in-profit ratchets (80% TP1 breakeven, TP1 profit-lock, halfway-to-TP2)
+           once per profit milestone, never clamping `runner_sl` onto the losing side of `entry_p`.
     """
     try:
         pid = pos.get("id")
@@ -5864,30 +5874,12 @@ def _auto_protect_live_position_tp1_sl(pos: dict) -> None:
 
         app_rec = _find_matching_app_trade_record(pos)
 
-        # CRITICAL GUARD 1: Manual CoinDCX Trade -> NEVER touch user's TP or SL if SL is already set!
+        # CRITICAL GUARD 1: Manual CoinDCX Trade -> NEVER touch, attach, or reinforce user's TP or SL!
         if app_rec is None:
-            if cur_sl > 0:
-                return
-            # Manual position has NO Stop Loss at all (cur_sl <= 0): attach catastrophe SL only, keeping user's cur_tp untouched
-            levels = None
-            try:
-                levels = calculate_daily_box_levels(pair)
-            except Exception:
-                pass
-            norm = normalize_two_entry_runner_levels(
-                pair=pair,
-                direction=direction,
-                entry1_px=entry_p,
-                tp2_px=cur_tp if cur_tp > 0 else None,
-                sl_px=None,
-                live_px=entry_p,
-                levels=levels,
-            )
-            cat_sl_px = float(norm["stop_loss"])
-            valid_cat = (cat_sl_px < mark_p * 0.999) if is_long else (cat_sl_px > mark_p * 1.001)
-            if valid_cat and cat_sl_px > 0:
-                update_coindcx_position_tpsl(pid, tp_price=cur_tp if cur_tp > 0 else None, sl_price=cat_sl_px, pair=pair)
             return
+
+        _ratchet_sent_map = _PERSIST.setdefault("autoprotect_ratchet_sent", {})
+        _sent_milestones = _ratchet_sent_map.setdefault(str(pid), set())
 
         # App/AutoTrade-originated position management
         opened_ts = float(app_rec.get("opened_ts", 0.0) or 0.0)
@@ -5915,7 +5907,6 @@ def _auto_protect_live_position_tp1_sl(pos: dict) -> None:
         )
         eff_tp1_px = rec_tp1 if rec_tp1 > 0 else float(norm["tp1"])
         tp2_px = float(cur_tp if cur_tp > 0 else (rec_tp2 if rec_tp2 > 0 else norm["tp2"]))
-        cat_sl_px = float(norm["stop_loss"])
 
         # Only detect partial TP1 fill by comparing live crypto quantity against recorded App trade qty1 (never INR margin)
         partial_tp1_filled = (init_qty1 > 0 and pos_qty > 0 and pos_qty <= init_qty1 * 0.68)
@@ -5950,31 +5941,43 @@ def _auto_protect_live_position_tp1_sl(pos: dict) -> None:
                 return
 
             mid_runner = 0.5 * (eff_tp1_px + tp2_px)
+            reached_halfway = (is_long and mark_p >= mid_runner) or ((not is_long) and mark_p <= mid_runner)
             if is_long and mark_p >= mid_runner and runner_sl < eff_tp1_px:
                 runner_sl = format_order_price(pair, eff_tp1_px)
             elif (not is_long) and mark_p <= mid_runner and runner_sl > eff_tp1_px:
                 runner_sl = format_order_price(pair, eff_tp1_px)
 
-            # CRITICAL GUARD 2: Never clamp runner_sl onto the losing side of entry_p!
-            # Require runner_sl to be strictly in profit AND on the valid side of live mark_p.
+            # CRITICAL GUARD 2: Never clamp runner_sl onto the losing side of entry_p,
+            # and NEVER reinforce SL if the user removed it after this milestone already fired!
+            milestone_key = "halfway" if reached_halfway else "tp1"
+            milestone_already_done = (milestone_key in _sent_milestones) or (
+                milestone_key == "tp1" and bool(app_rec.get("tp1_hit"))
+            ) or (
+                milestone_key == "halfway" and bool(app_rec.get("runner_halfway_ratcheted"))
+            )
             in_profit = (runner_sl >= min_profit_sl) if is_long else (runner_sl <= min_profit_sl)
             valid_side = (runner_sl < mark_p * 0.999) if is_long else (runner_sl > mark_p * 1.001)
-            better = (cur_sl <= 0) or ((runner_sl > cur_sl) if is_long else (runner_sl < cur_sl))
-            if in_profit and valid_side and better and runner_sl > 0:
+            strictly_better = (cur_sl > 0) and ((runner_sl > cur_sl) if is_long else (runner_sl < cur_sl))
+            new_milestone_set = (cur_sl <= 0) and (not milestone_already_done)
+            if in_profit and valid_side and (strictly_better or new_milestone_set) and runner_sl > 0:
                 update_coindcx_position_tpsl(pid, tp_price=tp2_px, sl_price=runner_sl, pair=pair)
+                _sent_milestones.add(milestone_key)
+                if milestone_key == "halfway":
+                    _sent_milestones.add("tp1")
         else:
-            # Early 80% TP1 Breakeven SL Ratchet (only for App-originated trades)
+            # Early 80% TP1 Breakeven SL Ratchet (only for App-originated trades, fires at most ONCE)
             tp1_dist80 = 0.80 * abs(eff_tp1_px - entry_p)
             reached_80pct_tp1 = (mark_p >= (entry_p + tp1_dist80)) if is_long else (mark_p <= (entry_p - tp1_dist80))
-            if reached_80pct_tp1 and tp1_dist80 > 0:
+            be_already_done = ("be80" in _sent_milestones) or bool(app_rec.get("tp1_80pct_be_ratcheted"))
+            if reached_80pct_tp1 and tp1_dist80 > 0 and not be_already_done:
                 be_sl = min_profit_sl
                 be_valid = (be_sl < mark_p * 0.999) if is_long else (be_sl > mark_p * 1.001)
                 be_better = (cur_sl <= 0) or ((be_sl > cur_sl) if is_long else (be_sl < cur_sl))
                 if be_valid and be_better and be_sl > 0:
                     update_coindcx_position_tpsl(pid, tp_price=tp2_px, sl_price=be_sl, pair=pair)
+                    _sent_milestones.add("be80")
                     return
-            if cur_sl <= 0 or cur_tp <= 0:
-                update_coindcx_position_tpsl(pid, tp_price=tp2_px, sl_price=cat_sl_px, pair=pair)
+            # NEVER reinforce or re-attach catastrophe SL when cur_sl <= 0 (SL is set only once at entry)
     except Exception:
         pass
 
@@ -6119,9 +6122,14 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             _tgt_qty1 = float(lock.get("target_qty1") or lock.get("qty1") or 0.0)
                             _age_e1 = (time.time() - l_ts) if l_ts > 0 else 999.0
                             if _tgt_qty1 > 0 and _pos_qty_now < (_tgt_qty1 * 0.50) and _age_e1 < 180.0:
-                                # Dust partial fill: attach catastrophe SL/TP2 for safety, keep entry1_pending=True until >=50% fills (or 180s)
-                                if matched_live_pos.get("stop_loss") is None or matched_live_pos.get("take_profit") is None:
-                                    update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=l_sl, pair=l_pair)
+                                # Dust partial fill: attach initial SL/TP2 strictly ONCE (never reinforce if user later removes SL), keep entry1_pending=True until >=50% fills (or 180s)
+                                if not lock.get("initial_sl_set") and (matched_live_pos.get("stop_loss") is None or matched_live_pos.get("take_profit") is None):
+                                    _dust_tp = l_tp2 if matched_live_pos.get("take_profit") is None else None
+                                    _dust_sl = l_sl if matched_live_pos.get("stop_loss") is None else None
+                                    _dust_ok, _ = update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=_dust_tp, sl_price=_dust_sl, pair=l_pair)
+                                    if _dust_ok or matched_live_pos.get("stop_loss") is not None:
+                                        lock["initial_sl_set"] = True
+                                        save_autotrade_config({"active_trade_lock": lock})
                             else:
                                 _sync_ok_p, _, _sync_det_p = sync_full_2entry_runner_to_position(
                                     pair=l_pair,
@@ -6134,6 +6142,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     total_margin_inr=float(lock.get("margin_inr", 20000.0) or 20000.0),
                                     leverage=int(lock.get("leverage", 10) or 10),
                                     strategy_id=str(lock.get("strategy_id", "box_theory") or "box_theory"),
+                                    set_sl=not bool(lock.get("initial_sl_set")),
                                 )
                                 if _sync_ok_p and isinstance((_sync_det_p or {}).get("lock"), dict):
                                     lock = _sync_det_p["lock"]
@@ -6215,25 +6224,8 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 lock["entry"] = _actual_e1
                                 save_autotrade_config({"active_trade_lock": lock})
 
-                        # Auto-heal missing TP or SL on CoinDCX whenever either trigger is None
-                        if matched_live_pos.get("stop_loss") is None or matched_live_pos.get("take_profit") is None:
-                            norm_lvls = normalize_two_entry_runner_levels(
-                                pair=l_pair,
-                                direction=l_dir,
-                                entry1_px=float(matched_live_pos.get("entry_price") or l_entry),
-                                entry2_px=l_entry2,
-                                tp1_px=l_tp1,
-                                tp2_px=l_tp2,
-                                sl_px=l_sl,
-                                live_px=float(matched_live_pos.get("entry_price") or l_entry),
-                            )
-                            l_tp2 = float(l_tp2 or norm_lvls["tp2"])
-                            l_sl = float(l_sl if (tp1_already_hit and l_sl > 0) else norm_lvls["stop_loss"])
-                            lock["tp2"] = l_tp2
-                            lock["stop_loss"] = l_sl
-                            heal_ok, _ = update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=l_sl, pair=l_pair)
-                            lock["tpsl_healed"] = bool(heal_ok)
-                            save_autotrade_config({"active_trade_lock": lock})
+                        # SL is set strictly once at entry/fill — NEVER auto-heal or reinforce missing SL on open positions.
+                        # (TP1 Profit-Lock / 80% TP1 Breakeven / Halfway-to-TP2 ratchets still run below when in profit.)
                     elif e1_pending:
                         _pend_px = float(fetch_live_ticker(l_pair).get("last_price", 0.0) or 0.0)
                         _is_long_p = l_dir in ("LONG", "BUY")
@@ -6513,7 +6505,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             nr_in_prof = (next_runner_sl >= min_prof_sl) if is_long else (next_runner_sl <= min_prof_sl)
                             nr_valid_px = (next_runner_sl < px * 0.999) if is_long else (next_runner_sl > px * 1.001)
                             sl_improved = (l_sl <= 0) or ((next_runner_sl > l_sl) if is_long else (next_runner_sl < l_sl))
-                            if next_runner_sl > 0 and nr_in_prof and nr_valid_px and (sl_improved or (matched_live_pos and matched_live_pos.get("stop_loss") is None)):
+                            if next_runner_sl > 0 and nr_in_prof and nr_valid_px and sl_improved:
                                 lock["stop_loss"] = next_runner_sl
                                 l_sl = next_runner_sl
                                 save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
