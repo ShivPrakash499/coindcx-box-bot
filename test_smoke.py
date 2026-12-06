@@ -2915,6 +2915,171 @@ def test_25_ema50_200_p4_anti_tangle_ribbon_guard():
     print("  -> PASS: P4 Anti-Tangle Ribbon Guard (15m EMA 9/21/50 >= 0.50 x ATR14) verified for SHORT, LONG & backtest parity!")
 
 
+def test_26_one_time_sl_no_reinforcement_keep_profit_ratchets():
+    print("[26/26] Verifying One-Time Initial SL (Zero Auto-Heal / Reinforcement on Open Positions) + Profit Ratchets Preserved...")
+    import tempfile
+    import coindcx_engine as eng
+
+    # 1. Manual CoinDCX position with NO SL (stop_loss=None) -> NEVER attach catastrophe SL
+    manual_pos = {
+        "id": "pos_manual_xrp_1",
+        "pair": "B-XRP_USDT",
+        "direction": "SHORT",
+        "quantity": 100.0,
+        "entry_price": 0.7400,
+        "mark_price": 0.7410,
+        "leverage": 5,
+        "stop_loss": None,
+        "take_profit": 0.7000,
+    }
+    with patch.object(eng, "_find_matching_app_trade_record", return_value=None), \
+         patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_tpsl_man:
+        eng._auto_protect_live_position_tp1_sl(manual_pos)
+        assert not mock_tpsl_man.called, f"Manual position without SL must NEVER have SL reinforced, got calls={mock_tpsl_man.call_args_list}"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        temp_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", temp_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=False), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch("sheets_logger.log_trade_to_google_sheet", return_value=True), \
+             patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+             patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=None), \
+             patch.object(eng, "place_coindcx_futures_order", return_value=(True, "OK", {"order_id": "tp1_oid"})), \
+             patch.object(eng, "_check_recent_15m_tp1_touch_and_prev_hl", return_value=(False, None, None)), \
+             patch.object(eng, "_evaluate_smart_hybrid_runner_step", side_effect=lambda **kw: (False, kw["cur_sl"], "hold")):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng._PERSIST.pop("autoprotect_ratchet_sent", None)
+
+            # 2. Already-open App position where user removed SL on CoinDCX (stop_loss=None) -> ZERO SL auto-heal!
+            lock_open = {
+                "pair": "B-ETH_USDT",
+                "direction": "LONG",
+                "strategy_id": "box_theory",
+                "entry": 2000.0,
+                "entry1_pending": False,
+                "initial_sl_set": True,
+                "entry2_sweep": 0.0,
+                "entry2_filled": False,
+                "tp1": 2040.0,
+                "tp2": 2100.0,
+                "tp1_hit": False,
+                "stop_loss": 1970.0,
+                "qty1": 0.5,
+                "target_qty1": 0.5,
+                "tp1_order_id": "oid_tp1_existing",
+                "margin_inr": 20000.0,
+                "leverage": 5,
+                "opened_ts": time.time() - 300.0,
+                "is_live_exchange": True,
+                "mode": "App/API Live Execution",
+            }
+            eng.save_autotrade_config({"active_trade_lock": lock_open, "active_trade_locks": {"B-ETH_USDT": lock_open}})
+            live_eth_no_sl = {
+                "id": "pos_eth_open_1",
+                "pair": "B-ETH_USDT",
+                "direction": "LONG",
+                "quantity": 0.5,
+                "entry_price": 2000.0,
+                "mark_price": 2005.0,
+                "leverage": 5,
+                "stop_loss": None,
+                "take_profit": 2100.0,
+            }
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[live_eth_no_sl]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 2005.0}), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_tpsl_open:
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert not mock_tpsl_open.called, f"Open position with removed SL must NOT auto-heal SL, got calls={mock_tpsl_open.call_args_list}"
+
+            # 3. Fallback _auto_protect_live_position_tp1_sl on App position with removed SL (pre-80% TP1) -> ZERO SL reinforcement!
+            with patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_tpsl_fb:
+                eng._auto_protect_live_position_tp1_sl(live_eth_no_sl)
+                assert not mock_tpsl_fb.called, f"Fallback auto-protect must NOT reinforce catastrophe SL, got calls={mock_tpsl_fb.call_args_list}"
+
+            # 4. In-profit 80% TP1 Breakeven ratchet fires ONCE, and does NOT re-apply if user removes SL on next tick!
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[{**live_eth_no_sl, "mark_price": 2033.0}]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 2033.0}), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_tpsl_be:
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_tpsl_be.call_count == 1, f"Expected 80% TP1 BE ratchet once, got {mock_tpsl_be.call_count}"
+                # Next tick: user deleted the BE SL (stop_loss=None again) -> MUST NOT re-apply!
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_tpsl_be.call_count == 1, f"BE ratchet must NOT re-apply after user removes SL, got {mock_tpsl_be.call_count}"
+
+            # 5. Stage 1 TP1 Hit -> Profit-Lock SL fires ONCE; Stage 2 with removed SL (not halfway yet) -> ZERO re-apply!
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[{**live_eth_no_sl, "mark_price": 2045.0}]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 2045.0}), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_tpsl_tp1:
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_tpsl_tp1.call_count == 1, f"Expected TP1 profit-lock SL ratchet once, got {mock_tpsl_tp1.call_count}"
+                # Stage 2 tick below halfway (2070) with stop_loss=None -> MUST NOT reinforce SL!
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_tpsl_tp1.call_count == 1, f"Stage 2 runner must NOT reinforce removed SL before halfway, got {mock_tpsl_tp1.call_count}"
+                # Stage 2 reaches Halfway-to-TP2 (2072 >= 2070) -> strictly tighter TP1 ratchet fires ONCE!
+                with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 2072.0}), \
+                     patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[{**live_eth_no_sl, "mark_price": 2072.0}]):
+                    eng.get_active_portfolio_trade_status(manage_exchange=True)
+                    assert mock_tpsl_tp1.call_count == 2, f"Expected Halfway-to-TP2 ratchet to fire once, got {mock_tpsl_tp1.call_count}"
+                    # Subsequent tick at 2073 with stop_loss still None -> MUST NOT re-apply!
+                    eng.get_active_portfolio_trade_status(manage_exchange=True)
+                    assert mock_tpsl_tp1.call_count == 2, f"Halfway ratchet must NOT repeat when SL removed, got {mock_tpsl_tp1.call_count}"
+
+            # 6. Dust partial fill -> sets initial SL ONCE; next dust tick & full fill NEVER re-send SL!
+            lock_dust = {
+                "pair": "B-SOL_USDT",
+                "direction": "SHORT",
+                "strategy_id": "box_theory",
+                "entry": 100.0,
+                "entry1_pending": True,
+                "initial_sl_set": False,
+                "entry2_sweep": 0.0,
+                "entry2_filled": False,
+                "tp1": 97.0,
+                "tp2": 93.0,
+                "tp1_hit": False,
+                "stop_loss": 102.0,
+                "qty1": 10.0,
+                "target_qty1": 10.0,
+                "margin_inr": 20000.0,
+                "leverage": 5,
+                "opened_ts": time.time() - 20.0,
+                "is_live_exchange": True,
+                "mode": "App/API Live AutoTrade (Entry 1 Limit Resting)",
+            }
+            eng.save_autotrade_config({"active_trade_lock": lock_dust, "active_trade_locks": {"B-SOL_USDT": lock_dust}})
+            sol_dust_pos = {
+                "id": "pos_sol_dust_1",
+                "pair": "B-SOL_USDT",
+                "direction": "SHORT",
+                "quantity": 1.0,
+                "entry_price": 100.0,
+                "mark_price": 99.9,
+                "leverage": 5,
+                "stop_loss": None,
+                "take_profit": None,
+            }
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[sol_dust_pos]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 99.9}), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_tpsl_dust:
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_tpsl_dust.call_count == 1 and mock_tpsl_dust.call_args.kwargs.get("sl_price") == 102.0
+                # Second dust tick even with stop_loss=None -> ZERO calls!
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_tpsl_dust.call_count == 1, f"Dust tick must NOT re-apply SL, got {mock_tpsl_dust.call_count}"
+                # Full fill arrives -> sync_full_2entry_runner_to_position sends sl_price=None (does NOT set SL twice!)
+                sol_full_pos = {**sol_dust_pos, "quantity": 10.0}
+                with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[sol_full_pos]), \
+                     patch.object(eng, "fetch_coindcx_active_positions", return_value=[sol_full_pos]):
+                    eng.get_active_portfolio_trade_status(manage_exchange=True)
+                    assert mock_tpsl_dust.call_count == 2
+                    assert mock_tpsl_dust.call_args.kwargs.get("sl_price") is None, (
+                        f"Full fill after dust initial SL must NOT re-send sl_price, got {mock_tpsl_dust.call_args}"
+                    )
+
+    print("  -> PASS: One-Time Initial SL (Zero Auto-Heal / Reinforcement on Manual & Open App Trades) + Profit Ratchets verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -2949,6 +3114,7 @@ if __name__ == "__main__":
     test_23_staging_row2_1coin_5x_daily_30k_reset()
     test_24_ema50_200_5pct_disaster_sl_cap()
     test_25_ema50_200_p4_anti_tangle_ribbon_guard()
+    test_26_one_time_sl_no_reinforcement_keep_profit_ratchets()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
