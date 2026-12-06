@@ -173,6 +173,19 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
+def _inject_browser_favicon():
+    """Updates the real top-level browser tab favicon (including Safari apple-touch-icon
+    and removing Streamlit Cloud's default crown mask-icon) on both localhost and *.streamlit.app."""
+    try:
+        import streamlit.components.v1 as _st_comp_fav
+        _st_comp_fav.html(
+            """<script>(function(){try{var pLoc=window.parent.location;var base=(pLoc.pathname||'').indexOf('/~/+')===0?'/~/+':'';var url=pLoc.origin+base+'/app/static/favicon_bull_bear.png?v=bb3';var apply=function(doc){if(!doc||!doc.head)return;doc.querySelectorAll("link[rel*='icon']").forEach(function(el){el.remove();});[{id:'favicon',rel:'icon'},{id:'alternate-favicon',rel:'shortcut icon'},{id:'apple-touch-favicon',rel:'apple-touch-icon'}].forEach(function(spec){var l=doc.createElement('link');l.id=spec.id;l.rel=spec.rel;l.type='image/png';l.sizes='128x128';l.href=url;doc.head.appendChild(l);});};var run=function(){try{apply(window.top.document);}catch(e){}try{if(window.parent!==window.top)apply(window.parent.document);}catch(e){}};run();setTimeout(run,800);setTimeout(run,2200);}catch(e){}})();</script>""",
+            height=0,
+            width=0,
+        )
+    except Exception:
+        pass
+
 IST = pytz.timezone("Asia/Kolkata")
 
 def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strategy_ids=None, autotrade=False):
@@ -446,15 +459,7 @@ def check_authentication():
             </div>
             """
         )
-        try:
-            import streamlit.components.v1 as _st_comp_fav
-            _st_comp_fav.html(
-                """<script>(function(){try{const d=window.parent.document;const url=window.parent.location.origin+'/app/static/favicon_bull_bear.png?v=bb2';d.querySelectorAll("link[rel*='icon']").forEach(el=>el.remove());['icon','shortcut icon','apple-touch-icon'].forEach(rel=>{const l=d.createElement('link');l.rel=rel;l.type='image/png';l.href=url;d.head.appendChild(l);});}catch(e){}})();</script>""",
-                height=0,
-                width=0,
-            )
-        except Exception:
-            pass
+        _inject_browser_favicon()
 
         with st.form("pin_security_form", clear_on_submit=False):
             entered_pin = st.text_input(
@@ -2143,15 +2148,7 @@ st.html(f"""
 
 if not st.session_state.get("_main_fav_synced"):
     st.session_state["_main_fav_synced"] = True
-    try:
-        import streamlit.components.v1 as _st_comp_fav2
-        _st_comp_fav2.html(
-            """<script>(function(){try{const d=window.parent.document;const url=window.parent.location.origin+'/app/static/favicon_bull_bear.png?v=bb2';d.querySelectorAll("link[rel*='icon']").forEach(el=>el.remove());['icon','shortcut icon','apple-touch-icon'].forEach(rel=>{const l=d.createElement('link');l.rel=rel;l.type='image/png';l.href=url;d.head.appendChild(l);});}catch(e){}})();</script>""",
-            height=0,
-            width=0,
-        )
-    except Exception:
-        pass
+    _inject_browser_favicon()
 
 # ==============================================================================
 # 1. UNIFIED TOP BAR: SECTION DROPDOWN (LEFT) + TOTAL PNL (UPPER-RIGHT) + THEME
