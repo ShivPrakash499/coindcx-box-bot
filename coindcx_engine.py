@@ -7639,13 +7639,20 @@ def run_portfolio_single_slot_backtest(
                 continue
             eff_trade_margin = _rm
 
-        # Main-Parity <90% Free-Margin Anti-Crumb Guard against running wallet equity
-        if enforce_free_margin_guard and eff_trade_margin >= 2500.0:
-            locked_m = sum(float(t.get("_bt_margin_inr", margin_inr) or margin_inr) for t in active_open_trades)
-            avail_m = max(0.0, current_wallet_inr - locked_m)
-            if (avail_m * 0.98) < (eff_trade_margin * 0.90):
-                blocked_margin += 1
-                continue
+        # Main-Parity <90% Free-Margin Anti-Crumb Guard against running wallet equity. Like the daemon
+        # (execute_autotrade_two_entry_signal + compute_wallet_capped_margin), the target slot is capped to what the
+        # running wallet can fund, so a drawdown shrinks the trade size instead of blocking every later trade.
+        locked_m = sum(float(t.get("_bt_margin_inr", margin_inr) or margin_inr) for t in active_open_trades)
+        avail_m = max(0.0, current_wallet_inr - locked_m)
+        per_slot_m = current_wallet_inr / max(1, max_slots) if current_wallet_inr > 0 else eff_trade_margin
+        target_slot_m = min(eff_trade_margin, per_slot_m)
+        if enforce_free_margin_guard and target_slot_m >= 2500.0 and (avail_m * 0.98) < (target_slot_m * 0.90):
+            blocked_margin += 1
+            continue
+        eff_trade_margin = round(max(0.0, min(target_slot_m, avail_m * 0.98)), 2)
+        if (eff_trade_margin * leverage) < 2448.0:
+            blocked_margin += 1
+            continue
         if is_ema_tr:
             open_ema_bt = sum(1 for t in active_open_trades if "50/200 EMA" in str(t.get("strategy", "")))
             if open_ema_bt >= MAX_EMA_CONCURRENT_TRADES:
