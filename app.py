@@ -737,12 +737,14 @@ if is_execution_link and st.session_state.get("_url_applied") != _url_sig:
     _p = st.session_state.selected_pair
     if "margin" in _qp:
         try:
-            st.session_state[f"exec_margin_inr_{_p}"] = int(float(_qp["margin"]))
+            st.session_state[f"exec_margin_inr_{_p}"] = max(500.0, round(float(_qp["margin"]), 2))
+            st.session_state[f"_sidebar_sync_hold_exec_{_p}"] = True
         except Exception:
             pass
     if "lev" in _qp:
         try:
             st.session_state[f"exec_leverage_{_p}"] = int(_qp["lev"])
+            st.session_state[f"_sidebar_sync_hold_exec_{_p}"] = True
         except Exception:
             pass
     _url_sid = _qp.get("strategy", strategy_registry.DEFAULT_STRATEGY_ID)
@@ -1072,6 +1074,20 @@ st.sidebar.caption(f"Allocation: **₹{margin_inr:,.2f}** (100% Full-Wallet • 
 
 live_crypto_rate = get_coindcx_live_usdt_inr_rate()
 usd_inr = float(live_crypto_rate)
+
+
+def _seed_widgets_from_sidebar(sync_tag: str, values: dict, source=None) -> None:
+    """Seeds section widgets from the Sidebar AutoTrade settings and re-seeds them whenever those Sidebar
+    values change (or Streamlit dropped the widget state), while keeping manual in-section overrides otherwise."""
+    src = tuple(values.values()) if source is None else source
+    tag_key = f"_sidebar_sync_{sync_tag}"
+    if st.session_state.pop(f"_sidebar_sync_hold_{sync_tag}", False):
+        # Keep explicit prefills (e.g. e-mail Execute links) and only fill whatever is still missing
+        st.session_state[tag_key] = src
+        st.session_state.update({k: v for k, v in values.items() if k not in st.session_state})
+    elif st.session_state.get(tag_key) != src or any(k not in st.session_state for k in values):
+        st.session_state[tag_key] = src
+        st.session_state.update(values)
 
 st.sidebar.markdown("---")
 st.sidebar.html(
@@ -2905,28 +2921,33 @@ elif active_section == "🎯 Execute":
             st.html(ui_icons.banner_3d_html("sync", _rc_title, _rc_body, tone="info", is_light=is_light_theme, compact=True))
         avail_margin_int = max(1000, int(wallet["available_inr"]))
         margin_key = f"exec_margin_inr_{selected_pair}"
-        if margin_key not in st.session_state:
-            st.session_state[margin_key] = int(margin_inr)
+        lev_key = f"exec_leverage_{selected_pair}"
+        matching_active_pos = next((p for p in live_positions if p["pair"] == selected_pair), None)
+        active_pos_leverage = int(round(float(matching_active_pos["leverage"]))) if matching_active_pos else None
+        default_slider_leverage = active_pos_leverage if active_pos_leverage else int(leverage)
+        _seed_widgets_from_sidebar(
+            f"exec_{selected_pair}",
+            {margin_key: max(500.0, round(float(margin_inr), 2)), lev_key: int(default_slider_leverage)},
+        )
 
         m_col1, m_col2 = st.columns(2)
         with m_col1:
             trade_margin_inr = st.number_input(
                 "Total Trade Margin (INR)",
-                min_value=500,
-                max_value=max(avail_margin_int, 1000000),
-                step=1000,
-                key=margin_key
+                min_value=500.0,
+                max_value=float(max(avail_margin_int, 1000000)),
+                step=500.0,
+                format="%.2f",
+                key=margin_key,
+                help="Defaults to the Sidebar Single-Trade Margin (override for this trade).",
             )
         with m_col2:
-            matching_active_pos = next((p for p in live_positions if p["pair"] == selected_pair), None)
-            active_pos_leverage = int(round(float(matching_active_pos["leverage"]))) if matching_active_pos else None
-            default_slider_leverage = active_pos_leverage if active_pos_leverage else int(leverage)
             trade_leverage = st.slider(
                 "Leverage (x)",
                 min_value=1,
                 max_value=20,
-                value=default_slider_leverage,
-                key=f"exec_leverage_{selected_pair}"
+                key=lev_key,
+                help="Defaults to the open position's leverage, else the Sidebar Leverage.",
             )
 
         trade_usd_inr = float(usd_inr)
@@ -4661,13 +4682,20 @@ elif active_section == "📈 Chart & Levels":
                         index=0,
                         key=_cq_fill_key,
                     )
+                _seed_widgets_from_sidebar(
+                    f"chart_quick_{selected_pair}",
+                    {
+                        f"chart_quick_margin_{selected_pair}": max(500.0, round(float(margin_inr), 2)),
+                        f"chart_quick_lev_{selected_pair}": int(leverage),
+                    },
+                )
                 with cq_m_col:
                     _cq_margin = st.number_input(
                         "Margin (₹)",
-                        min_value=500,
-                        max_value=1000000,
-                        value=max(500, int(round(margin_inr))),
-                        step=1000,
+                        min_value=500.0,
+                        max_value=10000000.0,
+                        step=500.0,
+                        format="%.2f",
                         key=f"chart_quick_margin_{selected_pair}",
                     )
                 with cq_l_col:
@@ -4675,7 +4703,6 @@ elif active_section == "📈 Chart & Levels":
                         "Lev (x)",
                         min_value=1,
                         max_value=20,
-                        value=int(leverage),
                         step=1,
                         key=f"chart_quick_lev_{selected_pair}",
                     )
@@ -4894,17 +4921,16 @@ elif active_section == "🧪 Backtest":
     _bt_mode_labels = dict(strategy_registry.AUTOTRADE_MODE_CHOICES)
     # Default the Backtest to the Sidebar AutoTrade Strategy, Single-Trade Margin & Leverage (what the daemon trades);
     # re-sync whenever those Sidebar values change, while still allowing manual overrides below.
-    _bt_sidebar_src = (selected_autotrade_mode, round(float(margin_inr), 2), int(leverage))
-    if (
-        st.session_state.get("_bt_sidebar_synced") != _bt_sidebar_src
-        or st.session_state.get("bt_multi_strat_mode") not in _bt_mode_keys
-        or "bt_multi_cap" not in st.session_state
-        or "bt_multi_lev" not in st.session_state
-    ):
-        st.session_state["_bt_sidebar_synced"] = _bt_sidebar_src
-        st.session_state["bt_multi_strat_mode"] = selected_autotrade_mode
-        st.session_state["bt_multi_cap"] = max(500.0, round(float(margin_inr), 2))
-        st.session_state["bt_multi_lev"] = int(leverage)
+    if st.session_state.get("bt_multi_strat_mode") not in _bt_mode_keys:
+        st.session_state.pop("bt_multi_strat_mode", None)
+    _seed_widgets_from_sidebar(
+        "backtest",
+        {
+            "bt_multi_strat_mode": selected_autotrade_mode,
+            "bt_multi_cap": max(500.0, round(float(margin_inr), 2)),
+            "bt_multi_lev": int(leverage),
+        },
+    )
 
     bc0, bc1, bc2, bc3 = st.columns([1.8, 0.9, 1.1, 1.0])
     bt_strat_mode = bc0.selectbox(
@@ -4947,7 +4973,15 @@ elif active_section == "🧪 Backtest":
         key="bt_daily_loss_stop_pct",
         help="Locks new trades until the 05:30 AM IST Box refresh (00:00 UTC) when realized daily loss reaches this % of day-start wallet (Main = 5.0%; set 0.0 to A/B test without guard).",
     )
-    bt_max_slots = bg3.selectbox("Max Slots", [1, 2, 3, 4], index=0, key="bt_max_slots")
+    _bt_slot_opts = [1, 2, 3, 4]
+    _bt_live_slots = int(coindcx_engine.get_effective_max_concurrent_trades())
+    bt_max_slots = bg3.selectbox(
+        "Max Slots",
+        _bt_slot_opts,
+        index=_bt_slot_opts.index(_bt_live_slots) if _bt_live_slots in _bt_slot_opts else 0,
+        key="bt_max_slots",
+        help="Defaults to the AutoTrade daemon's max concurrent trades.",
+    )
     with bg4:
         st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
         bt_free_margin_guard = st.checkbox(
@@ -4961,7 +4995,7 @@ elif active_section == "🧪 Backtest":
         f"**Selected Mode:** `{_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)}` • "
         f"**Funds:** `₹{bt_wallet_inr:,.2f}` | **Margin/Trade:** `₹{bt_capital:,.0f}` @ `{bt_lev}x` | "
         f"**SL Threshold Lock:** `{bt_sl_threshold_pct:.1f}%/day` (`₹{bt_wallet_inr * bt_sl_threshold_pct / 100.0:,.0f}`) | "
-        f"**Slots:** `{bt_max_slots}` (Max 2 EMA + 4h Zone Lock). *Backtest results use historical CoinDCX data and are hypothetical.*"
+        f"**Slots:** `{bt_max_slots}` (Max 2 EMA Slots). *Backtest results use historical CoinDCX data and are hypothetical.*"
     )
 
     if st.button("Run Main-Parity Portfolio Backtest (All 12 High-Vol Movers)", icon=":material/emoji_events:", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
@@ -5021,7 +5055,8 @@ elif active_section == "🧪 Backtest":
                     f"Main-Parity Guards Audit ({_ga.get('daily_loss_stop_pct', 5.0):.1f}% SL Threshold)",
                     f"{_lk_days} day(s) hit Daily Loss Stop ({_blk_sl} trades blocked{f': {_lk_dates_s}' if _lk_dates_s else ''}) • "
                     f"Slot Cap Blocked: {_blk_slot} • Max 2 EMA Cap Blocked: {_blk_ema} • "
-                    f"&lt;90% Free-Margin Blocked: {_blk_fm} • 4h Zone Lock Blocked: {_blk_z4}",
+                    f"&lt;90% Free-Margin Blocked: {_blk_fm}"
+                    + (f" • 4h Zone Lock Blocked: {_blk_z4}" if _blk_z4 else ""),
                     tone="info",
                     is_light=is_light_theme,
                     compact=True,
@@ -5632,13 +5667,14 @@ elif active_section == "🤖 AI Advisor":
             )
         if qa_c3.button("Review Open Position Risk", icon=":material/shield:", use_container_width=True):
             quick_prompt = (
-                "Check my currently open CoinDCX Futures positions and 3-Slot Portfolio Trade Locks. "
+                f"Check my currently open CoinDCX Futures positions and {coindcx_engine.get_effective_max_concurrent_trades()}-Slot Portfolio Trade Locks. "
                 "Evaluate my current unrealized PnL, distance to TP1/TP2/SL, and recommend whether I should hold, "
                 "ratchet my Stop Loss, or close the trade based on lessons from our Google Sheet journal."
             )
         if qa_c4.button("Top Coins to Trade Today", icon=":material/emoji_events:", use_container_width=True):
             quick_prompt = (
-                "Based on our Google Sheet trade history (`Crypto_Trades_Journal`) and our Combo 10x Strategy (`Box Theory Sweep` + `15m 50/200 EMA Pullback`), "
+                f"Based on our Google Sheet trade history (`Crypto_Trades_Journal`) and our AutoTrade Strategy "
+                f"(`{strategy_registry.autotrade_mode_label(selected_autotrade_mode)}` @ {int(leverage)}x), "
                 "which coins have performed best for us, which coins/conditions caused drawdowns, and what is the optimal single-trade margin "
                 "and execution gameplan for today's sessions?"
             )

@@ -4364,6 +4364,7 @@ def get_high_volatility_watchlist(top_n: int = 12) -> list[str]:
 
 
 _MARKET_REGIME_CACHE = _PERSIST.setdefault("market_regime_cache", {"ts": 0.0, "data": None})
+_REGIME_REFRESH_LOCK = _PERSIST.setdefault("market_regime_refresh_lock", _threading.Lock())
 
 
 def classify_universe_regime_from_stats(
@@ -4424,8 +4425,21 @@ def compute_market_regime(pairs: list[str] = None, force_refresh: bool = False) 
     """
     now = time.time()
     cached = _MARKET_REGIME_CACHE.get("data")
-    if not force_refresh and isinstance(cached, dict) and (now - float(_MARKET_REGIME_CACHE.get("ts", 0.0))) < 300.0:
-        return dict(cached)
+    if not force_refresh and isinstance(cached, dict):
+        age = now - float(_MARKET_REGIME_CACHE.get("ts", 0.0))
+        if age < 300.0:
+            return dict(cached)
+        # UI threads: serve the last regime (< 1h old) and refresh it in the background instead of blocking the
+        # page on 12 sequential daily-candle downloads. The 24/7 daemon thread still recomputes synchronously.
+        if age < 3600.0 and not _threading.current_thread().name.startswith("CryptoTradeAssistantDaemon"):
+            if _REGIME_REFRESH_LOCK.acquire(blocking=False):
+                def _bg_regime_refresh():
+                    try:
+                        compute_market_regime(pairs=pairs, force_refresh=True)
+                    finally:
+                        _REGIME_REFRESH_LOCK.release()
+                _threading.Thread(target=_bg_regime_refresh, daemon=True, name="MarketRegimeRefresh").start()
+            return dict(cached)
 
     pool = list(pairs or HIGH_VOL_FUTURES_UNIVERSE)
     now_ms = int(now * 1000)
