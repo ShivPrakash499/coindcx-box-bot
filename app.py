@@ -1076,6 +1076,27 @@ live_crypto_rate = get_coindcx_live_usdt_inr_rate()
 usd_inr = float(live_crypto_rate)
 
 
+def _render_strategy_tuning_inputs(prefix: str, base: dict) -> dict:
+    """Renders the opt-in Strategy Tuning Filters (strategies.STRATEGY_TUNING_DEFAULTS) and returns the chosen values."""
+    _lbls = strategy_registry.STRATEGY_TUNING_LABELS
+    _out = {}
+    _tc1, _tc2 = st.columns(2)
+    for _i, (_k, _dv) in enumerate(strategy_registry.STRATEGY_TUNING_DEFAULTS.items()):
+        _col = _tc1 if _i % 2 == 0 else _tc2
+        _cur = base.get(_k, _dv)
+        if isinstance(_dv, bool):
+            _out[_k] = _col.checkbox(_lbls.get(_k, _k), value=bool(_cur), key=f"{prefix}_{_k}")
+        elif isinstance(_dv, float):
+            _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=10.0, value=float(_cur), step=0.25, key=f"{prefix}_{_k}"))
+        else:
+            _opts = ["W", "D"]
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _opts, index=_opts.index(_cur) if _cur in _opts else 0,
+                format_func=lambda v: "Weekly (Mon 00:00 UTC)" if v == "W" else "Daily (00:00 UTC)", key=f"{prefix}_{_k}",
+            )
+    return _out
+
+
 def _seed_widgets_from_sidebar(sync_tag: str, values: dict, source=None) -> None:
     """Seeds section widgets from the Sidebar AutoTrade settings and re-seeds them whenever those Sidebar
     values change (or Streamlit dropped the widget state), while keeping manual in-section overrides otherwise."""
@@ -1196,6 +1217,15 @@ selected_autotrade_mode = st.sidebar.selectbox(
     on_change=_on_sidebar_autotrade_strategy_change,
     help="Select what 24/7 AutoTrade & the default Scanner run: Regime-Adaptive (Box Sweep in all markets + Auto Bull/Bear 15m 50/200 EMA in Strong Trends, paused in Chop), Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
 )
+with st.sidebar.expander("Strategy Filters (opt-in)", icon=":material/tune:"):
+    st.caption("Off by default. Saved to the AutoTrade config and used by the 24/7 daemon, Signals & Backtest defaults.")
+    _sb_tuning_saved = strategy_registry.get_strategy_tuning()
+    _sb_tuning_new = _render_strategy_tuning_inputs("sb_tuning", _sb_tuning_saved)
+    if st.button("Save Strategy Filters", key="btn_save_strategy_tuning", use_container_width=True):
+        coindcx_engine.save_autotrade_config({"strategy_tuning": dict(_sb_tuning_new)})
+        get_cached_signals_scan.clear()
+        st.toast("Strategy filters saved for the AutoTrade daemon.")
+
 _live_regime_info = get_cached_market_regime()
 _active_mode_strats = strategy_registry.autotrade_mode_strategy_ids(selected_autotrade_mode)
 _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
@@ -4440,7 +4470,7 @@ elif active_section == "📈 Chart & Levels":
                     df_chart_raw.at[_last_i, "low"] = _ch_live_px
             df_chart_raw["EMA9_CALC"] = df_chart_raw["close"].ewm(span=9, adjust=False).mean()
             try:
-                _vw_c, _vs_c, _ = strategy_registry._compute_weekly_vwap_and_std(df_chart_raw)
+                _vw_c, _vs_c, _ = strategy_registry._compute_weekly_vwap_and_std(df_chart_raw, anchor=strategy_registry.get_strategy_tuning().get("ema9_vwap_anchor", "W"))
                 df_chart_raw["VWAP_CALC"] = _vw_c
                 df_chart_raw["VWAP_U05"] = _vw_c + 0.50 * _vs_c
                 df_chart_raw["VWAP_L05"] = _vw_c - 0.50 * _vs_c
@@ -4474,7 +4504,7 @@ elif active_section == "📈 Chart & Levels":
             _w_50200 = 2.2 if chart_strat_id == "ema50_200" else 1.6
             fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA9_CALC"], mode="lines", name="9 EMA", line=dict(color="#06b6d4", width=_w_9vwap)))
             fig.add_trace(go.Scatter(
-                x=ts_series, y=df_chart["VWAP_CALC"], mode="lines", name="Weekly VWAP",
+                x=ts_series, y=df_chart["VWAP_CALC"], mode="lines", name=("Daily VWAP" if strategy_registry.get_strategy_tuning().get("ema9_vwap_anchor") == "D" else "Weekly VWAP"),
                 line=dict(color="#facc15", width=_w_9vwap, dash="solid" if chart_strat_id == "ema9_vwap_15m" else "dash"),
             ))
             fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name="50 EMA", line=dict(color="#8b5cf6", width=_w_50200)))
@@ -4991,6 +5021,19 @@ elif active_section == "🧪 Backtest":
             help="Skips new entries when remaining free wallet equity is below 90% of Single-Trade Margin (identical to Main).",
         )
 
+    _live_tuning = strategy_registry.get_strategy_tuning()
+    _live_tuning_on = {k: v for k, v in _live_tuning.items() if v != strategy_registry.STRATEGY_TUNING_DEFAULTS[k]}
+    with st.expander(
+        f"Strategy Filters (opt-in) • Daemon: {len(_live_tuning_on)} active",
+        expanded=False,
+        icon=":material/tune:",
+    ):
+        st.caption(
+            "Defaults to the filters the AutoTrade daemon is using now (Sidebar → Strategy Filters). "
+            "Change them here to A/B test without touching the live daemon."
+        )
+        bt_strategy_tuning = _render_strategy_tuning_inputs("bt_tuning", _live_tuning)
+
     st.caption(
         f"**Selected Mode:** `{_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)}` • "
         f"**Funds:** `₹{bt_wallet_inr:,.2f}` | **Margin/Trade:** `₹{bt_capital:,.0f}` @ `{bt_lev}x` | "
@@ -5012,6 +5055,7 @@ elif active_section == "🧪 Backtest":
                 max_concurrent_trades=int(bt_max_slots),
                 daily_loss_stop_pct=float(bt_sl_threshold_pct),
                 enforce_free_margin_guard=bool(bt_free_margin_guard),
+                strategy_tuning=bt_strategy_tuning,
             )
             st.session_state["bt_portfolio_1slot"] = port_res
 

@@ -16,7 +16,9 @@ Interface
 """
 from __future__ import annotations
 
+import contextvars
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
 import numpy as np
@@ -171,6 +173,105 @@ MAX_SL_ROE_PCT = 5.0                # Legacy constant (not enforced): Box catast
 DAILY_WALLET_LOSS_STOP_PCT = 5.0    # STOP trading for the day if 5% of total futures wallet is lost including fees
 MAX_TRADES_PER_DAY = 999            # Legacy trade-count cap removed per discipline update
 DAILY_WIN_ROE_LOCK_PCT = 9999.0     # Legacy daily win-lock removed per discipline update
+
+
+# ----------------------------------------------------------------------------------------------
+# Opt-in Strategy Tuning Filters (all OFF by default = unchanged Daemon behaviour)
+#   Live: read from autotrade_config.json["strategy_tuning"]; Backtest: passed explicitly via
+#   strategy_tuning_override() so a backtest never changes (or depends on) the live daemon's settings.
+# ----------------------------------------------------------------------------------------------
+STRATEGY_TUNING_DEFAULTS: dict = {
+    "box_max_sweep_atr15": 0.0,             # >0: skip Box sweeps deeper than X x 15m ATR14 beyond the swept level
+    "box_disable_daily_ema50_touch": False,  # True: drop Daily 50 EMA touch entries (often mid-box)
+    "box_sweep_candle_sl": False,            # True: SL just beyond the sweep candles' extreme instead of beyond SH/SL
+    "box_min_tp1_r": 0.0,                    # >0: skip Box setups whose TP1 distance < X x SL distance
+    "btc_1h_trend_gate": False,              # True: block trades against BTC 1H close/EMA50/EMA200 trend
+    "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
+    "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
+}
+STRATEGY_TUNING_LABELS: dict = {
+    "box_max_sweep_atr15": "Box: max sweep depth (x 15m ATR14, 0 = off)",
+    "box_disable_daily_ema50_touch": "Box: disable Daily 50 EMA touch entries",
+    "box_sweep_candle_sl": "Box: SL beyond sweep candle (not SH/SL)",
+    "box_min_tp1_r": "Box: min TP1 reward:risk (0 = off)",
+    "btc_1h_trend_gate": "BTC 1H EMA50/200 trend gate",
+    "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
+    "ema9_vwap_anchor": "9 EMA + VWAP anchor",
+}
+_TUNING_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("strategy_tuning_override", default=None)
+
+
+def _clean_tuning(raw: dict | None) -> dict:
+    out = {}
+    for k, v in (raw or {}).items():
+        if k not in STRATEGY_TUNING_DEFAULTS:
+            continue
+        dv = STRATEGY_TUNING_DEFAULTS[k]
+        try:
+            if isinstance(dv, bool):
+                out[k] = bool(v)
+            elif isinstance(dv, float):
+                out[k] = max(0.0, float(v))
+            else:
+                out[k] = "D" if str(v).strip().upper().startswith("D") else "W"
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def get_strategy_tuning() -> dict:
+    """Effective tuning: backtest override if active, else the live AutoTrade config, else defaults (all off)."""
+    tuning = dict(STRATEGY_TUNING_DEFAULTS)
+    ov = _TUNING_OVERRIDE.get()
+    if ov is not None:
+        tuning.update(_clean_tuning(ov))
+        return tuning
+    try:
+        tuning.update(_clean_tuning((eng.get_autotrade_config() or {}).get("strategy_tuning")))
+    except Exception:
+        pass
+    return tuning
+
+
+@contextmanager
+def strategy_tuning_override(tuning: dict | None):
+    """Applies `tuning` for the current thread/context only (the live daemon thread is never affected)."""
+    token = _TUNING_OVERRIDE.set(dict(tuning or {}))
+    try:
+        yield
+    finally:
+        _TUNING_OVERRIDE.reset(token)
+
+
+def _apply_box_tuning(
+    direction: str,
+    entry: float,
+    plan: dict | None,
+    sweep_extreme: float,
+    swept_level: float,
+    atr15: float,
+    tuning: dict,
+) -> dict | None:
+    """Applies opt-in Box filters to a confirmed setup plan (shared by live evaluate_signal & backtest_entry)."""
+    if not plan:
+        return None
+    is_long = str(direction).upper() in ("LONG", "BUY")
+    max_depth_mult = float(tuning.get("box_max_sweep_atr15") or 0.0)
+    if max_depth_mult > 0 and atr15 > 0 and swept_level > 0 and sweep_extreme > 0:
+        depth = (swept_level - sweep_extreme) if is_long else (sweep_extreme - swept_level)
+        if depth > max_depth_mult * atr15:
+            return None
+    out = dict(plan)
+    if tuning.get("box_sweep_candle_sl") and sweep_extreme > 0:
+        out["stop"] = min(sweep_extreme * 0.999, entry * 0.996) if is_long else max(sweep_extreme * 1.001, entry * 1.004)
+        out["sweep_candle_sl"] = True
+    min_r = float(tuning.get("box_min_tp1_r") or 0.0)
+    if min_r > 0:
+        sl_d = abs(float(out["stop"]) - entry)
+        tp1_d = abs(float(out["tp1"]) - entry)
+        if sl_d <= 0 or tp1_d < min_r * sl_d:
+            return None
+    return out
 
 
 def _nearest_box_tp1(
@@ -676,6 +777,8 @@ class BoxTheorySweep(Strategy):
         prev_c15_low = float(prev_c15["low"])
         prev_c15_close = float(prev_c15["close"])
         ema50_15m = float(c15.get("EMA50", mid))
+        atr15 = float(c15.get("ATR14", 0.0) or 0.0)
+        tuning = get_strategy_tuning()
 
         candle_time = datetime.fromtimestamp(c15["timestamp"] / 1000, tz=IST).strftime("%H:%M IST")
         near_tp1, near_tp1_lbl = _nearest_box_tp1(
@@ -731,6 +834,9 @@ class BoxTheorySweep(Strategy):
             plan = build_two_entry_runner_plan(
                 "SHORT", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
             )
+            plan = _apply_box_tuning(
+                "SHORT", entry, plan, max(prev_c15_high, c15_high), sh if rejected_sh_15m else rh, atr15, tuning
+            )
             if plan:
                 stop = eng.round_asset_price(plan["stop"], rh)
                 tp1 = eng.round_asset_price(plan["tp1"], rh)
@@ -745,12 +851,12 @@ class BoxTheorySweep(Strategy):
                     "trigger_reason": reason,
                     "setup": f"SELL (Short): {lvl_tag} Sweep + 15m Rejection ({session['name']})",
                     "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                    "candle_ts": int(c15["timestamp"]),
+                    "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
                 })
                 out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                 return self._stamp(out)
 
-        if trend_bias == "BEARISH":
+        if trend_bias == "BEARISH" and not tuning.get("box_disable_daily_ema50_touch"):
             touched_daily_ema50 = (
                 (daily_close < daily_ema50)
                 and (
@@ -772,6 +878,7 @@ class BoxTheorySweep(Strategy):
                 plan = build_two_entry_runner_plan(
                     "SHORT", entry, sweep_high, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
                 )
+                plan = _apply_box_tuning("SHORT", entry, plan, max(prev_c15_high, c15_high), daily_ema50, atr15, tuning)
                 if plan:
                     stop = eng.round_asset_price(plan["stop"], rh)
                     tp1 = eng.round_asset_price(plan["tp1"], rh)
@@ -786,7 +893,7 @@ class BoxTheorySweep(Strategy):
                             "trigger_reason": reason,
                             "setup": f"SELL (Short): Daily 50 EMA Touch + 15m Rejection ({session['name']})",
                             "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                            "candle_ts": int(c15["timestamp"]),
+                            "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
                         })
                         out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                         return self._stamp(out)
@@ -811,6 +918,9 @@ class BoxTheorySweep(Strategy):
             plan = build_two_entry_runner_plan(
                 "LONG", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
             )
+            plan = _apply_box_tuning(
+                "LONG", entry, plan, min(prev_c15_low, c15_low), sl if rejected_sl_15m else rl, atr15, tuning
+            )
             if plan:
                 stop = eng.round_asset_price(plan["stop"], rl)
                 tp1 = eng.round_asset_price(plan["tp1"], rl)
@@ -825,12 +935,12 @@ class BoxTheorySweep(Strategy):
                     "trigger_reason": reason,
                     "setup": f"BUY (Long): {lvl_tag} Sweep + 15m Rejection ({session['name']})",
                     "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                    "candle_ts": int(c15["timestamp"]),
+                    "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
                 })
                 out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                 return self._stamp(out)
 
-        if trend_bias == "BULLISH":
+        if trend_bias == "BULLISH" and not tuning.get("box_disable_daily_ema50_touch"):
             touched_daily_ema50 = (
                 (daily_close > daily_ema50)
                 and (
@@ -852,6 +962,7 @@ class BoxTheorySweep(Strategy):
                 plan = build_two_entry_runner_plan(
                     "LONG", entry, sweep_low, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
                 )
+                plan = _apply_box_tuning("LONG", entry, plan, min(prev_c15_low, c15_low), daily_ema50, atr15, tuning)
                 if plan:
                     stop = eng.round_asset_price(plan["stop"], rl)
                     tp1 = eng.round_asset_price(plan["tp1"], rl)
@@ -866,7 +977,7 @@ class BoxTheorySweep(Strategy):
                             "trigger_reason": reason,
                             "setup": f"BUY (Long): Daily 50 EMA Touch + 15m Rejection ({session['name']})",
                             "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                            "candle_ts": int(c15["timestamp"]),
+                            "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
                         })
                         out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                         return self._stamp(out)
@@ -1131,7 +1242,8 @@ class BoxTheorySweep(Strategy):
                 "EMA50": eng.round_asset_price(ema50, rh), "EMA200": eng.round_asset_price(ema200, rh),
                 "ATR": atr_val, "bias": bias
             }
-        return {"boxes": daily_boxes, "ema50_15m": ema50_15m_list, "ema9_15m": ema9_15m_list}
+        atr14_15m_list = _compute_warmed_15m_ribbon_and_atr(df)[2] if {"high", "low"}.issubset(df.columns) else []
+        return {"boxes": daily_boxes, "ema50_15m": ema50_15m_list, "ema9_15m": ema9_15m_list, "atr14_15m": atr14_15m_list}
 
     def backtest_has_context(self, candle, ctx):
         return bool(ctx["boxes"].get(candle["date_str"]))
@@ -1146,6 +1258,8 @@ class BoxTheorySweep(Strategy):
         sh, sl = box["SH"], box["SL"]
         daily_ema50 = box["EMA50"]
         ema50_15m = float(ctx["ema50_15m"][idx]) if idx < len(ctx.get("ema50_15m", [])) else mid
+        atr15 = float(ctx["atr14_15m"][idx]) if idx < len(ctx.get("atr14_15m") or []) else 0.0
+        tuning = get_strategy_tuning()
         prev = records[idx - 1]
 
         c_high = float(candle["high"])
@@ -1186,6 +1300,7 @@ class BoxTheorySweep(Strategy):
                 "SHORT", c_close, scale_in_lvl, struct_tp1, struct_tp2,
                 leverage=DEFAULT_LEVERAGE, tp1_ref_name=tp1_ref,
             )
+            plan = _apply_box_tuning("SHORT", c_close, plan, max(p_high, c_high), sh if swept_sh_rej else rh, atr15, tuning)
             if plan:
                 z_lbl = "Swept SH Swing High" if swept_sh_rej else "Swept RH Sell Zone"
                 return {
@@ -1197,7 +1312,7 @@ class BoxTheorySweep(Strategy):
                 }
 
         #    B: Daily 50 EMA Touch + 15m Bearish Rejection (No 65% Box Filter)
-        if bias == "BEARISH":
+        if bias == "BEARISH" and not tuning.get("box_disable_daily_ema50_touch"):
             touched_d_ema50 = (
                 (p_high >= daily_ema50 * 0.9995 and p_low <= daily_ema50 * 1.005)
                 or (c_high >= daily_ema50 * 0.9995 and c_low <= daily_ema50 * 1.005)
@@ -1210,6 +1325,7 @@ class BoxTheorySweep(Strategy):
                     "SHORT", c_close, sweep_hi, struct_tp1, struct_tp2,
                     leverage=DEFAULT_LEVERAGE, tp1_ref_name=tp1_ref,
                 )
+                plan = _apply_box_tuning("SHORT", c_close, plan, max(p_high, c_high), daily_ema50, atr15, tuning)
                 if plan and plan["stop"] > c_close > plan["tp1"]:
                     return {
                         "direction": "SHORT", "entry": c_close, "entry2_sweep": plan["entry2_sweep"],
@@ -1236,6 +1352,7 @@ class BoxTheorySweep(Strategy):
                 "LONG", c_close, scale_in_lvl, struct_tp1, struct_tp2,
                 leverage=DEFAULT_LEVERAGE, tp1_ref_name=tp1_ref,
             )
+            plan = _apply_box_tuning("LONG", c_close, plan, min(p_low, c_low), sl if swept_sl_rej else rl, atr15, tuning)
             if plan:
                 z_lbl = "Swept SL Swing Low" if swept_sl_rej else "Swept RL Buy Zone"
                 return {
@@ -1247,7 +1364,7 @@ class BoxTheorySweep(Strategy):
                 }
 
         #    D: Daily 50 EMA Touch + 15m Bullish Rejection (No 65% Box Filter)
-        if bias == "BULLISH":
+        if bias == "BULLISH" and not tuning.get("box_disable_daily_ema50_touch"):
             touched_d_ema50 = (
                 (p_low <= daily_ema50 * 1.0005 and p_high >= daily_ema50 * 0.995)
                 or (c_low <= daily_ema50 * 1.0005 and c_high >= daily_ema50 * 0.995)
@@ -1260,6 +1377,7 @@ class BoxTheorySweep(Strategy):
                     "LONG", c_close, sweep_lo, struct_tp1, struct_tp2,
                     leverage=DEFAULT_LEVERAGE, tp1_ref_name=tp1_ref,
                 )
+                plan = _apply_box_tuning("LONG", c_close, plan, min(p_low, c_low), daily_ema50, atr15, tuning)
                 if plan and plan["stop"] < c_close < plan["tp1"]:
                     return {
                         "direction": "LONG", "entry": c_close, "entry2_sweep": plan["entry2_sweep"],
@@ -2183,6 +2301,47 @@ def _compute_warmed_15m_ribbon_and_atr(df_sub: pd.DataFrame) -> tuple[list[float
     return e9.iloc[-tail_n:].tolist(), e21.iloc[-tail_n:].tolist(), atr14.iloc[-tail_n:].tolist()
 
 
+def _htf_1h_ema_trend_series_from_15m(df_sub: pd.DataFrame) -> list[str]:
+    """Causal 1H EMA50/EMA200 trend ("BULL" / "BEAR" / "FLAT") aligned to each 15m row (completed 1H bars only)."""
+    df_full = df_sub.attrs.get("df_full_15m") if hasattr(df_sub, "attrs") else None
+    src = df_full if (df_full is not None and not df_full.empty and len(df_full) >= len(df_sub)) else df_sub
+    ts = pd.to_numeric(src["timestamp"], errors="coerce").fillna(0).astype("int64")
+    h_start = (ts // 3600000) * 3600000
+    grp = pd.DataFrame({"h": h_start, "close": src["close"].astype(float)}).groupby("h", sort=True)["close"]
+    h = pd.DataFrame({"close": grp.last(), "n": grp.size()})
+    h = h[h["n"] >= 4]
+    if h.empty:
+        return ["FLAT"] * len(df_sub)
+    e50 = h["close"].ewm(span=50, adjust=False).mean().to_numpy()
+    e200 = h["close"].ewm(span=200, adjust=False).mean().to_numpy()
+    trend = np.where(e50 > e200, "BULL", np.where(e50 < e200, "BEAR", "FLAT"))
+    h_close_ts = h.index.to_numpy(dtype=np.int64) + 3600000
+    sub_close_ts = pd.to_numeric(df_sub["timestamp"], errors="coerce").fillna(0).astype("int64").to_numpy() + 900000
+    pos = np.searchsorted(h_close_ts, sub_close_ts, side="right") - 1
+    return [str(trend[i]) if i >= 0 else "FLAT" for i in pos]
+
+
+def _live_1h_ema_trend(pair: str) -> str:
+    """Live closed-1H EMA50/EMA200 trend ("BULL" / "BEAR" / "FLAT") for `pair`."""
+    try:
+        d1h = eng.fetch_coindcx_candles(pair=pair, interval="1h", limit=300, sync_live_price=False)
+        if d1h is None or d1h.empty:
+            return "FLAT"
+        closed = d1h[d1h["timestamp"].astype("int64") + 3600000 <= int(time.time() * 1000)]
+        if len(closed) < 50:
+            return "FLAT"
+        e50 = float(closed["close"].ewm(span=50, adjust=False).mean().iloc[-1])
+        e200 = float(closed["close"].ewm(span=200, adjust=False).mean().iloc[-1])
+        return "BULL" if e50 > e200 else ("BEAR" if e50 < e200 else "FLAT")
+    except Exception:
+        return "FLAT"
+
+
+def _htf_trend_allows(direction: str, htf_trend: str) -> bool:
+    d = str(direction or "").upper()
+    return (d == "LONG" and htf_trend == "BULL") or (d == "SHORT" and htf_trend == "BEAR")
+
+
 EMA50_200_MAX_SL_DIST_PCT = 5.0  # Option A: 5.0% disaster SL cap when 15m 200 EMA gap exceeds 5%
 EMA50_200_MIN_RIBBON_ATR_MULT = 0.50  # P4 Anti-Tangle Guard: Ribbon(9,21,50) >= 0.50 x 15m ATR14
 
@@ -2437,6 +2596,11 @@ class Ema50200PullbackStrategy(Strategy):
             ema21_val=float(cur.get("EMA21", 0.0) or 0.0) or None,
             atr14_val=float(cur.get("ATR14", 0.0) or 0.0) or None,
         )
+        if sig and get_strategy_tuning().get("ema50_200_htf_1h_trend"):
+            _htf = _live_1h_ema_trend(pair)
+            if not _htf_trend_allows(sig.get("direction"), _htf):
+                out["setup"] = f"WAIT: 15m 50/200 EMA {sig.get('direction')} blocked by 1H 50/200 trend ({_htf})"
+                sig = None
         if sig:
             e_px = eng.round_asset_price(sig["entry"], ref_px)
             sl_px = eng.round_asset_price(sig["stop"], ref_px)
@@ -2554,6 +2718,7 @@ class Ema50200PullbackStrategy(Strategy):
             "ema50_15m": e50,
             "ema200_15m": e200,
             "atr14_15m": atr14,
+            "htf_1h_trend": _htf_1h_ema_trend_series_from_15m(df),
         }
 
     def backtest_has_context(self, candle, ctx):
@@ -2572,13 +2737,18 @@ class Ema50200PullbackStrategy(Strategy):
         e9_arr = ctx.get("ema9_15m")
         e21_arr = ctx.get("ema21_15m")
         atr_arr = ctx.get("atr14_15m")
-        return _detect_ema50_200_setup(
+        sig = _detect_ema50_200_setup(
             records, idx, box, e50, e200, prior_e50, prior_e200,
             allow_bear=self.allow_bear, allow_bull=self.allow_bull,
             ema9_val=float(e9_arr[idx]) if e9_arr else None,
             ema21_val=float(e21_arr[idx]) if e21_arr else None,
             atr14_val=float(atr_arr[idx]) if atr_arr else None,
         )
+        if sig and get_strategy_tuning().get("ema50_200_htf_1h_trend"):
+            htf_arr = ctx.get("htf_1h_trend") or []
+            if not _htf_trend_allows(sig.get("direction"), htf_arr[idx] if idx < len(htf_arr) else "FLAT"):
+                return None
+        return sig
 
 
 # ----------------------------------------------------------------------------------------------
@@ -2595,11 +2765,13 @@ def _price_precision(px: float) -> int:
     return 6
 
 
-def _compute_weekly_vwap_and_std(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Causal Monday 00:00 UTC anchored Weekly VWAP, rolling std, and bars_since_reset."""
+def _compute_weekly_vwap_and_std(df: pd.DataFrame, anchor: str = "W") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Causal anchored VWAP, rolling std, and bars_since_reset (anchor "W" = Monday 00:00 UTC, "D" = 00:00 UTC daily)."""
     ts_num = pd.to_numeric(df["timestamp"], errors="coerce").fillna(0).astype("int64")
     utc_dt = pd.to_datetime(ts_num, unit="ms", utc=True)
-    sess = utc_dt.dt.floor("D") - pd.to_timedelta(utc_dt.dt.day_of_week, unit="D")
+    sess = utc_dt.dt.floor("D")
+    if str(anchor).upper() != "D":
+        sess = sess - pd.to_timedelta(utc_dt.dt.day_of_week, unit="D")
     bsr = df.groupby(sess, sort=False).cumcount().to_numpy(dtype=np.int32)
 
     high = df["high"].to_numpy(dtype=np.float64)
@@ -2760,7 +2932,7 @@ def compute_15m_9ema_vwap_plan(
     )
 
     ema9 = pd.Series(closes).ewm(span=9, adjust=False).mean().to_numpy(dtype=np.float64)
-    vwap, vwap_std, bsr = _compute_weekly_vwap_and_std(d)
+    vwap, vwap_std, bsr = _compute_weekly_vwap_and_std(d, anchor=get_strategy_tuning().get("ema9_vwap_anchor", "W"))
     upper_05 = vwap + 0.50 * vwap_std
     lower_05 = vwap - 0.50 * vwap_std
     rvwap_24h = _compute_rolling_vwap(d, window_bars=96)
@@ -3006,7 +3178,7 @@ class Ema9Vwap15mStrategy(Strategy):
         if df is not None and not df.empty and len(df) >= 25:
             d = df.sort_values("timestamp").reset_index(drop=True)
             e9 = float(d["close"].ewm(span=9, adjust=False).mean().iloc[-1])
-            vwap_arr, vstd_arr, _ = _compute_weekly_vwap_and_std(d)
+            vwap_arr, vstd_arr, _ = _compute_weekly_vwap_and_std(d, anchor=get_strategy_tuning().get("ema9_vwap_anchor", "W"))
             htf_tr_arr, htf_e21_arr = _compute_1h_htf_from_15m(d)
             vw = float(vwap_arr[-1])
             vs = float(vstd_arr[-1])

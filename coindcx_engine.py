@@ -3430,6 +3430,7 @@ def run_strategy_backtest(
     wallet_inr: float = None,
     exit_mode: str = "hybrid",
     box_time_stop_bars: int = 0,
+    strategy_tuning: dict | None = None,
 ) -> dict:
     """
     Executes a real-time historical simulation of any registered strategy (see strategies.py).
@@ -3444,6 +3445,14 @@ def run_strategy_backtest(
       - STOP trading for the day if 5% of total futures wallet (`wallet_inr`, default `3 * margin_inr`) is lost including fees.
     """
     import strategies as _strategies
+    if strategy_tuning is not None:
+        with _strategies.strategy_tuning_override(strategy_tuning):
+            return run_strategy_backtest(
+                pair=pair, duration_days=duration_days, interval=interval, margin_inr=margin_inr,
+                leverage=leverage, target_mode=target_mode, usd_inr=usd_inr, progress_callback=progress_callback,
+                strategy_id=strategy_id, wallet_inr=wallet_inr, exit_mode=exit_mode,
+                box_time_stop_bars=box_time_stop_bars,
+            )
     strat = _strategies.get_strategy(strategy_id)
 
     if not usd_inr or usd_inr <= 0:
@@ -7070,6 +7079,10 @@ def execute_autotrade_two_entry_signal(
         return False, (
             f"Daily Bias Guard: {pair} Daily Bias is {daily_bias}, blocking counter-trend {norm_dir} AutoTrade."
         ), {"daily_bias": daily_bias, "direction": norm_dir}
+    if (not allow_mode_override) and _strat_mod.get_strategy_tuning().get("btc_1h_trend_gate"):
+        _btc_blocked, _btc_msg = check_btc_1h_ema_trend_gate(pair, norm_dir)
+        if _btc_blocked:
+            return False, _btc_msg, {"btc_1h_trend_gate": True, "direction": norm_dir}
 
     side = "BUY" if norm_dir == "LONG" else "SELL"
     opp_side = "SELL" if side == "BUY" else "BUY"
@@ -7099,7 +7112,7 @@ def execute_autotrade_two_entry_signal(
         tp2_px=float(sig["tp2"]),
         sl_px=float(sig["stop_loss"]),
         live_px=live_tk_px if live_tk_px > 0 else float(sig["entry"]),
-        levels=sig.get("levels") if sig_strat_id == "box_theory" else None,
+        levels=sig.get("levels") if (sig_strat_id == "box_theory" and not sig.get("sweep_candle_sl")) else None,
     )
     entry1_px = norm["entry"]
     entry2_px = 0.0
@@ -7343,6 +7356,7 @@ def run_portfolio_single_slot_backtest(
     min_box_tp1_rr: float = 0.0,
     enforce_btc_1h_trend_gate: bool = False,
     enforce_4h_ema_zone_lock: bool = False,
+    strategy_tuning: dict | None = None,
 ) -> dict:
     """
     Simulates the exact Daemon v33 Main Live Portfolio Engine across the High-Volatility Futures Universe:
@@ -7351,6 +7365,20 @@ def run_portfolio_single_slot_backtest(
       - Enforces 05:30 AM IST Daily 5% Loss Stop & <90% Free-Margin Anti-Crumb Guard.
     """
     import strategies as _strategies
+    if strategy_tuning is not None:
+        with _strategies.strategy_tuning_override(strategy_tuning):
+            return run_portfolio_single_slot_backtest(
+                pairs=pairs, duration_days=duration_days, margin_inr=margin_inr, leverage=leverage, usd_inr=usd_inr,
+                strategy_id=strategy_id, wallet_inr=wallet_inr, exit_mode=exit_mode,
+                max_concurrent_trades=max_concurrent_trades, daily_loss_stop_pct=daily_loss_stop_pct,
+                enforce_free_margin_guard=enforce_free_margin_guard, use_fixed_risk_sizing=use_fixed_risk_sizing,
+                fixed_risk_pct=fixed_risk_pct, enforce_btc_impulse_veto=enforce_btc_impulse_veto,
+                enforce_same_dir_guard=enforce_same_dir_guard, enforce_rollover_blackout=enforce_rollover_blackout,
+                enforce_box_time_stop=enforce_box_time_stop, min_box_tp1_rr=min_box_tp1_rr,
+                enforce_btc_1h_trend_gate=enforce_btc_1h_trend_gate, enforce_4h_ema_zone_lock=enforce_4h_ema_zone_lock,
+            )
+    # Same opt-in BTC 1H trend gate as the live daemon (strategy_tuning["btc_1h_trend_gate"])
+    enforce_btc_1h_trend_gate = bool(enforce_btc_1h_trend_gate or _strategies.get_strategy_tuning().get("btc_1h_trend_gate"))
     eff_wallet_inr = float(wallet_inr) if (wallet_inr and wallet_inr > 0) else (margin_inr / TRADE_ALLOCATION_FRACTION)
     dl_stop_pct = (
         float(_strategies.DAILY_WALLET_LOSS_STOP_PCT)
