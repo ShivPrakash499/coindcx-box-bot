@@ -167,15 +167,21 @@ _COINDCX_SIGN_LOCK = _PERSIST["lock"]
 _WALLET_BALANCE_CACHE = _PERSIST["wallet_cache"]
 _ACTIVE_POSITIONS_CACHE = _PERSIST["positions_cache"]
 _TICKER_MAP_CACHE = _PERSIST["ticker_map_cache"]
+_TICKER_MAP_FETCH_LOCK = _PERSIST.setdefault("ticker_map_fetch_lock", _threading.Lock())
 
 
 def _get_coindcx_ticker_map(ttl: float = 5.0) -> dict:
     """Returns a 5-second cached dictionary of all CoinDCX markets -> ticker item so UI calls take 0ms."""
-    now = time.time()
     cached_map = _TICKER_MAP_CACHE.get("map")
-    if cached_map and (now - float(_TICKER_MAP_CACHE.get("ts", 0.0))) < ttl:
+    if cached_map and (time.time() - float(_TICKER_MAP_CACHE.get("ts", 0.0))) < ttl:
+        return cached_map
+    # Single-flight: while another thread refreshes, serve the previous map instead of a parallel download
+    if not _TICKER_MAP_FETCH_LOCK.acquire(blocking=not cached_map):
         return cached_map
     try:
+        cached_map = _TICKER_MAP_CACHE.get("map")
+        if cached_map and (time.time() - float(_TICKER_MAP_CACHE.get("ts", 0.0))) < ttl:
+            return cached_map
         r = requests.get("https://api.coindcx.com/exchange/ticker", timeout=3.5)
         if r.status_code == 200:
             new_map = {}
@@ -185,10 +191,12 @@ def _get_coindcx_ticker_map(ttl: float = 5.0) -> dict:
                     new_map[str(mkt)] = item
             if new_map:
                 _TICKER_MAP_CACHE["map"] = new_map
-                _TICKER_MAP_CACHE["ts"] = now
+                _TICKER_MAP_CACHE["ts"] = time.time()
                 return new_map
     except Exception:
         pass
+    finally:
+        _TICKER_MAP_FETCH_LOCK.release()
     return cached_map or {}
 
 
@@ -2689,15 +2697,60 @@ def calculate_trade_costs_and_safe_tp(direction="BUY", entry_price=0.0, margin_i
         "min_safe_roe": min_safe_roe
     }
 
+_CANDLE_FETCH_CACHE = _PERSIST.setdefault("candle_fetch_cache", {})
+_CANDLE_FETCH_LOCKS = _PERSIST.setdefault("candle_fetch_locks", {})
+_CANDLE_FETCH_LOCKS_GUARD = _PERSIST.setdefault("candle_fetch_locks_guard", _threading.Lock())
+_CANDLE_CACHE_TTL_SEC = {
+    "1m": 5.0, "5m": 10.0, "15m": 15.0, "30m": 20.0,
+    "1h": 30.0, "2h": 45.0, "4h": 60.0, "6h": 60.0, "12h": 60.0, "1d": 60.0,
+}
+
+
 def fetch_coindcx_candles(pair="B-ETH_USDT", interval="15m", limit=100, sync_live_price=True):
     """
     Fetches historical candlestick data for any timeframe (1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d)
     from CoinDCX Futures Candlesticks API (`pcode=f`), CoinDCX Public Candles API, and
     Binance Vision / Binance public APIs. Guarantees ascending order and syncs with live price.
+    Raw candles are shared per (pair, interval) for a short TTL with single-flight fetching, so
+    Chart, Levels, Bias, Strategy plans and the daemon reuse one download instead of re-fetching.
     """
-    df = pd.DataFrame()
     intv = str(interval).lower().strip()
     lim = max(10, int(limit or 100))
+    cache_key = f"{pair}|{intv}"
+    ttl = _CANDLE_CACHE_TTL_SEC.get(intv, 15.0)
+    with _CANDLE_FETCH_LOCKS_GUARD:
+        key_lock = _CANDLE_FETCH_LOCKS.setdefault(cache_key, _threading.Lock())
+    with key_lock:
+        hit = _CANDLE_FETCH_CACHE.get(cache_key)
+        if hit and (time.time() - hit["ts"]) < ttl and hit["limit"] >= lim:
+            df = hit["df"].tail(lim).reset_index(drop=True)
+        else:
+            df = _fetch_coindcx_candles_network(pair, intv, lim)
+            if not df.empty:
+                _CANDLE_FETCH_CACHE[cache_key] = {"df": df, "limit": lim, "ts": time.time()}
+    df = df.copy()
+
+    # Synchronize the active (last) candle's close with the real-time ticker
+    if sync_live_price and not df.empty:
+        try:
+            ticker = fetch_live_ticker(pair)
+            live_p = ticker.get("last_price", 0.0)
+            if live_p > 0:
+                last_idx = len(df) - 1
+                df.at[last_idx, 'close'] = live_p
+                if live_p > df.at[last_idx, 'high']:
+                    df.at[last_idx, 'high'] = live_p
+                if live_p < df.at[last_idx, 'low']:
+                    df.at[last_idx, 'low'] = live_p
+        except Exception as e:
+            print(f"[Sync Live Price Notice]: {e}")
+
+    return df
+
+
+def _fetch_coindcx_candles_network(pair: str, intv: str, lim: int) -> pd.DataFrame:
+    """Uncached candle download (CoinDCX Futures -> CoinDCX Public -> Binance fallbacks)."""
+    df = pd.DataFrame()
 
     intv_minutes_map = {
         "1m": 1, "5m": 5, "15m": 15, "30m": 30,
@@ -2790,21 +2843,6 @@ def fetch_coindcx_candles(pair="B-ETH_USDT", interval="15m", limit=100, sync_liv
                         break
             except Exception as e:
                 print(f"[Binance Fallback Error ({base_host})]: {e}")
-
-    # 4. Synchronize the active (last) candle's close with the real-time ticker
-    if sync_live_price and not df.empty:
-        try:
-            ticker = fetch_live_ticker(pair)
-            live_p = ticker.get("last_price", 0.0)
-            if live_p > 0:
-                last_idx = len(df) - 1
-                df.at[last_idx, 'close'] = live_p
-                if live_p > df.at[last_idx, 'high']:
-                    df.at[last_idx, 'high'] = live_p
-                if live_p < df.at[last_idx, 'low']:
-                    df.at[last_idx, 'low'] = live_p
-        except Exception as e:
-            print(f"[Sync Live Price Notice]: {e}")
 
     return df
 

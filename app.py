@@ -4892,8 +4892,19 @@ elif active_section == "🧪 Backtest":
     )
     _bt_mode_keys = [k for k, _ in strategy_registry.AUTOTRADE_MODE_CHOICES]
     _bt_mode_labels = dict(strategy_registry.AUTOTRADE_MODE_CHOICES)
-    if st.session_state.get("bt_multi_strat_mode") not in _bt_mode_keys:
+    # Default the Backtest to the Sidebar AutoTrade Strategy, Single-Trade Margin & Leverage (what the daemon trades);
+    # re-sync whenever those Sidebar values change, while still allowing manual overrides below.
+    _bt_sidebar_src = (selected_autotrade_mode, round(float(margin_inr), 2), int(leverage))
+    if (
+        st.session_state.get("_bt_sidebar_synced") != _bt_sidebar_src
+        or st.session_state.get("bt_multi_strat_mode") not in _bt_mode_keys
+        or "bt_multi_cap" not in st.session_state
+        or "bt_multi_lev" not in st.session_state
+    ):
+        st.session_state["_bt_sidebar_synced"] = _bt_sidebar_src
         st.session_state["bt_multi_strat_mode"] = selected_autotrade_mode
+        st.session_state["bt_multi_cap"] = max(500.0, round(float(margin_inr), 2))
+        st.session_state["bt_multi_lev"] = int(leverage)
 
     bc0, bc1, bc2, bc3 = st.columns([1.8, 0.9, 1.1, 1.0])
     bt_strat_mode = bc0.selectbox(
@@ -4916,16 +4927,16 @@ elif active_section == "🧪 Backtest":
     )
     bt_capital = bc3.number_input(
         "Single-Trade Margin (₹)",
-        min_value=1000,
-        max_value=5000000,
-        value=max(1000, int(round(margin_inr))),
-        step=1000,
+        min_value=500.0,
+        max_value=10000000.0,
+        step=500.0,
+        format="%.2f",
         key="bt_multi_cap",
-        help="Mirrors Main's exact Single-Trade Margin per slot.",
+        help="Defaults to the Sidebar Single-Trade Margin used by AutoTrade (override to test other sizes).",
     )
 
     bg1, bg2, bg3, bg4 = st.columns([1.0, 1.1, 0.9, 1.4])
-    bt_lev = bg1.slider("Leverage (x)", 1, 20, int(leverage), key="bt_multi_lev")
+    bt_lev = bg1.slider("Leverage (x)", 1, 20, key="bt_multi_lev", help="Defaults to the Sidebar Leverage used by AutoTrade.")
     bt_sl_threshold_pct = bg2.number_input(
         "Daily Loss Stop / SL Threshold (%)",
         min_value=0.0,
