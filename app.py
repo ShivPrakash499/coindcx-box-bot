@@ -247,7 +247,6 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                 if signal_monitor and not _is_exp_worker:
                     if _is_stg_worker:
                         coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
-                        coindcx_engine.migrate_staging_box_fixed_rr_if_needed()
                         coindcx_engine.rebalance_staging_paper_wallet_if_due()
                     else:
                         coindcx_engine.migrate_main_row2_1coin_5x_if_needed()
@@ -929,15 +928,10 @@ _sb_strategy_slot.html(
 wallet_data = dict(get_cached_balance() or {})
 if _is_staging_env:
     _stg_migrated, _ = coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
-    _stg_fx_migrated, _ = coindcx_engine.migrate_staging_box_fixed_rr_if_needed()
-    if _stg_migrated or _stg_fx_migrated:
+    if _stg_migrated:
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_leverage_slider", None)
         st.session_state.pop("sidebar_autotrade_strategy_mode", None)
-        st.session_state.pop("sb_daily_session_on", None)
-        st.session_state.pop("sb_daily_target_pct", None)
-        st.session_state.pop("sb_daily_loss_pct", None)
-        st.session_state.pop("sb_session_risk_frac", None)
     coindcx_engine.rebalance_staging_paper_wallet_if_due()
 elif not _is_experiment_env:
     _main_migrated, _ = coindcx_engine.migrate_main_row2_1coin_5x_if_needed(wallet_data)
@@ -1286,13 +1280,13 @@ with _sb_strategy_slot.expander(
     _ds_c1, _ds_c2 = st.columns(2)
     _ds_tgt = _ds_c1.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_sess_cfg["target_pct"]), step=0.5, key="sb_daily_target_pct")
     _ds_loss = _ds_c2.number_input("Daily loss limit %", min_value=0.5, max_value=25.0, value=float(_sess_cfg["loss_pct"]), step=0.5, key="sb_daily_loss_pct")
-    _ds_risk_opts = [1.0, 0.6, 0.5, 0.2, 0.1]
+    _ds_risk_opts = [1.0, 0.5, 0.2, 0.1]
     _ds_risk = st.selectbox(
         "Risk per trade", _ds_risk_opts,
         index=min(range(len(_ds_risk_opts)), key=lambda i: abs(_ds_risk_opts[i] - _sess_cfg["risk_frac"])),
         format_func=lambda v: f"{v * float(_ds_loss):.2f}% of wallet per trade ({v:.0%} of the daily loss limit)",
         key="sb_session_risk_frac",
-        help="Box Fixed 1:2 R:R works best at 3%-5% risk/trade (60%-100% of a 5% daily limit); EMA Cross Trend works best at 0.5%-1% risk/trade (10%-20%).",
+        help="EMA Cross Trend was profitable on both test years at 0.5%-1% risk per trade (e.g. 10%-20% of a 5% daily limit).",
     )
     if st.button("Save Daily Session", key="btn_save_daily_session", use_container_width=True):
         coindcx_engine.save_autotrade_config({
@@ -1380,21 +1374,12 @@ if st.session_state.get("_sb_autotrade_unlocked_msg"):
 
 _dl_blocked_sb, _dl_msg_sb, _dl_info_sb = coindcx_engine.check_live_daily_loss_stop(wallet_data)
 if _dl_blocked_sb:
-    _dl_is_win_lock = bool(_dl_info_sb.get("daily_target_hit")) or (
-        bool(_dl_info_sb.get("daily_session_locked"))
-        and float(_dl_info_sb.get("current_inr", 0.0)) >= float(_dl_info_sb.get("day_start_inr", 0.0))
-    )
-    _dl_title_sb = (
-        "Daily Target Hit (Done for Day)"
-        if _dl_is_win_lock
-        else ("Daily SL Lock (Done for Day)" if _dl_info_sb.get("daily_session_locked") else "AutoTrade Locked (5% Stop)")
-    )
     st.sidebar.html(
         ui_icons.banner_3d_html(
             "shield",
-            _dl_title_sb,
+            "AutoTrade Locked (5% Stop)",
             f"₹{float(_dl_info_sb.get('day_start_inr', 0.0)):,.0f} → ₹{float(_dl_info_sb.get('current_inr', 0.0)):,.0f}",
-            tone="bull" if _dl_is_win_lock else "danger",
+            tone="danger",
             is_light=_sb_is_light,
             compact=True,
         )
@@ -3196,26 +3181,17 @@ elif active_section == "🎯 Execute":
             )
             _strat_has_e2 = False  # Entry 2 removed: 100% Single-Slot Maker Limit sizing across all strategies
             _raw_e2_default = 0.0
-            if _sig_sid == "box_fixed_rr":
-                _init_norm = {
-                    "entry": coindcx_engine.format_order_price(selected_pair, float(active_trade["entry"])),
-                    "entry2_sweep": 0.0,
-                    "tp1": coindcx_engine.format_order_price(selected_pair, float(active_trade["tp2"] or active_trade["tp1"])),
-                    "tp2": coindcx_engine.format_order_price(selected_pair, float(active_trade["tp2"] or active_trade["tp1"])),
-                    "stop_loss": coindcx_engine.format_order_price(selected_pair, float(active_trade["stop_loss"])),
-                }
-            else:
-                _init_norm = coindcx_engine.normalize_two_entry_runner_levels(
-                    pair=selected_pair,
-                    direction=trade_dir,
-                    entry1_px=float(active_trade["entry"]),
-                    entry2_px=None,
-                    tp1_px=None if (_is_box_strat and not _is_box_flip_trade) else float(active_trade["tp1"]),
-                    tp2_px=float(active_trade["tp2"]),
-                    sl_px=float(active_trade["stop_loss"]),
-                    live_px=float(active_trade["entry"]),
-                    levels=_eff_box_lvls if _is_box_strat else None,
-                )
+            _init_norm = coindcx_engine.normalize_two_entry_runner_levels(
+                pair=selected_pair,
+                direction=trade_dir,
+                entry1_px=float(active_trade["entry"]),
+                entry2_px=None,
+                tp1_px=None if (_is_box_strat and not _is_box_flip_trade) else float(active_trade["tp1"]),
+                tp2_px=float(active_trade["tp2"]),
+                sl_px=float(active_trade["stop_loss"]),
+                live_px=float(active_trade["entry"]),
+                levels=_eff_box_lvls if _is_box_strat else None,
+            )
             _init_norm["entry2_sweep"] = 0.0
 
             if (
@@ -4379,7 +4355,6 @@ elif active_section == "📈 Chart & Levels":
         )
 
         _ch_strat_opts = {
-            "box_fixed_rr": "Box Fixed 1:2 R:R (Fixed SH/SL • No BE Trail)",
             "box_theory": "Box Theory Sweep (+ Shifted Flip)",
             "ema50_200": "15m 50/200 EMA Pullback",
             "ema9_vwap_15m": "15m 21 EMA + VWAP (Manual)",
@@ -5159,7 +5134,7 @@ elif active_section == "🧪 Backtest":
         _bs1, _bs2, _bs3 = st.columns(3)
         bt_session_on = _bs1.checkbox("Enable Daily Session", value=bool(_bt_sess["enabled"]), key="bt_session_on")
         bt_session_target = _bs2.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_bt_sess["target_pct"]), step=0.5, key="bt_session_target")
-        _bt_risk_opts = [1.0, 0.6, 0.5, 0.2, 0.1]
+        _bt_risk_opts = [1.0, 0.5, 0.2, 0.1]
         bt_session_risk = _bs3.selectbox(
             "Risk per trade", _bt_risk_opts,
             index=min(range(len(_bt_risk_opts)), key=lambda i: abs(_bt_risk_opts[i] - _bt_sess["risk_frac"])),
@@ -5222,8 +5197,6 @@ elif active_section == "🧪 Backtest":
         if _ga:
             _lk_days = int(_ga.get("days_locked_by_sl_threshold", 0) or 0)
             _blk_sl = int(_ga.get("blocked_by_sl_threshold", 0) or 0)
-            _tgt_days = int(_ga.get("days_daily_target_hit", 0) or 0)
-            _blk_tgt = int(_ga.get("blocked_by_daily_target", 0) or 0)
             _blk_slot = int(_ga.get("blocked_by_slot_cap", 0) or 0)
             _blk_ema = int(_ga.get("blocked_by_ema_cap", 0) or 0)
             _blk_fm = int(_ga.get("blocked_by_free_margin", 0) or 0)
@@ -5233,9 +5206,8 @@ elif active_section == "🧪 Backtest":
                 ui_icons.banner_3d_html(
                     "shield",
                     f"Main-Parity Guards Audit ({_ga.get('daily_loss_stop_pct', 5.0):.1f}% SL Threshold)",
-                    f"{_lk_days} day(s) SL-locked ({_blk_sl} blocked{f': {_lk_dates_s}' if _lk_dates_s else ''})"
-                    + (f" • {_tgt_days} day(s) TP-locked ({_blk_tgt} blocked)" if (_tgt_days or _blk_tgt) else "")
-                    + f" • Slot Cap Blocked: {_blk_slot} • Max 2 EMA Cap Blocked: {_blk_ema} • "
+                    f"{_lk_days} day(s) hit Daily Loss Stop ({_blk_sl} trades blocked{f': {_lk_dates_s}' if _lk_dates_s else ''}) • "
+                    f"Slot Cap Blocked: {_blk_slot} • Max 2 EMA Cap Blocked: {_blk_ema} • "
                     f"&lt;90% Free-Margin Blocked: {_blk_fm}"
                     + (f" • 4h Zone Lock Blocked: {_blk_z4}" if _blk_z4 else ""),
                     tone="info",
