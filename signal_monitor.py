@@ -94,6 +94,8 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str,
         return False
     m = strat_registry.resolve_autotrade_mode(auto_mode)
     d = str(direction or "").upper()
+    if m == "box_fixed_rr":
+        return strategy_id == "box_fixed_rr"
     if m == "box_theory":
         return strategy_id == "box_theory"
     if m == "ema50_200":
@@ -134,6 +136,12 @@ def _note(strategy_id: str, sig: dict) -> str:
     e2 = float(sig.get("entry2_sweep", 0.0) or 0.0)
     tp1 = sig.get("tp1", 0.0)
     tp2 = sig.get("tp2", 0.0)
+    if strategy_id in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ()):
+        return (
+            f"Fixed Structural SL + 1:2 R:R Plan: Place 100% Maker Limit Order at ${e1:,.4f}. "
+            f"Keep structural Stop Loss untouched (NO breakeven trail, NO TP1 partial book) and exit 100% at "
+            f"Fixed 1:2 R:R TP (${tp2:,.4f}). Locks trading for the rest of the Box day on either TP or SL."
+        )
     if e2 > 0:
         return (
             f"2-Entry + Runner Plan: Enter 50% (Tranche 1) at ${e1:,.2f} and place an equal 50% Limit Order (Tranche 2) "
@@ -304,10 +312,10 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                     if not _wk_ok:
                         results.append({**row, "signal": None, "message": f"paused by Weekly Trend mode ({_wk_why})"})
                         continue
-                if sid in ("box_theory", "atr_reversal"):
+                if sid in ("box_theory", "box_fixed_rr", "atr_reversal"):
                     pair_primary_triggered = True
 
-                if float(sig.get("roe_tp1", 0.0)) < 3.0:
+                if float(sig.get("roe_tp1", 0.0)) < 3.0 and s.id not in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ()):
                     results.append({**row, "message": f"skipped: TP ROE ({sig.get('roe_tp1')}%) < 3% minimum"})
                     continue
 
