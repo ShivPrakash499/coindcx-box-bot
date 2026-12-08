@@ -678,15 +678,37 @@ def _make_single_socket_session(use_proxy: bool = True) -> requests.Session:
     return s
 
 
+def _is_coindcx_auth_or_ip_error(res) -> bool:
+    """
+    Returns True ONLY when a CoinDCX response indicates a transport/proxy/gateway failure
+    or an authentication / IP-allowlist error (401, 403, 502, 503, 504, or a 400 explicitly
+    citing invalid credentials/signature/timestamp/IP).
+    Normal 4xx business errors (e.g. HTTP 400 'Insufficient funds', 'Invalid price', 422, 429)
+    return False so the verified proxy session is preserved and CoinDCX's real error surfaces.
+    """
+    if res is None:
+        return True
+    sc = int(getattr(res, "status_code", 0) or 0)
+    if sc == 200:
+        return False
+    if sc in (401, 403, 502, 503, 504):
+        return True
+    if sc == 400:
+        txt = str(getattr(res, "text", "") or "").lower()
+        if any(tok in txt for tok in ("invalid credential", "invalid signature", "timestamp", "not whitelisted", "allowlist", "unauthorized")):
+            return True
+    return False
+
+
 def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET", url: str = "https://api.coindcx.com/exchange/v1/derivatives/futures/wallets", payload: dict | None = None, timeout: float = 3.5):
     """
     Two-stage Cloud NAT egress IP pinner:
-    - Phase 1 (Concurrent Priority Probe & Instant Verify): 8 worker threads open up to 8 sockets each
-      (64 concurrent sockets held open in `cand_pool` so Google Cloud NAT spills across all 6+ egress IPs,
-      including `35.230.78.192`). Workers ONLY call `_test_signed_on_sess` when `cand_ip in priority_ips`,
-      so `_COINDCX_SIGN_LOCK` has zero contention and `35.230.78.192` is verified in ~0.4s on the warm socket.
-    - Phase 2 (Fallback after `w.join()`): If no priority IP won, tests remaining unique `seen_ips` on the
-      main pinner thread after all workers have joined (zero socket close race).
+    - Fast-path: Tests the permanent GCP Static IP Proxy (`35.230.95.39:8888`) first on a single socket
+      with >= 8.0s timeout (no 30s lockout after transient timeouts/drops; only brief 5s cooldown after a real 401).
+    - Phase 1 (Concurrent Priority Probe & Instant Verify): 12 worker threads probe direct Cloud NAT sockets
+      using read-only `GET /wallets` (NEVER re-posting mutating `/orders/create` across threads!). Once a
+      verified session is acquired, executes the requested `method`/`url`/`payload` strictly ONCE.
+    - Phase 2 (Fallback after `w.join()`): Tests remaining unique `seen_ips` on the main pinner thread.
     """
     if not api_key or not api_secret:
         return None
@@ -698,11 +720,17 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
     winning_sess = None
     winning_res = None
     winning_ip = ""
+    is_mutating = (method.upper() != "GET") or ("orders/create" in str(url))
+    wallets_probe_url = "https://api.coindcx.com/exchange/v1/derivatives/futures/wallets"
     try:
-        def _test_signed_on_sess(cand_sess, k_try: str, s_try: str):
+        def _test_signed_on_sess(cand_sess, k_try: str, s_try: str, req_method: str = None, req_url: str = None, req_payload: dict | None = None, req_timeout: float = None):
             sign_lock = _PERSIST.get("lock") or _COINDCX_SIGN_LOCK
+            m_use = (req_method or method).upper()
+            u_use = req_url or url
+            p_use = payload if req_payload is None else req_payload
+            t_use = float(timeout if req_timeout is None else req_timeout)
             with sign_lock:
-                body = payload.copy() if payload else {}
+                body = p_use.copy() if p_use else {}
                 body["timestamp"] = _next_monotonic_ms()
                 json_body = json.dumps(body, separators=(',', ':'))
                 signature = hmac.new(s_try.encode('utf-8'), json_body.encode('utf-8'), hashlib.sha256).hexdigest()
@@ -713,10 +741,10 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
                     'Connection': 'keep-alive',
                 }
                 try:
-                    if method.upper() == "GET":
-                        r = cand_sess.get(url, data=json_body, headers=headers, timeout=timeout)
+                    if m_use == "GET":
+                        r = cand_sess.get(u_use, data=json_body, headers=headers, timeout=t_use)
                     else:
-                        r = cand_sess.post(url, data=json_body, headers=headers, timeout=timeout)
+                        r = cand_sess.post(u_use, data=json_body, headers=headers, timeout=t_use)
                     _PERSIST["last_sess_io_ts"] = time.time()
                     return r
                 except Exception:
@@ -724,21 +752,26 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
 
         # 1. If a preceding caller that just released pin_lock already pinned a direct verified session, reuse it!
         if _PERSIST.get("session_verified") and not _PERSIST.get("using_sheet_bridge") and _PERSIST.get("session") is not None:
-            r_reuse = _test_signed_on_sess(_PERSIST["session"], api_key, api_secret)
-            if r_reuse is not None and (r_reuse.status_code == 200 or r_reuse.status_code not in (401, 502, 503)):
+            _reuse_t = max(float(timeout), 8.0) if (_PERSIST.get("pinned_ip") == "35.230.95.39" or is_mutating) else float(timeout)
+            r_reuse = _test_signed_on_sess(_PERSIST["session"], api_key, api_secret, req_timeout=_reuse_t)
+            if r_reuse is not None and not _is_coindcx_auth_or_ip_error(r_reuse):
                 return r_reuse
 
         now_p = time.time()
 
-        # 2. Fast-path: Always test the permanent GCP Static IP Proxy (`35.230.95.39:8888`) first on a single socket (< 0.3s)
+        # 2. Fast-path: Always test the permanent GCP Static IP Proxy (`35.230.95.39:8888`) first on a single socket
+        #    with >= 8.0s timeout (US-West proxy -> CoinDCX India takes ~1.5-2.5s normally). Only skip for 5s if
+        #    the proxy genuinely returned HTTP 401 (never lock out on transient socket drops/timeouts or POST orders).
         active_proxy = _get_coindcx_proxy_url()
-        if active_proxy and (now_p - float(_PERSIST.get("last_proxy_probe_ts", 0.0))) >= 30.0:
+        _proxy_401_gap = now_p - float(_PERSIST.get("last_proxy_401_ts", 0.0))
+        if active_proxy and (is_mutating or _proxy_401_gap >= 5.0):
             _PERSIST["last_proxy_probe_ts"] = now_p
             cand_proxy = _make_single_socket_session(use_proxy=True)
             cand_pool.append(cand_proxy)
             proxy_ip = "35.230.95.39"
-            r_proxy = _test_signed_on_sess(cand_proxy, api_key, api_secret)
-            if r_proxy is not None and (r_proxy.status_code == 200 or r_proxy.status_code not in (401, 502, 503)):
+            proxy_timeout = max(float(timeout), 8.0)
+            r_proxy = _test_signed_on_sess(cand_proxy, api_key, api_secret, req_timeout=proxy_timeout)
+            if r_proxy is not None and not _is_coindcx_auth_or_ip_error(r_proxy):
                 sign_lock = _PERSIST.get("lock") or _COINDCX_SIGN_LOCK
                 with sign_lock:
                     old_sess = _PERSIST.get("session")
@@ -754,8 +787,11 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
                     _PERSIST["last_verified_ip"] = proxy_ip
                     _PERSIST["last_sess_io_ts"] = time.time()
                     _PERSIST["last_auth_error"] = ""
+                    _PERSIST["last_proxy_401_ts"] = 0.0
                 winning_sess = cand_proxy
                 return r_proxy
+            if r_proxy is not None and int(getattr(r_proxy, "status_code", 0) or 0) == 401:
+                _PERSIST["last_proxy_401_ts"] = now_p
 
         # 3. Avoid back-to-back 120-socket direct NAT scans if a scan just ran < 1.5s ago (or < 60s when Sheet Bridge is active)
         min_probe_gap = 60.0 if _PERSIST.get("using_sheet_bridge") else 1.5
@@ -774,6 +810,12 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
         found_evt = _threading.Event()
         win_box = {"sess": None, "res": None, "ip": ""}
 
+        # For mutating POST orders, NEVER send the order payload across parallel NAT probe sockets —
+        # verify the NAT socket with read-only GET /wallets first, then execute the POST once on winning_sess!
+        probe_m = "GET" if is_mutating else method
+        probe_u = wallets_probe_url if is_mutating else url
+        probe_p = {} if is_mutating else payload
+
         def _probe_worker():
             for _ in range(10):
                 if found_evt.is_set():
@@ -790,8 +832,8 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
                 if cand_ip in priority_ips and not found_evt.is_set():
                     with pool_lock:
                         tested_ips.add(cand_ip)
-                    r_try = _test_signed_on_sess(cand, api_key, api_secret)
-                    if r_try is not None and (r_try.status_code == 200 or r_try.status_code not in (401, 502, 503)):
+                    r_try = _test_signed_on_sess(cand, api_key, api_secret, req_method=probe_m, req_url=probe_u, req_payload=probe_p)
+                    if r_try is not None and not _is_coindcx_auth_or_ip_error(r_try):
                         with pool_lock:
                             if not found_evt.is_set():
                                 win_box["sess"] = cand
@@ -816,8 +858,8 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
                 if cand_ip in tested_ips:
                     continue
                 tested_ips.add(cand_ip)
-                r_try = _test_signed_on_sess(cand, api_key, api_secret)
-                if r_try is not None and (r_try.status_code == 200 or r_try.status_code not in (401, 502, 503)):
+                r_try = _test_signed_on_sess(cand, api_key, api_secret, req_method=probe_m, req_url=probe_u, req_payload=probe_p)
+                if r_try is not None and not _is_coindcx_auth_or_ip_error(r_try):
                     winning_sess = cand
                     winning_res = r_try
                     winning_ip = cand_ip
@@ -839,6 +881,9 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
                 _PERSIST["last_verified_ip"] = winning_ip
                 _PERSIST["last_sess_io_ts"] = time.time()
                 _PERSIST["last_auth_error"] = ""
+            if is_mutating:
+                # Execute the mutating request strictly ONCE on the newly verified socket
+                return _test_signed_on_sess(winning_sess, api_key, api_secret, req_timeout=max(float(timeout), 8.0))
             return winning_res
         return None
     finally:
@@ -856,7 +901,9 @@ def _send_coindcx_signed_request(method, url, payload=None, timeout=3.5):
     Executes signed CoinDCX REST API requests with HMAC-SHA256 authentication.
     - Serializes requests over the pinned single-socket Keep-Alive session (`_COINDCX_SIGN_LOCK`)
       so concurrent calls (`wallets` + `positions`) never open a 2nd unpinned NAT socket or close
-      the active 35.230.78.192 connection.
+      the active Static IP Proxy / NAT connection.
+    - Preserves normal 4xx business responses (e.g. HTTP 400 'Insufficient funds') without
+      invalidating `session_verified` or masking them as HTTP 401 auth errors.
     """
     _check_and_kill_obsolete_daemon()
     api_key, api_secret = _get_coindcx_credentials()
@@ -867,6 +914,7 @@ def _send_coindcx_signed_request(method, url, payload=None, timeout=3.5):
     try:
         res = None
         if _PERSIST.get("session_verified") and not _PERSIST.get("using_sheet_bridge") and _PERSIST.get("session") is not None:
+            eff_timeout = max(float(timeout), 8.0) if (_PERSIST.get("pinned_ip") == "35.230.95.39" or method.upper() != "GET") else float(timeout)
             with _COINDCX_SIGN_LOCK:
                 sess = _PERSIST["session"]
                 body = payload.copy() if payload else {}
@@ -881,45 +929,73 @@ def _send_coindcx_signed_request(method, url, payload=None, timeout=3.5):
                 }
                 try:
                     if method.upper() == "GET":
-                        res = sess.get(url, data=json_body, headers=headers, timeout=timeout)
+                        res = sess.get(url, data=json_body, headers=headers, timeout=eff_timeout)
                     else:
-                        res = sess.post(url, data=json_body, headers=headers, timeout=timeout)
+                        res = sess.post(url, data=json_body, headers=headers, timeout=eff_timeout)
                     _PERSIST["last_sess_io_ts"] = time.time()
                 except Exception:
                     res = None
 
-                if res is not None and (res.status_code == 200 or (res.status_code not in (400, 401, 429, 500, 502, 503) and "timestamp" not in res.text.lower() and "credential" not in res.text.lower())):
+                if res is not None and not _is_coindcx_auth_or_ip_error(res):
                     _PERSIST["session_verified"] = True
                     _PERSIST["last_auth_error"] = ""
                     return res, None
 
-                # Pinned socket dropped or rotated; mark unverified and fall through to pinner
+                # Pinned socket dropped, timed out, or returned auth/gateway error; re-pin via Static Proxy first
                 _PERSIST["session_verified"] = False
                 _PERSIST["pinned_ip"] = ""
 
-        # Single-flight NAT pool pinner acquires 35.230.78.192 across 64 concurrent sockets
+        # Single-flight pinner tries Static IP Proxy (`35.230.95.39:8888`) first, then Cloud NAT fallback
         r_pinned = _pin_coindcx_nat_session(api_key, api_secret, method=method, url=url, payload=payload, timeout=timeout)
         if r_pinned is not None:
             return r_pinned, None
 
+        if res is not None and not _is_coindcx_auth_or_ip_error(res):
+            return res, None
         if not _PERSIST.get("using_sheet_bridge"):
             _PERSIST["last_auth_error"] = "HTTP 401 Invalid credentials / Egress IP not allowlisted"
         return res, _PERSIST.get("last_auth_error") or "HTTP 401 Invalid credentials / Egress IP not allowlisted"
     except Exception as e:
         return None, str(e)
 
-_LIVE_USDT_INR_CACHE = {"rate": 102.0, "timestamp": 0.0}
+_LIVE_USDT_INR_CACHE = {"rate": 106.0, "timestamp": 0.0, "source": "default"}
 
 def get_coindcx_live_usdt_inr_rate() -> float:
     """
-    Fetches the live USDT/INR spot rate from the shared CoinDCX ticker map (0ms when warm).
-    Caches the rate for 60 seconds and never blocks the UI thread.
+    Fetches CoinDCX's official Futures INR margin conversion rate (`USDTINR conversion_price`,
+    e.g. ₹106.00/USDT from `/api/v1/derivatives/futures/data/conversions`) so Full-Wallet INR
+    sizing matches CoinDCX's exact Futures margin engine (preventing 'Insufficient funds' from
+    the ~4% Spot vs Futures USDT/INR spread). Falls back to Spot USDTINR ticker, then USD_INR_RATE.
+    Caches for 120 seconds (0ms when warm).
     """
     _check_and_kill_obsolete_daemon()
     now = time.time()
-    if now - _LIVE_USDT_INR_CACHE["timestamp"] < 60.0 and _LIVE_USDT_INR_CACHE["rate"] > 50.0:
+    if now - _LIVE_USDT_INR_CACHE["timestamp"] < 120.0 and _LIVE_USDT_INR_CACHE["rate"] > 50.0:
         return _LIVE_USDT_INR_CACHE["rate"]
 
+    # 1. Official CoinDCX Futures INR Margin Conversion Rate (exact rate used by CoinDCX Futures margin checks)
+    try:
+        r_conv = requests.get("https://api.coindcx.com/api/v1/derivatives/futures/data/conversions", timeout=2.5)
+        if r_conv.status_code == 200:
+            conv_items = r_conv.json()
+            if isinstance(conv_items, list):
+                for item in conv_items:
+                    if not isinstance(item, dict):
+                        continue
+                    sym_c = str(item.get("symbol", "") or "").upper()
+                    m_cur = str(item.get("margin_currency_short_name", "") or "").upper()
+                    t_cur = str(item.get("target_currency_short_name", "") or "").upper()
+                    if sym_c == "USDTINR" or (m_cur == "INR" and t_cur == "USDT"):
+                        conv_px = float(item.get("conversion_price", 0.0) or 0.0)
+                        if conv_px > 50.0:
+                            _LIVE_USDT_INR_CACHE["rate"] = round(conv_px, 2)
+                            _LIVE_USDT_INR_CACHE["timestamp"] = now
+                            _LIVE_USDT_INR_CACHE["source"] = "coindcx_futures_conversion"
+                            return _LIVE_USDT_INR_CACHE["rate"]
+    except Exception:
+        pass
+
+    # 2. Fallback: CoinDCX Spot USDTINR ticker
     try:
         t_map = _TICKER_MAP_CACHE.get("map") or _get_coindcx_ticker_map(ttl=60.0)
         item = t_map.get("USDTINR") or t_map.get("B-USDT_INR")
@@ -928,13 +1004,19 @@ def get_coindcx_live_usdt_inr_rate() -> float:
             if price > 50.0:
                 _LIVE_USDT_INR_CACHE["rate"] = round(price, 2)
                 _LIVE_USDT_INR_CACHE["timestamp"] = now
-                return round(price, 2)
+                _LIVE_USDT_INR_CACHE["source"] = "coindcx_spot_ticker"
+                return _LIVE_USDT_INR_CACHE["rate"]
     except Exception:
         pass
 
-    env_rate = float(os.getenv("USD_INR_RATE", 102.0))
+    # 3. Last-resort fallback: previous cached rate or USD_INR_RATE env
+    if _LIVE_USDT_INR_CACHE["rate"] > 50.0 and _LIVE_USDT_INR_CACHE.get("source") != "default":
+        _LIVE_USDT_INR_CACHE["timestamp"] = now
+        return _LIVE_USDT_INR_CACHE["rate"]
+    env_rate = float(os.getenv("USD_INR_RATE", 106.0))
     _LIVE_USDT_INR_CACHE["rate"] = env_rate
     _LIVE_USDT_INR_CACHE["timestamp"] = now
+    _LIVE_USDT_INR_CACHE["source"] = "env_default"
     return env_rate
 
 def _get_saved_wallet_balance_default() -> float:
@@ -2489,7 +2571,7 @@ def place_coindcx_futures_order(
         "order": order_payload
     }
 
-    res, err = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders/create", body)
+    res, err = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders/create", body, timeout=8.0)
     if res is None:
         return False, f"Connection error: {err or 'Failed to reach CoinDCX server'}", {
             "error_type": "CONNECTION_ERROR",
@@ -6780,7 +6862,7 @@ def compute_wallet_capped_margin(
     if not (isinstance(w, dict) and w.get("is_live_api")):
         return float(margin_inr), ""
     is_paper_w = bool(w.get("is_paper_wallet"))
-    avail_factor = 1.0 if is_paper_w else 0.98
+    avail_factor = 1.0 if is_paper_w else 0.97
     total = float(w.get("total_inr", 0.0) or 0.0)
     avail = float(w.get("available_inr", total) or 0.0)
     if total > 0:
@@ -6850,7 +6932,7 @@ def execute_autotrade_two_entry_signal(
         or bool(_wallet_now.get("is_paper_wallet"))
     )
     if _enforce_free_margin:
-        _avail_mult = 1.0 if bool(_wallet_now.get("is_paper_wallet")) else 0.98
+        _avail_mult = 1.0 if bool(_wallet_now.get("is_paper_wallet")) else 0.97
         _tot_w = float(_wallet_now.get("total_inr", 0.0) or 0.0)
         _avail_w = float(_wallet_now.get("available_inr", _tot_w) or 0.0)
         _target_slot_m = (

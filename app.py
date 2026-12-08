@@ -961,6 +961,37 @@ _wallet_delta = (
 )
 st.sidebar.metric(_wallet_lbl, f"₹{wallet_data['total_inr']:,.2f}", _wallet_delta)
 
+if wallet_data.get("is_live_api") and coindcx_engine._PERSIST.get("session_verified"):
+    st.sidebar.html(
+        f'<div style="font-size:0.78rem;color:{_sb_sub};margin:2px 0 8px 0;">'
+        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Connected &amp; Ready'
+        f'</div>'
+    )
+elif not _is_experiment_env:
+    _api_err = wallet_data.get("api_error", "") or coindcx_engine._PERSIST.get("last_auth_error", "")
+    if _api_err:
+        st.sidebar.html(
+            f'<div style="font-size:0.78rem;color:{_sb_sub};margin:2px 0 8px 0;">'
+            f'{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">CoinDCX API Notice:</b> <code>{_api_err}</code>'
+            f'</div>'
+        )
+    else:
+        st.sidebar.html(
+            f'<div style="font-size:0.78rem;color:{_sb_sub};margin:2px 0 8px 0;">'
+            f'{ui_icons.orb_3d("cyan", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Pinning Cloud NAT session...'
+            f'</div>'
+        )
+    if st.sidebar.button("Reconnect & Refresh Live Wallet", icon=":material/refresh:", key="btn_rescan_coindcx_nat", use_container_width=True):
+        coindcx_engine._PERSIST["last_nat_probe_ts"] = 0.0
+        coindcx_engine._PERSIST["last_proxy_401_ts"] = 0.0
+        coindcx_engine._WALLET_BALANCE_CACHE["data"] = None
+        coindcx_engine._WALLET_BALANCE_CACHE["last_good_live"] = None
+        coindcx_engine._WALLET_BALANCE_CACHE["ts"] = 0.0
+        coindcx_engine._ACTIVE_POSITIONS_CACHE["data"] = None
+        coindcx_engine._fetch_coindcx_futures_balance_sync()
+        coindcx_engine._fetch_coindcx_active_positions_sync()
+        st.rerun()
+
 if _is_staging_env:
     _w_withdrawn = float(wallet_data.get("withdrawn_inr", 0.0) or 0.0)
     _w_topups = float(wallet_data.get("topups_inr", 0.0) or 0.0)
@@ -1268,36 +1299,6 @@ if st.sidebar.button(
     st.session_state["_sb_autotrade_unlocked_msg"] = f"Unlocked! Start wallet synced to ₹{float(_new_ds['inr']):,.2f}"
     get_cached_signals_scan.clear()
     st.rerun()
-
-if wallet_data.get("is_live_api") and coindcx_engine._PERSIST.get("session_verified"):
-    st.sidebar.html(
-        f'<div style="font-size:0.78rem;color:{_sb_sub};margin:6px 0;">'
-        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Connected &amp; Ready'
-        f'</div>'
-    )
-else:
-    _api_err = wallet_data.get("api_error", "") or coindcx_engine._PERSIST.get("last_auth_error", "")
-    if _api_err:
-        st.sidebar.html(
-            f'<div style="font-size:0.78rem;color:{_sb_sub};margin:6px 0;">'
-            f'{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">CoinDCX API Notice:</b> <code>{_api_err}</code>'
-            f'</div>'
-        )
-    else:
-        st.sidebar.html(
-            f'<div style="font-size:0.78rem;color:{_sb_sub};margin:6px 0;">'
-            f'{ui_icons.orb_3d("cyan", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Pinning Cloud NAT session...'
-            f'</div>'
-        )
-    if st.sidebar.button("Reconnect & Refresh Live Wallet", icon=":material/refresh:", key="btn_rescan_coindcx_nat", use_container_width=True):
-        coindcx_engine._PERSIST["last_nat_probe_ts"] = 0.0
-        coindcx_engine._WALLET_BALANCE_CACHE["data"] = None
-        coindcx_engine._WALLET_BALANCE_CACHE["last_good_live"] = None
-        coindcx_engine._WALLET_BALANCE_CACHE["ts"] = 0.0
-        coindcx_engine._ACTIVE_POSITIONS_CACHE["data"] = None
-        coindcx_engine._fetch_coindcx_futures_balance_sync()
-        coindcx_engine._fetch_coindcx_active_positions_sync()
-        st.rerun()
 
 with st.sidebar.expander("Watchlist & Tools", expanded=False, icon=":material/tune:"):
     _saved_email_on = bool(_auto_cfg.get("email_alerts_enabled", False if (_is_staging_env or _is_experiment_env) else True))
