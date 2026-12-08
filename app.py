@@ -274,7 +274,7 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                         strategy_ids=strategy_registry.autotrade_mode_strategy_ids(_auto_mode_w),
                         autotrade=_auto_flag,
                     )
-                    # Also scan Manual Trade Signals (Box Sweep + Shifted Flip, 15m 50/200 EMA, 15m 9 EMA + VWAP)
+                    # Also scan Manual Trade Signals (Box Sweep + Shifted Flip, 15m 50/200 EMA, 15m 21 EMA + VWAP)
                     # for 24/7 manual email alerts with 1-click Execute/Chart links (NEVER AutoTrades manual-only setups)
                     if hasattr(signal_monitor, "scan_manual_trade_signals"):
                         signal_monitor.scan_manual_trade_signals(
@@ -536,6 +536,13 @@ def get_cached_shifted_box_state(pair: str):
     return {"upper_box_broken": False, "lower_box_broken": False, "reconfig": None}
 
 @st.cache_data(ttl=45, show_spinner=False)
+def get_cached_trigger_diagnostics(pair: str) -> dict:
+    """7d trend, Daily Bias, 15m 50/200 cross state, EMA Cross setup stage, SL distance & RSI for the Signals matrix."""
+    if hasattr(strategy_registry, "signal_trigger_diagnostics"):
+        return strategy_registry.signal_trigger_diagnostics(pair)
+    return {"ok": False}
+
+@st.cache_data(ttl=45, show_spinner=False)
 def get_cached_strategy_signal(strategy_id, pair, m_inr, lev, u_inr):
     s = strategy_registry.get_strategy(strategy_id)
     return s.evaluate_signal(pair, get_cached_strategy_levels(strategy_id, pair), m_inr, lev, u_inr)
@@ -737,12 +744,14 @@ if is_execution_link and st.session_state.get("_url_applied") != _url_sig:
     _p = st.session_state.selected_pair
     if "margin" in _qp:
         try:
-            st.session_state[f"exec_margin_inr_{_p}"] = int(float(_qp["margin"]))
+            st.session_state[f"exec_margin_inr_{_p}"] = max(500.0, round(float(_qp["margin"]), 2))
+            st.session_state[f"_sidebar_sync_hold_exec_{_p}"] = True
         except Exception:
             pass
     if "lev" in _qp:
         try:
             st.session_state[f"exec_leverage_{_p}"] = int(_qp["lev"])
+            st.session_state[f"_sidebar_sync_hold_exec_{_p}"] = True
         except Exception:
             pass
     _url_sid = _qp.get("strategy", strategy_registry.DEFAULT_STRATEGY_ID)
@@ -909,6 +918,12 @@ else:
             compact=True,
         )
     )
+
+# AutoTrade Strategy, Daily Session & Strategy Filters render here (top of the sidebar) although they are defined further below
+_sb_strategy_slot = st.sidebar.container(border=True, key="sb_strategy_slot")
+_sb_strategy_slot.html(
+    f'<div style="font-size:0.86rem;font-weight:800;color:{_sb_txt};margin:0 0 2px 0;">AutoTrade Strategy &amp; Risk</div>'
+)
 
 wallet_data = dict(get_cached_balance() or {})
 if _is_staging_env:
@@ -1104,6 +1119,47 @@ st.sidebar.caption(f"Allocation: **₹{margin_inr:,.2f}** (100% Full-Wallet • 
 live_crypto_rate = get_coindcx_live_usdt_inr_rate()
 usd_inr = float(live_crypto_rate)
 
+
+def _render_strategy_tuning_inputs(prefix: str, base: dict) -> dict:
+    """Renders the opt-in Strategy Tuning Filters (strategies.STRATEGY_TUNING_DEFAULTS) and returns the chosen values."""
+    _lbls = strategy_registry.STRATEGY_TUNING_LABELS
+    _out = {}
+    _tc1, _tc2 = st.columns(2)
+    for _i, (_k, _dv) in enumerate(strategy_registry.STRATEGY_TUNING_DEFAULTS.items()):
+        _col = _tc1 if _i % 2 == 0 else _tc2
+        _cur = base.get(_k, _dv)
+        if isinstance(_dv, bool):
+            _out[_k] = _col.checkbox(_lbls.get(_k, _k), value=bool(_cur), key=f"{prefix}_{_k}")
+        elif isinstance(_dv, float):
+            _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=10.0, value=float(_cur), step=0.25, key=f"{prefix}_{_k}"))
+        elif _k == "trade_window_utc":
+            _wopts = list(strategy_registry.TRADE_WINDOW_CHOICES.keys())
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _wopts, index=_wopts.index(_cur) if _cur in _wopts else 0,
+                format_func=lambda v: strategy_registry.TRADE_WINDOW_CHOICES.get(v, v), key=f"{prefix}_{_k}",
+            )
+        else:
+            _opts = ["W", "D"]
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _opts, index=_opts.index(_cur) if _cur in _opts else 0,
+                format_func=lambda v: "Weekly (Mon 00:00 UTC)" if v == "W" else "Daily (00:00 UTC)", key=f"{prefix}_{_k}",
+            )
+    return _out
+
+
+def _seed_widgets_from_sidebar(sync_tag: str, values: dict, source=None) -> None:
+    """Seeds section widgets from the Sidebar AutoTrade settings and re-seeds them whenever those Sidebar
+    values change (or Streamlit dropped the widget state), while keeping manual in-section overrides otherwise."""
+    src = tuple(values.values()) if source is None else source
+    tag_key = f"_sidebar_sync_{sync_tag}"
+    if st.session_state.pop(f"_sidebar_sync_hold_{sync_tag}", False):
+        # Keep explicit prefills (e.g. e-mail Execute links) and only fill whatever is still missing
+        st.session_state[tag_key] = src
+        st.session_state.update({k: v for k, v in values.items() if k not in st.session_state})
+    elif st.session_state.get(tag_key) != src or any(k not in st.session_state for k in values):
+        st.session_state[tag_key] = src
+        st.session_state.update(values)
+
 st.sidebar.markdown("---")
 st.sidebar.html(
     ui_icons.heading_3d_html(
@@ -1203,7 +1259,7 @@ def _on_sidebar_autotrade_strategy_change():
     get_cached_signals_scan.clear()
     get_cached_positions.clear()
 
-selected_autotrade_mode = st.sidebar.selectbox(
+selected_autotrade_mode = _sb_strategy_slot.selectbox(
     "AutoTrade Strategy",
     options=_auto_mode_keys,
     format_func=lambda k: _auto_mode_labels.get(k, k),
@@ -1211,11 +1267,49 @@ selected_autotrade_mode = st.sidebar.selectbox(
     on_change=_on_sidebar_autotrade_strategy_change,
     help="Select what 24/7 AutoTrade & the default Scanner run: Regime-Adaptive (Box Sweep in all markets + Auto Bull/Bear 15m 50/200 EMA in Strong Trends, paused in Chop), Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
 )
+_sess_cfg = coindcx_engine.get_daily_session_settings(_auto_cfg)
+with _sb_strategy_slot.expander(
+    f"Daily Session {'ON' if _sess_cfg['enabled'] else 'OFF'} (Target / Loss / Risk Sizing)",
+    icon=":material/flag:",
+):
+    st.caption(
+        "Risk-sized trades: a full Stop Loss (+ fees) loses at most the risk share of the daily loss limit (max 5x). "
+        "New trades stop for the day once the daily target or loss limit is hit (resets 05:30 AM IST)."
+    )
+    _ds_on = st.toggle("Enable Daily Session", value=_sess_cfg["enabled"], key="sb_daily_session_on")
+    _ds_c1, _ds_c2 = st.columns(2)
+    _ds_tgt = _ds_c1.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_sess_cfg["target_pct"]), step=0.5, key="sb_daily_target_pct")
+    _ds_loss = _ds_c2.number_input("Daily loss limit %", min_value=0.5, max_value=25.0, value=float(_sess_cfg["loss_pct"]), step=0.5, key="sb_daily_loss_pct")
+    _ds_risk_opts = [1.0, 0.5, 0.2, 0.1]
+    _ds_risk = st.selectbox(
+        "Risk per trade", _ds_risk_opts,
+        index=min(range(len(_ds_risk_opts)), key=lambda i: abs(_ds_risk_opts[i] - _sess_cfg["risk_frac"])),
+        format_func=lambda v: f"{v * float(_ds_loss):.2f}% of wallet per trade ({v:.0%} of the daily loss limit)",
+        key="sb_session_risk_frac",
+        help="EMA Cross Trend was profitable on both test years at 0.5%-1% risk per trade (e.g. 10%-20% of a 5% daily limit).",
+    )
+    if st.button("Save Daily Session", key="btn_save_daily_session", use_container_width=True):
+        coindcx_engine.save_autotrade_config({
+            "daily_session_enabled": bool(_ds_on), "daily_target_pct": float(_ds_tgt),
+            "daily_loss_pct": float(_ds_loss), "session_risk_frac": float(_ds_risk),
+        })
+        get_cached_signals_scan.clear()
+        st.toast("Daily Session settings saved for the AutoTrade daemon.")
+
+with _sb_strategy_slot.expander("Strategy Filters (opt-in)", icon=":material/tune:"):
+    st.caption("Off by default. Saved to the AutoTrade config and used by the 24/7 daemon, Signals & Backtest defaults.")
+    _sb_tuning_saved = strategy_registry.get_strategy_tuning()
+    _sb_tuning_new = _render_strategy_tuning_inputs("sb_tuning", _sb_tuning_saved)
+    if st.button("Save Strategy Filters", key="btn_save_strategy_tuning", use_container_width=True):
+        coindcx_engine.save_autotrade_config({"strategy_tuning": dict(_sb_tuning_new)})
+        get_cached_signals_scan.clear()
+        st.toast("Strategy filters saved for the AutoTrade daemon.")
+
 _live_regime_info = get_cached_market_regime()
 _active_mode_strats = strategy_registry.autotrade_mode_strategy_ids(selected_autotrade_mode)
 _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
-st.sidebar.html(
+_sb_strategy_slot.html(
     f'<div style="font-size:0.78rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
     f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">Mode:</b> <code>{_auto_mode_labels.get(selected_autotrade_mode, selected_autotrade_mode)}</code></div>'
     f'<div style="margin-top:4px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
@@ -1554,6 +1648,16 @@ st.html(f"""
     div[data-testid="stSidebarUserContent"] {{
         background: transparent !important;
         color: {text_color} !important;
+    }}
+    /* Keep the long sidebar scrollable (desktop, touch & trackpad) */
+    div[data-testid="stSidebarContent"] {{
+        height: 100% !important;
+        max-height: 100vh !important;
+        overflow-y: auto !important;
+        overflow-x: hidden !important;
+        overscroll-behavior: contain !important;
+        -webkit-overflow-scrolling: touch !important;
+        padding-bottom: 4rem !important;
     }}
     section[data-testid="stSidebar"] h1,
     section[data-testid="stSidebar"] h2,
@@ -2420,6 +2524,7 @@ if active_section == "⚡ Signals":
                             str((r.get("signal") or {}).get("strategy_id") or r.get("strategy_id") or strategy_registry.DEFAULT_STRATEGY_ID),
                             (r.get("signal") or {}).get("signal"),
                             selected_autotrade_mode,
+                            r.get("pair") or "",
                         )
                         if signal_monitor and hasattr(signal_monitor, "_autotrade_signal_eligible")
                         else r.get("strategy_id", strategy_registry.DEFAULT_STRATEGY_ID) == strategy_registry.DEFAULT_STRATEGY_ID
@@ -2505,7 +2610,7 @@ if active_section == "⚡ Signals":
                             f"<span class='{_p_badge}'>{_p_sig} {_p_sym}/USDT</span>"
                             f"{ui_icons.icon_3d('mobile', size=18, margin_right=0)}"
                             f"<b style='color:{text_color};'>iPhone Air CoinDCX Alert</b> "
-                            f"<span style='font-size:0.80rem;color:{subtext_color};'>(<code>{_item_p.get('timestamp', '')}</code>) • Bias: <b>{_item_p.get('daily_bias', 'RANGE')}</b></span>"
+                            f"<span style='font-size:0.80rem;color:{subtext_color};'>(<code>{_item_p.get('timestamp', '')}</code>) • 7d Trend: <b>{(get_cached_trigger_diagnostics(_p_pair) or {}).get('weekly_trend', '—')}</b> • Daily Bias: <b>{_item_p.get('daily_bias', 'RANGE')}</b></span>"
                             f"</div>"
                             f"<div style='font-size:0.82rem;color:{subtext_color};'>Raw Notification: <code>{_raw_clean[:180]}</code></div>"
                         )
@@ -2574,12 +2679,38 @@ if active_section == "⚡ Signals":
                         f"<span style='font-size:0.84rem;color:{subtext_color};'>• {_trig_txt}</span>"
                         f"</div>"
                     )
+                    _dg_r = get_cached_trigger_diagnostics(pair_r) or {}
+                    if _dg_r.get("ok"):
+                        _chips = [
+                            ("7d Trend", f"{_dg_r['weekly_trend']} {_dg_r['weekly_ret']:+.1f}%"),
+                            ("Daily Bias", _dg_r["daily_bias"]),
+                            ("15m 50/200", _dg_r["ema_state"].replace(">", "&gt;").replace("<", "&lt;")),
+                            ("EMA Cross", _dg_r["setup"]),
+                            ("vs 50 EMA", f"{_dg_r['dist50_pct']:+.2f}%"),
+                            ("RSI 15m", f"{_dg_r['rsi14']:.0f}"),
+                        ]
+                        if sig.get("quality_grade"):
+                            _chips.append(("Quality", f"{sig['quality_grade']} - {sig.get('quality_note', '')}"))
+                        st.html(
+                            "<div style='display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 6px 0;'>" + "".join(
+                                f"<span style='font-size:0.74rem;padding:2px 8px;border-radius:10px;border:1px solid {card_border};color:{subtext_color};'>"
+                                f"{k}: <b style='color:{text_color};'>{v}</b></span>"
+                                for k, v in _chips
+                            ) + "</div>"
+                        )
                     m1, m2, m3, m4 = st.columns(4)
-                    _is_ema_sig = (str(sig.get("strategy_id") or r.get("strategy_id")) == "ema50_200")
+                    _sid_r = str(sig.get("strategy_id") or r.get("strategy_id"))
+                    _is_ema_sig = _sid_r == "ema50_200"
+                    _is_trail_sig = bool(sig.get("trail_ema200")) or _sid_r == "ema_cross_trend"
                     m1.metric("Entry (100% Limit)", fmt_px(sig["entry"]))
-                    m2.metric("TP1 (50% -> Lock SL)", fmt_px(sig["tp1"]), f"+{sig['roe_tp1']}% ROE")
-                    m3.metric("TP2 (RL/RH Runner)" if _is_ema_sig else "TP2 (50% Runner)", fmt_px(sig["tp2"]), f"+{sig['roe_tp2']}% ROE")
-                    m4.metric("SL (15m 200 EMA)" if _is_ema_sig else "Catastrophe SL", fmt_px(sig["stop_loss"]), f"-{sig['roe_sl']}% ROE")
+                    if _is_trail_sig:
+                        m2.metric("Exit", "Trailing SL", "200 EMA ±10 ticks")
+                        m3.metric("Fixed TP", "None", "runner rides the trend")
+                        m4.metric("Initial SL (200 EMA)", fmt_px(sig["stop_loss"]), f"-{sig['roe_sl']}% ROE")
+                    else:
+                        m2.metric("TP1 (50% -> Lock SL)", fmt_px(sig["tp1"]), f"+{sig['roe_tp1']}% ROE")
+                        m3.metric("TP2 (RL/RH Runner)" if _is_ema_sig else "TP2 (50% Runner)", fmt_px(sig["tp2"]), f"+{sig['roe_tp2']}% ROE")
+                        m4.metric("SL (15m 200 EMA)" if _is_ema_sig else "Catastrophe SL", fmt_px(sig["stop_loss"]), f"-{sig['roe_sl']}% ROE")
 
                     b1, b2 = st.columns(2)
                     b1.button(
@@ -2609,7 +2740,7 @@ if active_section == "⚡ Signals":
                         else:
                             st.error(msg_a)
 
-        # Manual Trade Signals Feed (Box Sweep + Shifted Flip • 15m 50/200 EMA • 15m 9 EMA + VWAP)
+        # Manual Trade Signals Feed (Box Sweep + Shifted Flip • 15m 50/200 EMA • 15m 21 EMA + VWAP)
         _manual_sigs_all = get_cached_manual_signals_scan(
             tuple(monitor_pairs), round(float(margin_inr), 0), int(leverage), round(float(usd_inr), 0)
         )
@@ -2619,7 +2750,7 @@ if active_section == "⚡ Signals":
                 ui_icons.heading_3d_html(
                     "manual",
                     f"Manual Trade Signals ({len(_manual_sigs_all)})",
-                    "Box Sweep • 15m 50/200 EMA • 15m 9 EMA + VWAP",
+                    "Box Sweep • 15m 50/200 EMA • 15m 21 EMA + VWAP",
                     size=26,
                     font_size="1.12rem",
                     text_color=text_color,
@@ -2631,7 +2762,7 @@ if active_section == "⚡ Signals":
         with _ms_hdr_c2:
             _ms_filter = st.selectbox(
                 "Filter Manual Strategy",
-                ["All 3 Strategies", "Box Sweep (+ Shifted Flip)", "15m 50/200 EMA", "15m 9 EMA + VWAP"],
+                ["All 3 Strategies", "Box Sweep (+ Shifted Flip)", "15m 50/200 EMA", "15m 21 EMA + VWAP"],
                 index=0,
                 label_visibility="collapsed",
                 key="manual_signals_filter_sb",
@@ -2660,7 +2791,7 @@ if active_section == "⚡ Signals":
                 continue
             if _ms_filter == "15m 50/200 EMA" and _ms_sid != "ema50_200":
                 continue
-            if _ms_filter == "15m 9 EMA + VWAP" and _ms_sid != "ema9_vwap_15m":
+            if _ms_filter == "15m 21 EMA + VWAP" and _ms_sid != "ema9_vwap_15m":
                 continue
             _ms_filtered.append(_ms)
 
@@ -2738,7 +2869,7 @@ if active_section == "⚡ Signals":
         else:
             st.caption(
                 "No live confirmed manual signals matching this filter right now. "
-                "You can still plan & manually execute **Box Sweep**, **15m 50/200 EMA**, or **15m 9 EMA + VWAP** anytime on **Execute** or **Chart & Levels**."
+                "You can still plan & manually execute **Box Sweep**, **15m 50/200 EMA**, or **15m 21 EMA + VWAP** anytime on **Execute** or **Chart & Levels**."
             )
 
         st.html(
@@ -2753,11 +2884,20 @@ if active_section == "⚡ Signals":
                 margin_bottom="4px",
             )
         )
+        st.caption(
+            "Every input behind an AutoTrade trigger, from the same data & rules the strategies use: "
+            "**7d Trend** (completed daily close vs 7 days earlier, ±4%) • **Daily Bias** (prev daily close vs Daily 50/200 EMA) • "
+            "**15m 50/200** state & bars since the last cross • **EMA Cross Setup** stage (**CHoCH (EMA)** = the last 15m 50/200 cross went against the 7d trend: "
+            "short-term change of character, no EMA Cross trade until a new cross back with the trend) • distance to the 15m 50 EMA (entry touch) • "
+            "**SL** distance to the 15m 200 EMA ±10 ticks (min 0.15%) • **RSI(14)** 15m (Box: Short ≥55 / Long ≤45) • Box Zone & levels."
+        )
+        _tone_of = {"UP": "bull", "DOWN": "bear", "BULLISH": "bull", "BEARISH": "bear"}
         matrix_rows = []
         for pair_w in monitor_pairs:
             sym_w = clean_sym(pair_w)
             lv = get_cached_box_levels(pair_w)
-            px = float(get_cached_ticker(pair_w).get("last_price", 0.0))
+            dg = get_cached_trigger_diagnostics(pair_w) or {}
+            px = float(get_cached_ticker(pair_w).get("last_price", 0.0) or 0.0) or float(dg.get("price", 0.0) or 0.0)
             pair_res = [r for r in results if r["pair"] == pair_w]
             active_r = next((r for r in pair_res if r.get("signal") and r["signal"].get("signal") not in (None, "NEUTRAL")), None)
 
@@ -2768,70 +2908,65 @@ if active_section == "⚡ Signals":
                     zone = ui_icons.orb_3d("bull", "Buy Zone" if px >= lv["SL"] else "Below SL", size=9)
                 else:
                     zone = ui_icons.orb_3d("neutral", "Mid-Range", size=9)
-                tb = lv.get("trend_bias", "RANGE")
-                bias_lbl = (
-                    ui_icons.orb_3d("bull", "BULL", size=9)
-                    if tb == "BULLISH"
-                    else (ui_icons.orb_3d("bear", "BEAR", size=9) if tb == "BEARISH" else ui_icons.orb_3d("amber", "RANGE", size=9))
-                )
                 sh_s, rh_s, mid_s, rl_s, sl_s = fmt_px(lv["SH"]), fmt_px(lv["RH"]), fmt_px(lv["MID"]), fmt_px(lv["RL"]), fmt_px(lv["SL"])
             else:
-                zone, bias_lbl = "—", "—"
+                zone = "—"
                 sh_s = rh_s = mid_s = rl_s = sl_s = "—"
 
-            sig_lv = next(
-                (pr_r.get("signal", {}).get("levels", {}) for pr_r in pair_res if isinstance(pr_r.get("signal"), dict) and isinstance(pr_r["signal"].get("levels"), dict) and pr_r["signal"]["levels"].get("ema_15m_trend")),
-                {},
-            )
-            _raw_15m = str(sig_lv.get("ema_15m_trend") or "")
-            ema15_lbl = (
-                ui_icons.orb_3d("bear", "50&lt;200", size=9)
-                if "BEAR" in _raw_15m
-                else (ui_icons.orb_3d("bull", "50&gt;200", size=9) if "BULL" in _raw_15m else "—")
-            )
+            if dg.get("ok"):
+                _wt = dg["weekly_trend"]
+                wk_lbl = ui_icons.orb_3d(_tone_of.get(_wt, "amber"), f"{_wt} {dg['weekly_ret']:+.1f}%", size=9)
+                _db = dg["daily_bias"]
+                db_lbl = ui_icons.orb_3d(_tone_of.get(_db, "amber"), {"BULLISH": "BULL", "BEARISH": "BEAR"}.get(_db, "RANGE"), size=9)
+                _ago = dg.get("cross_bars_ago")
+                _cs = {1: "up", -1: "down"}.get(dg.get("cross_side"), "")
+                ema_lbl = ui_icons.orb_3d(
+                    "bull" if dg["ema_state"] == "50>200" else "bear",
+                    dg["ema_state"].replace(">", "&gt;").replace("<", "&lt;") + (f" · {_cs} {_ago} bars" if _ago is not None else ""),
+                    size=9,
+                )
+                _stg = dg["setup"]
+                _stg_tone = "bull" if _stg.startswith("ENTRY") else ("blue" if _stg.startswith("ARMED") else ("bear" if _stg.startswith("BLOCKED") else ("amber" if _stg.startswith("CHoCH") else "neutral")))
+                setup_lbl = ui_icons.orb_3d(_stg_tone, _stg, size=9)
+                d50_lbl = f"{dg['dist50_pct']:+.2f}%"
+                _sl_d = float(dg["sl_dist_pct"])
+                sl_lbl = f"<span style='color:{'#ef4444' if _sl_d < float(getattr(strategy_registry, 'EMA_CROSS_MIN_SL_PCT', 0.15)) else text_color};'>{_sl_d:.2f}%</span>"
+                _r = float(dg["rsi14"])
+                rsi_lbl = f"<span style='color:{'#ef4444' if _r >= 55 else ('#10b981' if _r <= 45 else text_color)};'>{_r:.0f}</span>"
+            else:
+                wk_lbl = db_lbl = ema_lbl = setup_lbl = "—"
+                d50_lbl = sl_lbl = rsi_lbl = "—"
+
             if active_r:
                 _asig_dir = active_r["signal"]["signal"]
                 _asig_tone = "bull" if _asig_dir == "LONG" else "bear"
-                sig_status = ui_icons.orb_3d(_asig_tone, f"{_asig_dir} ({active_r.get('strategy_name', '')[:12]})", size=9)
+                sig_status = ui_icons.orb_3d(_asig_tone, f"{_asig_dir} ({active_r.get('strategy_name', '')[:14]})", size=9)
             else:
-                sig_status = ui_icons.orb_3d("blue", "Watching", size=8)
+                _why = next((str(r.get("message", "")) for r in pair_res if str(r.get("message", "")).startswith(("paused", "skipped"))), "")
+                sig_status = ui_icons.orb_3d("blue", "Watching" if not _why else "Paused", size=8)
             matrix_rows.append({
-                "Asset": sym_w,
-                "Price": fmt_px(px),
-                "Bias": bias_lbl,
-                "15m EMA": ema15_lbl,
-                "Zone": zone,
-                "Status": sig_status,
-                "SH": sh_s,
-                "RH": rh_s,
-                "MID": mid_s,
-                "RL": rl_s,
-                "SL": sl_s,
+                "Asset": sym_w, "Price": fmt_px(px), "7d Trend": wk_lbl, "Daily Bias": db_lbl, "15m 50/200": ema_lbl,
+                "EMA Cross Setup": setup_lbl, "vs 50 EMA": d50_lbl, "SL dist": sl_lbl, "RSI": rsi_lbl,
+                "Zone": zone, "Status": sig_status, "SH": sh_s, "RH": rh_s, "MID": mid_s, "RL": rl_s, "SL": sl_s,
             })
 
         if matrix_rows:
+            _cols = ["Asset", "Price", "7d Trend", "Daily Bias", "15m 50/200", "EMA Cross Setup", "vs 50 EMA", "SL dist", "RSI", "Zone", "Status"]
+            _lvl_cols = [("SH", "#ef4444"), ("RH", "#f97316"), ("MID", "#38bdf8"), ("RL", "#10b981"), ("SL", "#059669")]
             _m_trs = []
             for _mr in matrix_rows:
                 _st_col = "#10b981" if "LONG" in _mr["Status"] else ("#ef4444" if "SHORT" in _mr["Status"] else subtext_color)
-                _m_trs.append(
-                    f"<tr>"
-                    f"<td style='font-weight:800;'>{_mr['Asset']}</td>"
-                    f"<td>{_mr['Price']}</td>"
-                    f"<td>{_mr['Bias']}</td>"
-                    f"<td>{_mr['15m EMA']}</td>"
-                    f"<td>{_mr['Zone']}</td>"
-                    f"<td style='color:{_st_col};font-weight:700;'>{_mr['Status']}</td>"
-                    f"<td style='color:#ef4444;'>{_mr['SH']}</td>"
-                    f"<td style='color:#f97316;'>{_mr['RH']}</td>"
-                    f"<td style='color:#38bdf8;'>{_mr['MID']}</td>"
-                    f"<td style='color:#10b981;'>{_mr['RL']}</td>"
-                    f"<td style='color:#059669;'>{_mr['SL']}</td>"
-                    f"</tr>"
+                _cells = "".join(
+                    f"<td style='font-weight:800;'>{_mr[c]}</td>" if c == "Asset"
+                    else (f"<td style='color:{_st_col};font-weight:700;'>{_mr[c]}</td>" if c == "Status" else f"<td>{_mr[c]}</td>")
+                    for c in _cols
                 )
+                _cells += "".join(f"<td style='color:{col};'>{_mr[c]}</td>" for c, col in _lvl_cols)
+                _m_trs.append(f"<tr>{_cells}</tr>")
+            _th = "".join(f"<th>{c}</th>" for c in _cols) + "".join(f"<th>{c}</th>" for c, _ in _lvl_cols)
             st.html(
                 f"<div class='pro-table-wrap'><table class='pro-table'>"
-                f"<thead><tr><th>Asset</th><th>Price</th><th>Bias</th><th>15m EMA</th><th>Zone</th><th>Status</th>"
-                f"<th>SH</th><th>RH</th><th>MID</th><th>RL</th><th>SL</th></tr></thead>"
+                f"<thead><tr>{_th}</tr></thead>"
                 f"<tbody>{''.join(_m_trs)}</tbody></table></div>"
             )
 
@@ -2906,28 +3041,33 @@ elif active_section == "🎯 Execute":
             st.html(ui_icons.banner_3d_html("sync", _rc_title, _rc_body, tone="info", is_light=is_light_theme, compact=True))
         avail_margin_int = max(1000, int(wallet["available_inr"]))
         margin_key = f"exec_margin_inr_{selected_pair}"
-        if margin_key not in st.session_state:
-            st.session_state[margin_key] = int(margin_inr)
+        lev_key = f"exec_leverage_{selected_pair}"
+        matching_active_pos = next((p for p in live_positions if p["pair"] == selected_pair), None)
+        active_pos_leverage = int(round(float(matching_active_pos["leverage"]))) if matching_active_pos else None
+        default_slider_leverage = active_pos_leverage if active_pos_leverage else int(leverage)
+        _seed_widgets_from_sidebar(
+            f"exec_{selected_pair}",
+            {margin_key: max(500.0, round(float(margin_inr), 2)), lev_key: int(default_slider_leverage)},
+        )
 
         m_col1, m_col2 = st.columns(2)
         with m_col1:
             trade_margin_inr = st.number_input(
                 "Total Trade Margin (INR)",
-                min_value=500,
-                max_value=max(avail_margin_int, 1000000),
-                step=1000,
-                key=margin_key
+                min_value=500.0,
+                max_value=float(max(avail_margin_int, 1000000)),
+                step=500.0,
+                format="%.2f",
+                key=margin_key,
+                help="Defaults to the Sidebar Single-Trade Margin (override for this trade).",
             )
         with m_col2:
-            matching_active_pos = next((p for p in live_positions if p["pair"] == selected_pair), None)
-            active_pos_leverage = int(round(float(matching_active_pos["leverage"]))) if matching_active_pos else None
-            default_slider_leverage = active_pos_leverage if active_pos_leverage else int(leverage)
             trade_leverage = st.slider(
                 "Leverage (x)",
                 min_value=1,
                 max_value=20,
-                value=default_slider_leverage,
-                key=f"exec_leverage_{selected_pair}"
+                key=lev_key,
+                help="Defaults to the open position's leverage, else the Sidebar Leverage.",
             )
 
         trade_usd_inr = float(usd_inr)
@@ -2993,7 +3133,7 @@ elif active_section == "🎯 Execute":
             _multi_plan_mode = exec_strategy_mode in (_all_label, _combo_bear_lbl, _combo_both_lbl)
             _plan_sfx = (
                 " [Box]" if _s.id == "box_theory"
-                else (" [50/200 EMA]" if _s.id == "ema50_200" else " [9 EMA+VWAP Manual]")
+                else (" [50/200 EMA]" if _s.id == "ema50_200" else " [21 EMA+VWAP Manual]")
             ) if _multi_plan_mode else ""
             for _d in ("BUY", "SELL"):
                 _st = _plan.get(_d)
@@ -4217,7 +4357,7 @@ elif active_section == "📈 Chart & Levels":
         _ch_strat_opts = {
             "box_theory": "Box Theory Sweep (+ Shifted Flip)",
             "ema50_200": "15m 50/200 EMA Pullback",
-            "ema9_vwap_15m": "15m 9 EMA + VWAP (Manual)",
+            "ema9_vwap_15m": "15m 21 EMA + VWAP (Manual)",
         }
         _ch_strat_key = f"chart_strategy_{selected_pair}"
         if st.session_state.get(_ch_strat_key) not in _ch_strat_opts:
@@ -4418,9 +4558,9 @@ elif active_section == "📈 Chart & Levels":
                     df_chart_raw.at[_last_i, "high"] = _ch_live_px
                 if _ch_live_px < float(df_chart_raw.at[_last_i, "low"]):
                     df_chart_raw.at[_last_i, "low"] = _ch_live_px
-            df_chart_raw["EMA9_CALC"] = df_chart_raw["close"].ewm(span=9, adjust=False).mean()
+            df_chart_raw["EMA21_CALC"] = df_chart_raw["close"].ewm(span=strategy_registry.EMA_VWAP_FAST_SPAN, adjust=False).mean()
             try:
-                _vw_c, _vs_c, _ = strategy_registry._compute_weekly_vwap_and_std(df_chart_raw)
+                _vw_c, _vs_c, _ = strategy_registry._compute_weekly_vwap_and_std(df_chart_raw, anchor=strategy_registry.get_strategy_tuning().get("ema9_vwap_anchor", "W"))
                 df_chart_raw["VWAP_CALC"] = _vw_c
                 df_chart_raw["VWAP_U05"] = _vw_c + 0.50 * _vs_c
                 df_chart_raw["VWAP_L05"] = _vw_c - 0.50 * _vs_c
@@ -4449,18 +4589,18 @@ elif active_section == "📈 Chart & Levels":
                 decreasing_line_color=candle_down, decreasing_fillcolor=candle_down
             ))
 
-            # Always plot 9 EMA, Weekly VWAP, 50 EMA, 200 EMA curves (highlight 9 EMA + VWAP or 50/200 per active chart strategy)
+            # Always plot 21 EMA, VWAP, 50 EMA, 200 EMA curves (highlight 21 EMA + VWAP or 50/200 per active chart strategy)
             _w_9vwap = 2.4 if chart_strat_id == "ema9_vwap_15m" else 1.2
             _w_50200 = 2.2 if chart_strat_id == "ema50_200" else 1.6
-            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA9_CALC"], mode="lines", name="9 EMA", line=dict(color="#06b6d4", width=_w_9vwap)))
+            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA21_CALC"], mode="lines", name="21 EMA", line=dict(color="#06b6d4", width=_w_9vwap)))
             fig.add_trace(go.Scatter(
-                x=ts_series, y=df_chart["VWAP_CALC"], mode="lines", name="Weekly VWAP",
+                x=ts_series, y=df_chart["VWAP_CALC"], mode="lines", name=("Daily VWAP" if strategy_registry.get_strategy_tuning().get("ema9_vwap_anchor") == "D" else "Weekly VWAP"),
                 line=dict(color="#facc15", width=_w_9vwap, dash="solid" if chart_strat_id == "ema9_vwap_15m" else "dash"),
             ))
             fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name="50 EMA", line=dict(color="#8b5cf6", width=_w_50200)))
             fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA200_CALC"], mode="lines", name="200 EMA", line=dict(color="#f59e0b", width=_w_50200, dash="dot")))
 
-            # Plot ±0.5σ VWAP Balance Band and 9 EMA / VWAP crossovers when 15m 9 EMA + VWAP strategy is selected
+            # Plot ±0.5σ VWAP Balance Band and 21 EMA / VWAP crossovers when 15m 21 EMA + VWAP strategy is selected
             if chart_strat_id == "ema9_vwap_15m":
                 fig.add_trace(go.Scatter(
                     x=ts_series, y=df_chart["VWAP_U05"], mode="lines", name="+0.5σ VWAP Band",
@@ -4472,7 +4612,7 @@ elif active_section == "📈 Chart & Levels":
                     fill="tonexty", fillcolor="rgba(250,204,21,0.08)",
                 ))
             if chart_strat_id == "ema9_vwap_15m" and len(df_chart) >= 3:
-                _e9_l = df_chart["EMA9_CALC"].tolist()
+                _e9_l = df_chart["EMA21_CALC"].tolist()
                 _vw_l = df_chart["VWAP_CALC"].tolist()
                 _up_x, _up_y, _dn_x, _dn_y = [], [], [], []
                 for _ci in range(1, len(df_chart)):
@@ -4484,12 +4624,12 @@ elif active_section == "📈 Chart & Levels":
                         _dn_y.append(float(df_chart.iloc[_ci]["high"]) * 1.0015)
                 if _up_x:
                     fig.add_trace(go.Scatter(
-                        x=_up_x, y=_up_y, mode="markers", name="9/VWAP Bull Cross",
+                        x=_up_x, y=_up_y, mode="markers", name="21/VWAP Bull Cross",
                         marker=dict(symbol="triangle-up", size=11, color="#10b981"),
                     ))
                 if _dn_x:
                     fig.add_trace(go.Scatter(
-                        x=_dn_x, y=_dn_y, mode="markers", name="9/VWAP Bear Cross",
+                        x=_dn_x, y=_dn_y, mode="markers", name="21/VWAP Bear Cross",
                         marker=dict(symbol="triangle-down", size=11, color="#ef4444"),
                     ))
 
@@ -4616,7 +4756,7 @@ elif active_section == "📈 Chart & Levels":
                 )
             st.html(ui_icons.banner_3d_html("sync", _ch_rc_title, _ch_rc_body, tone="info", is_light=is_light_theme, compact=True))
 
-        # Manual Quick-Execute directly from Chart & Levels tab (Box Sweep • 15m 50/200 EMA • 15m 9 EMA + VWAP)
+        # Manual Quick-Execute directly from Chart & Levels tab (Box Sweep • 15m 50/200 EMA • 15m 21 EMA + VWAP)
         if True:
             with st.container(border=True):
                 _ch_strat_obj = strategy_registry.get_strategy(chart_strat_id)
@@ -4662,13 +4802,20 @@ elif active_section == "📈 Chart & Levels":
                         index=0,
                         key=_cq_fill_key,
                     )
+                _seed_widgets_from_sidebar(
+                    f"chart_quick_{selected_pair}",
+                    {
+                        f"chart_quick_margin_{selected_pair}": max(500.0, round(float(margin_inr), 2)),
+                        f"chart_quick_lev_{selected_pair}": int(leverage),
+                    },
+                )
                 with cq_m_col:
                     _cq_margin = st.number_input(
                         "Margin (₹)",
-                        min_value=500,
-                        max_value=1000000,
-                        value=max(500, int(round(margin_inr))),
-                        step=1000,
+                        min_value=500.0,
+                        max_value=10000000.0,
+                        step=500.0,
+                        format="%.2f",
                         key=f"chart_quick_margin_{selected_pair}",
                     )
                 with cq_l_col:
@@ -4676,7 +4823,6 @@ elif active_section == "📈 Chart & Levels":
                         "Lev (x)",
                         min_value=1,
                         max_value=20,
-                        value=int(leverage),
                         step=1,
                         key=f"chart_quick_lev_{selected_pair}",
                     )
@@ -4893,8 +5039,18 @@ elif active_section == "🧪 Backtest":
     )
     _bt_mode_keys = [k for k, _ in strategy_registry.AUTOTRADE_MODE_CHOICES]
     _bt_mode_labels = dict(strategy_registry.AUTOTRADE_MODE_CHOICES)
+    # Default the Backtest to the Sidebar AutoTrade Strategy, Single-Trade Margin & Leverage (what the daemon trades);
+    # re-sync whenever those Sidebar values change, while still allowing manual overrides below.
     if st.session_state.get("bt_multi_strat_mode") not in _bt_mode_keys:
-        st.session_state["bt_multi_strat_mode"] = selected_autotrade_mode
+        st.session_state.pop("bt_multi_strat_mode", None)
+    _seed_widgets_from_sidebar(
+        "backtest",
+        {
+            "bt_multi_strat_mode": selected_autotrade_mode,
+            "bt_multi_cap": max(500.0, round(float(margin_inr), 2)),
+            "bt_multi_lev": int(leverage),
+        },
+    )
 
     bc0, bc1, bc2, bc3 = st.columns([1.8, 0.9, 1.1, 1.0])
     bt_strat_mode = bc0.selectbox(
@@ -4917,27 +5073,36 @@ elif active_section == "🧪 Backtest":
     )
     bt_capital = bc3.number_input(
         "Single-Trade Margin (₹)",
-        min_value=1000,
-        max_value=5000000,
-        value=max(1000, int(round(margin_inr))),
-        step=1000,
+        min_value=500.0,
+        max_value=10000000.0,
+        step=500.0,
+        format="%.2f",
         key="bt_multi_cap",
-        help="Mirrors Main's exact Single-Trade Margin per slot.",
+        help="Defaults to the Sidebar Single-Trade Margin used by AutoTrade (override to test other sizes).",
     )
 
     bg1, bg2, bg3, bg4 = st.columns([1.0, 1.1, 0.9, 1.4])
-    bt_lev = bg1.slider("Leverage (x)", 1, 20, int(leverage), key="bt_multi_lev")
+    bt_lev = bg1.slider("Leverage (x)", 1, 20, key="bt_multi_lev", help="Defaults to the Sidebar Leverage used by AutoTrade.")
+    _bt_sess = coindcx_engine.get_daily_session_settings()
     bt_sl_threshold_pct = bg2.number_input(
         "Daily Loss Stop / SL Threshold (%)",
         min_value=0.0,
         max_value=25.0,
-        value=float(getattr(strategy_registry, "DAILY_WALLET_LOSS_STOP_PCT", 5.0)),
+        value=float(_bt_sess["loss_pct"] if _bt_sess["enabled"] else getattr(strategy_registry, "DAILY_WALLET_LOSS_STOP_PCT", 5.0)),
         step=0.5,
         format="%.1f",
         key="bt_daily_loss_stop_pct",
         help="Locks new trades until the 05:30 AM IST Box refresh (00:00 UTC) when realized daily loss reaches this % of day-start wallet (Main = 5.0%; set 0.0 to A/B test without guard).",
     )
-    bt_max_slots = bg3.selectbox("Max Slots", [1, 2, 3, 4], index=0, key="bt_max_slots")
+    _bt_slot_opts = [1, 2, 3, 4]
+    _bt_live_slots = int(coindcx_engine.get_effective_max_concurrent_trades())
+    bt_max_slots = bg3.selectbox(
+        "Max Slots",
+        _bt_slot_opts,
+        index=_bt_slot_opts.index(_bt_live_slots) if _bt_live_slots in _bt_slot_opts else 0,
+        key="bt_max_slots",
+        help="Defaults to the AutoTrade daemon's max concurrent trades.",
+    )
     with bg4:
         st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
         bt_free_margin_guard = st.checkbox(
@@ -4947,11 +5112,40 @@ elif active_section == "🧪 Backtest":
             help="Skips new entries when remaining free wallet equity is below 90% of Single-Trade Margin (identical to Main).",
         )
 
+    _live_tuning = strategy_registry.get_strategy_tuning()
+    _live_tuning_on = {k: v for k, v in _live_tuning.items() if v != strategy_registry.STRATEGY_TUNING_DEFAULTS[k]}
+    with st.expander(
+        f"Strategy Filters (opt-in) • Daemon: {len(_live_tuning_on)} active",
+        expanded=False,
+        icon=":material/tune:",
+    ):
+        st.caption(
+            "Defaults to the filters the AutoTrade daemon is using now (Sidebar → Strategy Filters). "
+            "Change them here to A/B test without touching the live daemon."
+        )
+        bt_strategy_tuning = _render_strategy_tuning_inputs("bt_tuning", _live_tuning)
+
+    with st.expander(
+        f"Daily Session (Target / Risk Sizing) • Daemon: {'ON' if _bt_sess['enabled'] else 'OFF'}",
+        expanded=False,
+        icon=":material/flag:",
+    ):
+        st.caption("Defaults to the daemon's Daily Session. The loss limit is the Daily Loss Stop above.")
+        _bs1, _bs2, _bs3 = st.columns(3)
+        bt_session_on = _bs1.checkbox("Enable Daily Session", value=bool(_bt_sess["enabled"]), key="bt_session_on")
+        bt_session_target = _bs2.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_bt_sess["target_pct"]), step=0.5, key="bt_session_target")
+        _bt_risk_opts = [1.0, 0.5, 0.2, 0.1]
+        bt_session_risk = _bs3.selectbox(
+            "Risk per trade", _bt_risk_opts,
+            index=min(range(len(_bt_risk_opts)), key=lambda i: abs(_bt_risk_opts[i] - _bt_sess["risk_frac"])),
+            format_func=lambda v: f"{v * float(bt_sl_threshold_pct):.2f}% of wallet ({v:.0%} of loss limit)", key="bt_session_risk",
+        )
+
     st.caption(
         f"**Selected Mode:** `{_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)}` • "
         f"**Funds:** `₹{bt_wallet_inr:,.2f}` | **Margin/Trade:** `₹{bt_capital:,.0f}` @ `{bt_lev}x` | "
         f"**SL Threshold Lock:** `{bt_sl_threshold_pct:.1f}%/day` (`₹{bt_wallet_inr * bt_sl_threshold_pct / 100.0:,.0f}`) | "
-        f"**Slots:** `{bt_max_slots}` (Max 2 EMA + 4h Zone Lock). *Backtest results use historical CoinDCX data and are hypothetical.*"
+        f"**Slots:** `{bt_max_slots}` (Max 2 EMA Slots). *Backtest results use historical CoinDCX data and are hypothetical.*"
     )
 
     if st.button("Run Main-Parity Portfolio Backtest (All 12 High-Vol Movers)", icon=":material/emoji_events:", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
@@ -4968,6 +5162,9 @@ elif active_section == "🧪 Backtest":
                 max_concurrent_trades=int(bt_max_slots),
                 daily_loss_stop_pct=float(bt_sl_threshold_pct),
                 enforce_free_margin_guard=bool(bt_free_margin_guard),
+                strategy_tuning=bt_strategy_tuning,
+                session_target_pct=float(bt_session_target) if bt_session_on else 0.0,
+                session_risk_frac=float(bt_session_risk) if bt_session_on else 0.0,
             )
             st.session_state["bt_portfolio_1slot"] = port_res
 
@@ -5011,7 +5208,8 @@ elif active_section == "🧪 Backtest":
                     f"Main-Parity Guards Audit ({_ga.get('daily_loss_stop_pct', 5.0):.1f}% SL Threshold)",
                     f"{_lk_days} day(s) hit Daily Loss Stop ({_blk_sl} trades blocked{f': {_lk_dates_s}' if _lk_dates_s else ''}) • "
                     f"Slot Cap Blocked: {_blk_slot} • Max 2 EMA Cap Blocked: {_blk_ema} • "
-                    f"&lt;90% Free-Margin Blocked: {_blk_fm} • 4h Zone Lock Blocked: {_blk_z4}",
+                    f"&lt;90% Free-Margin Blocked: {_blk_fm}"
+                    + (f" • 4h Zone Lock Blocked: {_blk_z4}" if _blk_z4 else ""),
                     tone="info",
                     is_light=is_light_theme,
                     compact=True,
@@ -5622,13 +5820,14 @@ elif active_section == "🤖 AI Advisor":
             )
         if qa_c3.button("Review Open Position Risk", icon=":material/shield:", use_container_width=True):
             quick_prompt = (
-                "Check my currently open CoinDCX Futures positions and 3-Slot Portfolio Trade Locks. "
+                f"Check my currently open CoinDCX Futures positions and {coindcx_engine.get_effective_max_concurrent_trades()}-Slot Portfolio Trade Locks. "
                 "Evaluate my current unrealized PnL, distance to TP1/TP2/SL, and recommend whether I should hold, "
                 "ratchet my Stop Loss, or close the trade based on lessons from our Google Sheet journal."
             )
         if qa_c4.button("Top Coins to Trade Today", icon=":material/emoji_events:", use_container_width=True):
             quick_prompt = (
-                "Based on our Google Sheet trade history (`Crypto_Trades_Journal`) and our Combo 10x Strategy (`Box Theory Sweep` + `15m 50/200 EMA Pullback`), "
+                f"Based on our Google Sheet trade history (`Crypto_Trades_Journal`) and our AutoTrade Strategy "
+                f"(`{strategy_registry.autotrade_mode_label(selected_autotrade_mode)}` @ {int(leverage)}x), "
                 "which coins have performed best for us, which coins/conditions caused drawdowns, and what is the optimal single-trade margin "
                 "and execution gameplan for today's sessions?"
             )

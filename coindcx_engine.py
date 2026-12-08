@@ -167,15 +167,21 @@ _COINDCX_SIGN_LOCK = _PERSIST["lock"]
 _WALLET_BALANCE_CACHE = _PERSIST["wallet_cache"]
 _ACTIVE_POSITIONS_CACHE = _PERSIST["positions_cache"]
 _TICKER_MAP_CACHE = _PERSIST["ticker_map_cache"]
+_TICKER_MAP_FETCH_LOCK = _PERSIST.setdefault("ticker_map_fetch_lock", _threading.Lock())
 
 
 def _get_coindcx_ticker_map(ttl: float = 5.0) -> dict:
     """Returns a 5-second cached dictionary of all CoinDCX markets -> ticker item so UI calls take 0ms."""
-    now = time.time()
     cached_map = _TICKER_MAP_CACHE.get("map")
-    if cached_map and (now - float(_TICKER_MAP_CACHE.get("ts", 0.0))) < ttl:
+    if cached_map and (time.time() - float(_TICKER_MAP_CACHE.get("ts", 0.0))) < ttl:
+        return cached_map
+    # Single-flight: while another thread refreshes, serve the previous map instead of a parallel download
+    if not _TICKER_MAP_FETCH_LOCK.acquire(blocking=not cached_map):
         return cached_map
     try:
+        cached_map = _TICKER_MAP_CACHE.get("map")
+        if cached_map and (time.time() - float(_TICKER_MAP_CACHE.get("ts", 0.0))) < ttl:
+            return cached_map
         r = requests.get("https://api.coindcx.com/exchange/ticker", timeout=3.5)
         if r.status_code == 200:
             new_map = {}
@@ -185,10 +191,12 @@ def _get_coindcx_ticker_map(ttl: float = 5.0) -> dict:
                     new_map[str(mkt)] = item
             if new_map:
                 _TICKER_MAP_CACHE["map"] = new_map
-                _TICKER_MAP_CACHE["ts"] = now
+                _TICKER_MAP_CACHE["ts"] = time.time()
                 return new_map
     except Exception:
         pass
+    finally:
+        _TICKER_MAP_FETCH_LOCK.release()
     return cached_map or {}
 
 
@@ -2771,15 +2779,60 @@ def calculate_trade_costs_and_safe_tp(direction="BUY", entry_price=0.0, margin_i
         "min_safe_roe": min_safe_roe
     }
 
+_CANDLE_FETCH_CACHE = _PERSIST.setdefault("candle_fetch_cache", {})
+_CANDLE_FETCH_LOCKS = _PERSIST.setdefault("candle_fetch_locks", {})
+_CANDLE_FETCH_LOCKS_GUARD = _PERSIST.setdefault("candle_fetch_locks_guard", _threading.Lock())
+_CANDLE_CACHE_TTL_SEC = {
+    "1m": 5.0, "5m": 10.0, "15m": 15.0, "30m": 20.0,
+    "1h": 30.0, "2h": 45.0, "4h": 60.0, "6h": 60.0, "12h": 60.0, "1d": 60.0,
+}
+
+
 def fetch_coindcx_candles(pair="B-ETH_USDT", interval="15m", limit=100, sync_live_price=True):
     """
     Fetches historical candlestick data for any timeframe (1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d)
     from CoinDCX Futures Candlesticks API (`pcode=f`), CoinDCX Public Candles API, and
     Binance Vision / Binance public APIs. Guarantees ascending order and syncs with live price.
+    Raw candles are shared per (pair, interval) for a short TTL with single-flight fetching, so
+    Chart, Levels, Bias, Strategy plans and the daemon reuse one download instead of re-fetching.
     """
-    df = pd.DataFrame()
     intv = str(interval).lower().strip()
     lim = max(10, int(limit or 100))
+    cache_key = f"{pair}|{intv}"
+    ttl = _CANDLE_CACHE_TTL_SEC.get(intv, 15.0)
+    with _CANDLE_FETCH_LOCKS_GUARD:
+        key_lock = _CANDLE_FETCH_LOCKS.setdefault(cache_key, _threading.Lock())
+    with key_lock:
+        hit = _CANDLE_FETCH_CACHE.get(cache_key)
+        if hit and (time.time() - hit["ts"]) < ttl and hit["limit"] >= lim:
+            df = hit["df"].tail(lim).reset_index(drop=True)
+        else:
+            df = _fetch_coindcx_candles_network(pair, intv, lim)
+            if not df.empty:
+                _CANDLE_FETCH_CACHE[cache_key] = {"df": df, "limit": lim, "ts": time.time()}
+    df = df.copy()
+
+    # Synchronize the active (last) candle's close with the real-time ticker
+    if sync_live_price and not df.empty:
+        try:
+            ticker = fetch_live_ticker(pair)
+            live_p = ticker.get("last_price", 0.0)
+            if live_p > 0:
+                last_idx = len(df) - 1
+                df.at[last_idx, 'close'] = live_p
+                if live_p > df.at[last_idx, 'high']:
+                    df.at[last_idx, 'high'] = live_p
+                if live_p < df.at[last_idx, 'low']:
+                    df.at[last_idx, 'low'] = live_p
+        except Exception as e:
+            print(f"[Sync Live Price Notice]: {e}")
+
+    return df
+
+
+def _fetch_coindcx_candles_network(pair: str, intv: str, lim: int) -> pd.DataFrame:
+    """Uncached candle download (CoinDCX Futures -> CoinDCX Public -> Binance fallbacks)."""
+    df = pd.DataFrame()
 
     intv_minutes_map = {
         "1m": 1, "5m": 5, "15m": 15, "30m": 30,
@@ -2872,21 +2925,6 @@ def fetch_coindcx_candles(pair="B-ETH_USDT", interval="15m", limit=100, sync_liv
                         break
             except Exception as e:
                 print(f"[Binance Fallback Error ({base_host})]: {e}")
-
-    # 4. Synchronize the active (last) candle's close with the real-time ticker
-    if sync_live_price and not df.empty:
-        try:
-            ticker = fetch_live_ticker(pair)
-            live_p = ticker.get("last_price", 0.0)
-            if live_p > 0:
-                last_idx = len(df) - 1
-                df.at[last_idx, 'close'] = live_p
-                if live_p > df.at[last_idx, 'high']:
-                    df.at[last_idx, 'high'] = live_p
-                if live_p < df.at[last_idx, 'low']:
-                    df.at[last_idx, 'low'] = live_p
-        except Exception as e:
-            print(f"[Sync Live Price Notice]: {e}")
 
     return df
 
@@ -3474,6 +3512,8 @@ def run_strategy_backtest(
     wallet_inr: float = None,
     exit_mode: str = "hybrid",
     box_time_stop_bars: int = 0,
+    strategy_tuning: dict | None = None,
+    apply_daily_loss_lock: bool = True,
 ) -> dict:
     """
     Executes a real-time historical simulation of any registered strategy (see strategies.py).
@@ -3488,6 +3528,14 @@ def run_strategy_backtest(
       - STOP trading for the day if 5% of total futures wallet (`wallet_inr`, default `3 * margin_inr`) is lost including fees.
     """
     import strategies as _strategies
+    if strategy_tuning is not None:
+        with _strategies.strategy_tuning_override(strategy_tuning):
+            return run_strategy_backtest(
+                pair=pair, duration_days=duration_days, interval=interval, margin_inr=margin_inr,
+                leverage=leverage, target_mode=target_mode, usd_inr=usd_inr, progress_callback=progress_callback,
+                strategy_id=strategy_id, wallet_inr=wallet_inr, exit_mode=exit_mode,
+                box_time_stop_bars=box_time_stop_bars, apply_daily_loss_lock=apply_daily_loss_lock,
+            )
     strat = _strategies.get_strategy(strategy_id)
 
     if not usd_inr or usd_inr <= 0:
@@ -3546,6 +3594,7 @@ def run_strategy_backtest(
     df_daily['dt_ist'] = pd.to_datetime(df_daily['timestamp'], unit='ms').dt.tz_localize('UTC').dt.tz_convert(IST)
     df_daily['date_str'] = pd.to_datetime(df_daily['timestamp'], unit='ms', utc=True).dt.strftime('%Y-%m-%d')
 
+    df.attrs["pair"] = pair
     strat_ctx = strat.prepare_backtest(df, df_daily)
 
     df_records = df.to_dict('records')
@@ -3640,6 +3689,15 @@ def run_strategy_backtest(
                     entry_p = new_avg_entry
                     tp1_p = new_tp1
                     qty = new_qty
+
+            # EMA Cross Trend: trail SL with the previous closed 15m 200 EMA (+/- 10 ticks), only in the trade's favour
+            if active_trade.get("trail_ema200") and idx - 1 > active_trade["entry_idx"] and strat_ctx.get("ema200_15m"):
+                _side_t = 1 if pos_dir == "LONG" else -1
+                _new_sl = _strategies.ema_cross_trail_stop(pair, _side_t, strat_ctx["ema200_15m"][idx - 1])
+                _prev_close_t = float(df_records[idx - 1]["close"])
+                if _side_t * (_new_sl - sl_p) > 0 and _side_t * (_prev_close_t - _new_sl) > 0:
+                    sl_p = _new_sl
+                    active_trade["stop_loss"] = sl_p
 
             exit_triggered = False
             exit_price = None
@@ -3747,7 +3805,7 @@ def run_strategy_backtest(
                         if (pos_dir == "LONG" and s5_low <= sl_p) or (pos_dir == "SHORT" and s5_high >= sl_p):
                             exit_triggered = True
                             exit_price = sl_p
-                            exit_reason = f"Catastrophe Stop Loss{scale_tag}"
+                            exit_reason = (f"Trailing 200 EMA SL{scale_tag}" if active_trade.get("trail_ema200") else f"Catastrophe Stop Loss{scale_tag}")
                             break
                         if (pos_dir == "LONG" and s5_high >= tp1_p) or (pos_dir == "SHORT" and s5_low <= tp1_p):
                             active_trade["tp1_hit"] = True
@@ -3878,12 +3936,14 @@ def run_strategy_backtest(
                 last_exit_idx = idx
 
         # Daily Discipline Gate: Lock until 05:30 AM IST Box refresh (00:00 UTC)
-        if c_box_day in day_locked:
+        if apply_daily_loss_lock and c_box_day in day_locked:
             continue
 
         # If no active trade, ask the strategy whether this closed candle is an entry
         if not active_trade and (idx - last_exit_idx >= 1):
             entry_sig = strat.backtest_entry(idx, candle, strat_ctx, df_records)
+            if entry_sig and not _strategies.in_trade_window(int(candle["timestamp"])):
+                entry_sig = None
             if entry_sig:
                 trade_dir = entry_sig["direction"]
                 entry_p = entry_sig["entry"]
@@ -3907,6 +3967,7 @@ def run_strategy_backtest(
                     "entry_date": c_date,
                     "entry_box_day": c_box_day,
                     "entry_idx": idx,
+                    "trail_ema200": bool(entry_sig.get("trail_ema200")),
                     "entry_price": entry_p,
                     "entry2_sweep": entry2_p,
                     "entry2_filled": False,
@@ -4408,6 +4469,7 @@ def get_high_volatility_watchlist(top_n: int = 12) -> list[str]:
 
 
 _MARKET_REGIME_CACHE = _PERSIST.setdefault("market_regime_cache", {"ts": 0.0, "data": None})
+_REGIME_REFRESH_LOCK = _PERSIST.setdefault("market_regime_refresh_lock", _threading.Lock())
 
 
 def classify_universe_regime_from_stats(
@@ -4468,8 +4530,21 @@ def compute_market_regime(pairs: list[str] = None, force_refresh: bool = False) 
     """
     now = time.time()
     cached = _MARKET_REGIME_CACHE.get("data")
-    if not force_refresh and isinstance(cached, dict) and (now - float(_MARKET_REGIME_CACHE.get("ts", 0.0))) < 300.0:
-        return dict(cached)
+    if not force_refresh and isinstance(cached, dict):
+        age = now - float(_MARKET_REGIME_CACHE.get("ts", 0.0))
+        if age < 300.0:
+            return dict(cached)
+        # UI threads: serve the last regime (< 1h old) and refresh it in the background instead of blocking the
+        # page on 12 sequential daily-candle downloads. The 24/7 daemon thread still recomputes synchronously.
+        if age < 3600.0 and not _threading.current_thread().name.startswith("CryptoTradeAssistantDaemon"):
+            if _REGIME_REFRESH_LOCK.acquire(blocking=False):
+                def _bg_regime_refresh():
+                    try:
+                        compute_market_regime(pairs=pairs, force_refresh=True)
+                    finally:
+                        _REGIME_REFRESH_LOCK.release()
+                _threading.Thread(target=_bg_regime_refresh, daemon=True, name="MarketRegimeRefresh").start()
+            return dict(cached)
 
     pool = list(pairs or HIGH_VOL_FUTURES_UNIVERSE)
     now_ms = int(now * 1000)
@@ -4686,6 +4761,10 @@ _AUTOTRADE_CFG_MEM_CACHE = _PERSIST.setdefault("autotrade_cfg_cache", {"mtime": 
 # Keys that must survive a Streamlit Cloud restart (persisted per deployment to the Google Sheet)
 _DURABLE_AUTOTRADE_KEYS = (
     "enabled",
+    "daily_session_enabled",
+    "daily_target_pct",
+    "daily_loss_pct",
+    "session_risk_frac",
     "paper_autotrade_enabled",
     "email_alerts_enabled",
     "autotrade_strategy_mode",
@@ -5131,6 +5210,10 @@ def get_autotrade_config() -> dict:
         "fixed_risk_sizing_enabled": False,
         "fixed_risk_pct": DEFAULT_FIXED_RISK_PCT,
         "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
+        "daily_session_enabled": False,
+        "daily_target_pct": DEFAULT_DAILY_TARGET_PCT,
+        "daily_loss_pct": DEFAULT_DAILY_LOSS_PCT,
+        "session_risk_frac": DEFAULT_SESSION_RISK_FRAC,
         "wallet_balance_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else DEFAULT_WALLET_INR,
         "single_trade_margin_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else round(DEFAULT_WALLET_INR * _eff_alloc, 2),
         "user_custom_margin": False,
@@ -6379,6 +6462,20 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 l_tp1 = new_tp1
                                 save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
 
+                        try:
+                            import strategies as _strat_trail
+                            if str(lock.get("strategy_id") or "") in _strat_trail.TRAIL_EMA200_STRATEGIES:
+                                _trail_sl = round_asset_price(_strat_trail.live_ema200_trail_sl(l_pair, is_long), l_entry)
+                                _tr_improves = (_trail_sl > l_sl) if is_long else (l_sl <= 0 or _trail_sl < l_sl)
+                                _tr_valid = (_trail_sl < px * 0.999) if is_long else (_trail_sl > px * 1.001)
+                                if _trail_sl > 0 and _tr_improves and _tr_valid:
+                                    lock["stop_loss"] = _trail_sl
+                                    l_sl = _trail_sl
+                                    save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
+                                    if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                        update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=_trail_sl, pair=l_pair)
+                        except Exception as _tr_e:
+                            print(f"[EMA200 Trail Notice] {l_pair}: {_tr_e}")
                         hit_tp2 = (px >= l_tp2) if (is_long and l_tp2 > 0) else ((px <= l_tp2) if (not is_long and l_tp2 > 0) else False)
                         hit_sl = (px <= l_sl) if (is_long and l_sl > 0) else ((px >= l_sl) if (not is_long and l_sl > 0) else False)
 
@@ -6767,6 +6864,63 @@ def unlock_autotrade_daily_loss_stop(wallet: dict | None = None) -> dict:
     return ds
 
 
+# Daily Session mode (opt-in): risk-sized entries + daily profit target / loss limit on the Box trading day
+DEFAULT_DAILY_TARGET_PCT = 5.0
+DEFAULT_DAILY_LOSS_PCT = 2.5
+DEFAULT_SESSION_RISK_FRAC = 1.0  # 1.0 = one full SL uses the whole daily loss limit; 0.5 = two attempts
+SESSION_MAX_LEVERAGE = 5
+SESSION_ROUND_TRIP_FEE_PCT = (0.0002 + 0.0005) * 1.18  # maker entry + taker SL exit (incl. 18% GST)
+
+
+def _session_target_hit(session: dict, start: float, cur: float, label: str) -> tuple[bool, str]:
+    if not session.get("enabled") or session.get("target_pct", 0.0) <= 0 or start <= 0:
+        return False, ""
+    gain = cur - start
+    target = start * session["target_pct"] / 100.0
+    if gain >= target:
+        return True, (
+            f"Daily Session Target Hit ({label}): +₹{gain:,.2f} today (start ₹{start:,.2f}, target "
+            f"+{session['target_pct']:.1f}% = ₹{target:,.2f}). New trades paused until 05:30 AM IST Box refresh (00:00 UTC)."
+        )
+    return False, ""
+
+
+def get_daily_session_settings(cfg: dict | None = None) -> dict:
+    """Returns the Daily Session settings (enabled, target %, loss %, risk fraction) from the AutoTrade config."""
+    c = cfg if isinstance(cfg, dict) else get_autotrade_config()
+    return {
+        "enabled": bool(c.get("daily_session_enabled", False)),
+        "target_pct": max(0.0, float(c.get("daily_target_pct", DEFAULT_DAILY_TARGET_PCT) or 0.0)),
+        "loss_pct": max(0.1, float(c.get("daily_loss_pct", DEFAULT_DAILY_LOSS_PCT) or DEFAULT_DAILY_LOSS_PCT)),
+        "risk_frac": min(1.0, max(0.1, float(c.get("session_risk_frac", DEFAULT_SESSION_RISK_FRAC) or DEFAULT_SESSION_RISK_FRAC))),
+    }
+
+
+def compute_session_risk_margin_inr(
+    entry_px: float,
+    sl_px: float,
+    leverage: int,
+    day_start_inr: float,
+    day_loss_inr: float,
+    session: dict,
+) -> tuple[float, str]:
+    """Margin so that a full SL (+ round-trip fees) loses at most `risk_frac` x the remaining daily loss budget."""
+    if entry_px <= 0 or sl_px <= 0 or day_start_inr <= 0:
+        return 0.0, "Daily Session sizing: missing entry/SL/day-start wallet"
+    limit = day_start_inr * session["loss_pct"] / 100.0
+    remaining = limit - max(0.0, day_loss_inr)
+    risk_amt = min(limit * session["risk_frac"], remaining)
+    if risk_amt <= 0:
+        return 0.0, f"Daily Session: daily loss budget ₹{limit:,.2f} already used"
+    sl_pct = abs(entry_px - sl_px) / entry_px
+    notional = risk_amt / (sl_pct + SESSION_ROUND_TRIP_FEE_PCT)
+    margin = notional / max(1, int(leverage))
+    return round(margin, 2), (
+        f"Daily Session sizing: risk ₹{risk_amt:,.2f} ({session['risk_frac'] * 100:.0f}% of ₹{limit:,.2f} day limit) / "
+        f"SL {sl_pct * 100:.2f}% -> notional ₹{notional:,.0f} (margin ₹{margin:,.2f} @ {leverage}x)"
+    )
+
+
 def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, dict]:
     """
     Live & Staging-Paper 5% Daily Loss Stop (Box trading day 05:30 AM IST -> 05:30 AM IST / 00:00 UTC):
@@ -6781,6 +6935,9 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
     pct = float(getattr(_strategies, "DAILY_WALLET_LOSS_STOP_PCT", 5.0) or 5.0)
     today = get_box_trading_day_str()
     cfg = get_autotrade_config()
+    session = get_daily_session_settings(cfg)
+    if session["enabled"]:
+        pct = session["loss_pct"]
     is_stg_paper = (
         isinstance(wallet, dict) and bool(wallet.get("is_paper_wallet"))
     ) or (
@@ -6805,6 +6962,9 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
             "date": today, "day_start_inr": start, "current_inr": cur,
             "loss_inr": round(loss, 2), "limit_inr": round(limit, 2), "is_paper_wallet": True,
         }
+        _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Staging Paper")
+        if _tgt_hit:
+            return True, _tgt_msg, {**info, "daily_target_hit": True}
         if loss >= limit:
             if cfg.get("daily_loss_stop_hit") != today:
                 save_autotrade_config({"daily_loss_stop_hit": today})
@@ -6831,6 +6991,9 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
     loss = start - cur
     limit = start * pct / 100.0
     info = {"date": today, "day_start_inr": start, "current_inr": cur, "loss_inr": round(loss, 2), "limit_inr": round(limit, 2)}
+    _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Live")
+    if _tgt_hit:
+        return True, _tgt_msg, {**info, "daily_target_hit": True}
     if loss >= limit:
         if cfg.get("daily_loss_stop_hit") != today:
             save_autotrade_config({"daily_loss_stop_hit": today})
@@ -7047,7 +7210,9 @@ def execute_autotrade_two_entry_signal(
     auto_mode = _strat_mod.resolve_autotrade_mode(cfg.get("autotrade_strategy_mode"))
     sig_strat_id = str(sig.get("strategy_id") or "box_theory")
     allow_mode_override = bool(sig.get("manual_override", False))
-    _allowed_exec_strats = ("box_theory", "ema50_200", "ema9_vwap_15m") if allow_mode_override else ("box_theory", "ema50_200")
+    _allowed_exec_strats = (
+        ("box_theory", "ema50_200", "ema9_vwap_15m", "ema_cross_trend") if allow_mode_override else ("box_theory", "ema50_200", "ema_cross_trend")
+    )
     if sig_strat_id not in _allowed_exec_strats:
         return False, (
             f"AutoTrade Strategy Guard: AutoTrade only executes Box Theory Sweep or 15m 50/200 EMA Pullback; "
@@ -7067,6 +7232,10 @@ def execute_autotrade_two_entry_signal(
                 f"AutoTrade Mode Guard: Bear-Only 15m 50/200 EMA mode skips {norm_dir} EMA entries on {pair} "
                 f"(switch to Combo: Regime-Adaptive or Bull & Bear EMA to enable Bullish EMA Longs)."
             ), {"strategy_id": sig_strat_id, "mode": auto_mode, "direction": norm_dir}
+        if auto_mode in getattr(_strat_mod, "WEEKLY_MODES", ()):
+            _wk_ok, _wk_why = _strat_mod.weekly_mode_allows(auto_mode, sig_strat_id, pair, norm_dir)
+            if not _wk_ok:
+                return False, f"Weekly Trend Mode Guard: {_wk_why}; skipping {pair}.", {"strategy_id": sig_strat_id, "mode": auto_mode}
         if auto_mode == "box_plus_ema50_200_regime" and sig_strat_id == "ema50_200":
             # Daemon v33 Regime-Adaptive: Box Sweep active in all 3 regimes; 15m 50/200 EMA gated by regime
             reg_info = compute_market_regime()
@@ -7100,11 +7269,23 @@ def execute_autotrade_two_entry_signal(
         return False, (
             f"Daily Bias Guard: {pair} Daily Bias is {daily_bias}, blocking counter-trend {norm_dir} AutoTrade."
         ), {"daily_bias": daily_bias, "direction": norm_dir}
+    _sig_candle_ms = int(sig.get("candle_ts") or (time.time() // 900 * 900 - 900) * 1000)
+    if (not allow_mode_override) and not _strat_mod.in_trade_window(_sig_candle_ms):
+        return False, (
+            f"Trade Window Guard: signal candle is outside the AutoTrade entry window "
+            f"({_strat_mod.get_strategy_tuning().get('trade_window_utc')} UTC); skipping {pair}."
+        ), {"trade_window_utc": _strat_mod.get_strategy_tuning().get("trade_window_utc")}
+    if (not allow_mode_override) and _strat_mod.get_strategy_tuning().get("btc_1h_trend_gate"):
+        _btc_blocked, _btc_msg = check_btc_1h_ema_trend_gate(pair, norm_dir)
+        if _btc_blocked:
+            return False, _btc_msg, {"btc_1h_trend_gate": True, "direction": norm_dir}
 
     side = "BUY" if norm_dir == "LONG" else "SELL"
     opp_side = "SELL" if side == "BUY" else "BUY"
     live_tk_obj = fetch_live_ticker(pair)
     live_tk_px = float((live_tk_obj or {}).get("last_price", 0.0) or 0.0)
+    # EMA Cross Trend keeps its tighter 200 EMA stop (backtested min distance), other strategies keep 0.35%
+    _min_sl_gap = (float(getattr(_strat_mod, "EMA_CROSS_MIN_SL_PCT", 0.15)) / 100.0) if sig_strat_id == "ema_cross_trend" else 0.0035
     raw_sig_sl = float(sig.get("stop_loss") or 0.0)
     # Pre-Normalization SL Price-Drift Guard (< 0.35% buffer):
     # Never let `normalize_two_entry_runner_levels` silently widen SL when live market price has already
@@ -7112,7 +7293,7 @@ def execute_autotrade_two_entry_signal(
     if raw_sig_sl > 0 and live_tk_px > 0:
         _pre_bad_side = (live_tk_px <= raw_sig_sl) if norm_dir == "LONG" else (live_tk_px >= raw_sig_sl)
         _pre_gap_pct = abs(raw_sig_sl - live_tk_px) / live_tk_px
-        if _pre_bad_side or _pre_gap_pct < 0.0035:
+        if _pre_bad_side or _pre_gap_pct < _min_sl_gap:
             return False, (
                 f"Price Drift Guard: Live price ${live_tk_px} has drifted within {_pre_gap_pct * 100.0:.2f}% of "
                 f"(or beyond) Signal Stop Loss ${raw_sig_sl} (< 0.35% minimum buffer). Aborting {pair} to prevent instant stop-out."
@@ -7129,7 +7310,7 @@ def execute_autotrade_two_entry_signal(
         tp2_px=float(sig["tp2"]),
         sl_px=float(sig["stop_loss"]),
         live_px=live_tk_px if live_tk_px > 0 else float(sig["entry"]),
-        levels=sig.get("levels") if sig_strat_id == "box_theory" else None,
+        levels=sig.get("levels") if (sig_strat_id == "box_theory" and not sig.get("sweep_candle_sl")) else None,
     )
     entry1_px = norm["entry"]
     entry2_px = 0.0
@@ -7164,7 +7345,7 @@ def execute_autotrade_two_entry_signal(
     if sl_px > 0 and entry1_px > 0:
         _sl_bad_side = (entry1_px <= sl_px) if norm_dir == "LONG" else (entry1_px >= sl_px)
         _sl_gap_pct = abs(sl_px - entry1_px) / entry1_px
-        if _sl_bad_side or _sl_gap_pct < 0.0035:
+        if _sl_bad_side or _sl_gap_pct < _min_sl_gap:
             return False, (
                 f"Price Drift Guard: Live Maker Limit ${entry1_px} is within {_sl_gap_pct * 100.0:.2f}% of Stop Loss ${sl_px} "
                 f"(< 0.35% minimum buffer). Aborting {pair} to prevent instant stop-out."
@@ -7172,6 +7353,21 @@ def execute_autotrade_two_entry_signal(
 
     # Daemon v33 Sizing: 100% Single-Slot Maker Limit margin (full 1/3 wallet or Sidebar margin;
     # Arm E 1.5% risk shrink and Box R:R>=0.75 filter reverted to v33).
+    _session = get_daily_session_settings(cfg)
+    if _session["enabled"] and not bool(sig.get("manual_override")):
+        lev = min(lev, SESSION_MAX_LEVERAGE)
+        _sess_m, _sess_note = compute_session_risk_margin_inr(
+            entry1_px, sl_px, lev,
+            float((_stop_info or {}).get("day_start_inr") or (_wallet_now or {}).get("total_inr") or 0.0),
+            float((_stop_info or {}).get("loss_inr") or 0.0),
+            _session,
+        )
+        margin_inr = min(margin_inr, _sess_m)
+        if (margin_inr * lev) < 2448.0:
+            return False, (
+                f"{_sess_note}. Risk-sized notional ₹{margin_inr * lev:,.2f} is below CoinDCX's ₹2,448 minimum; skipping {pair}."
+            ), {"daily_session": _session}
+        _cap_note = f"{_cap_note} | {_sess_note}" if _cap_note else _sess_note
     tranche_margin_inr = (margin_inr * 0.5) if has_second_entry else margin_inr
     tranche_notional_usd = (tranche_margin_inr * lev) / u_inr
     qty1 = format_order_quantity(pair, tranche_notional_usd / entry1_px) if entry1_px > 0 else 0.0
@@ -7373,6 +7569,9 @@ def run_portfolio_single_slot_backtest(
     min_box_tp1_rr: float = 0.0,
     enforce_btc_1h_trend_gate: bool = False,
     enforce_4h_ema_zone_lock: bool = False,
+    strategy_tuning: dict | None = None,
+    session_target_pct: float = 0.0,
+    session_risk_frac: float = 0.0,
 ) -> dict:
     """
     Simulates the exact Daemon v33 Main Live Portfolio Engine across the High-Volatility Futures Universe:
@@ -7381,6 +7580,21 @@ def run_portfolio_single_slot_backtest(
       - Enforces 05:30 AM IST Daily 5% Loss Stop & <90% Free-Margin Anti-Crumb Guard.
     """
     import strategies as _strategies
+    if strategy_tuning is not None:
+        with _strategies.strategy_tuning_override(strategy_tuning):
+            return run_portfolio_single_slot_backtest(
+                pairs=pairs, duration_days=duration_days, margin_inr=margin_inr, leverage=leverage, usd_inr=usd_inr,
+                strategy_id=strategy_id, wallet_inr=wallet_inr, exit_mode=exit_mode,
+                max_concurrent_trades=max_concurrent_trades, daily_loss_stop_pct=daily_loss_stop_pct,
+                enforce_free_margin_guard=enforce_free_margin_guard, use_fixed_risk_sizing=use_fixed_risk_sizing,
+                fixed_risk_pct=fixed_risk_pct, enforce_btc_impulse_veto=enforce_btc_impulse_veto,
+                enforce_same_dir_guard=enforce_same_dir_guard, enforce_rollover_blackout=enforce_rollover_blackout,
+                enforce_box_time_stop=enforce_box_time_stop, min_box_tp1_rr=min_box_tp1_rr,
+                enforce_btc_1h_trend_gate=enforce_btc_1h_trend_gate, enforce_4h_ema_zone_lock=enforce_4h_ema_zone_lock,
+                session_target_pct=session_target_pct, session_risk_frac=session_risk_frac,
+            )
+    # Same opt-in BTC 1H trend gate as the live daemon (strategy_tuning["btc_1h_trend_gate"])
+    enforce_btc_1h_trend_gate = bool(enforce_btc_1h_trend_gate or _strategies.get_strategy_tuning().get("btc_1h_trend_gate"))
     eff_wallet_inr = float(wallet_inr) if (wallet_inr and wallet_inr > 0) else (margin_inr / TRADE_ALLOCATION_FRACTION)
     dl_stop_pct = (
         float(_strategies.DAILY_WALLET_LOSS_STOP_PCT)
@@ -7400,6 +7614,9 @@ def run_portfolio_single_slot_backtest(
             margin_inr=margin_inr, leverage=leverage, usd_inr=usd_inr,
             strategy_id=strategy_id, wallet_inr=eff_wallet_inr, exit_mode=exit_mode,
             box_time_stop_bars=ts_bars,
+            # The portfolio enforces the wallet-level daily loss stop itself (like the live daemon), so the
+            # per-coin simulation must not drop candidates with its own fixed-wallet daily lock.
+            apply_daily_loss_lock=False,
         )
         st_tot = int(res.get("total_trades", 0) or 0)
         st_wins = int(res.get("win_count", 0) or 0)
@@ -7449,6 +7666,8 @@ def run_portfolio_single_slot_backtest(
         "blocked_by_rollover_blackout": 0,
         "blocked_by_min_rr": 0,
         "blocked_by_risk_floor": 0,
+        "blocked_by_daily_target": 0,
+        "days_daily_target_hit": 0,
         "time_stop_exits": 0,
         "use_fixed_risk_sizing": bool(use_fixed_risk_sizing),
         "fixed_risk_pct": float(fixed_risk_pct),
@@ -7476,6 +7695,10 @@ def run_portfolio_single_slot_backtest(
     day_pnl = {}
     day_start_wallet: dict[str, float] = {}
     locked_days = set()
+    target_days: set = set()
+    blocked_target = 0
+    sess_target = max(0.0, float(session_target_pct or 0.0))
+    sess_risk = min(1.0, max(0.0, float(session_risk_frac or 0.0)))
 
     current_wallet_inr = float(eff_wallet_inr)
     peak_wallet_inr = float(eff_wallet_inr)
@@ -7562,6 +7785,8 @@ def run_portfolio_single_slot_backtest(
             day_pnl[t_ext_day] = day_pnl.get(t_ext_day, 0.0) + pnl_v
             if t_ent_day != t_ext_day:
                 day_pnl[t_ent_day] = day_pnl.get(t_ent_day, 0.0) + pnl_v
+            if sess_target > 0 and day_pnl.get(t_ext_day, 0.0) >= day_start_wallet[t_ext_day] * (sess_target / 100.0):
+                target_days.add(t_ext_day)
             if dl_stop_pct > 0:
                 lim_ext = day_start_wallet[t_ext_day] * (dl_stop_pct / 100.0)
                 lim_ent = day_start_wallet[t_ent_day] * (dl_stop_pct / 100.0)
@@ -7587,6 +7812,9 @@ def run_portfolio_single_slot_backtest(
             day_start_wallet[day_str] = max(1.0, current_wallet_inr)
         if day_str in locked_days:
             blocked_sl += 1
+            continue
+        if day_str in target_days:
+            blocked_target += 1
             continue
         # Only 1 active trade per coin at a time, and at most `max_slots` (3) concurrent trades across the wallet
         if any(t.get("pair") == tr["pair"] for t in active_open_trades):
@@ -7669,13 +7897,32 @@ def run_portfolio_single_slot_backtest(
                 continue
             eff_trade_margin = _rm
 
-        # Main-Parity <90% Free-Margin Anti-Crumb Guard against running wallet equity
-        if enforce_free_margin_guard and eff_trade_margin >= 2500.0:
-            locked_m = sum(float(t.get("_bt_margin_inr", margin_inr) or margin_inr) for t in active_open_trades)
-            avail_m = max(0.0, current_wallet_inr - locked_m)
-            if (avail_m * 0.98) < (eff_trade_margin * 0.90):
-                blocked_margin += 1
+        # Daily Session risk sizing (same formula as live compute_session_risk_margin_inr)
+        if sess_risk > 0 and dl_stop_pct > 0 and ent_px_bt > 0 and init_sl_bt > 0:
+            _sess_m, _ = compute_session_risk_margin_inr(
+                ent_px_bt, init_sl_bt, leverage, day_start_wallet[day_str],
+                max(0.0, -day_pnl.get(day_str, 0.0)),
+                {"loss_pct": dl_stop_pct, "risk_frac": sess_risk},
+            )
+            if _sess_m <= 0:
+                blocked_sl += 1
                 continue
+            eff_trade_margin = min(eff_trade_margin, _sess_m)
+
+        # Main-Parity <90% Free-Margin Anti-Crumb Guard against running wallet equity. Like the daemon
+        # (execute_autotrade_two_entry_signal + compute_wallet_capped_margin), the target slot is capped to what the
+        # running wallet can fund, so a drawdown shrinks the trade size instead of blocking every later trade.
+        locked_m = sum(float(t.get("_bt_margin_inr", margin_inr) or margin_inr) for t in active_open_trades)
+        avail_m = max(0.0, current_wallet_inr - locked_m)
+        per_slot_m = current_wallet_inr / max(1, max_slots) if current_wallet_inr > 0 else eff_trade_margin
+        target_slot_m = min(eff_trade_margin, per_slot_m)
+        if enforce_free_margin_guard and target_slot_m >= 2500.0 and (avail_m * 0.98) < (target_slot_m * 0.90):
+            blocked_margin += 1
+            continue
+        eff_trade_margin = round(max(0.0, min(target_slot_m, avail_m * 0.98)), 2)
+        if (eff_trade_margin * leverage) < 2448.0:
+            blocked_margin += 1
+            continue
         if is_ema_tr:
             open_ema_bt = sum(1 for t in active_open_trades if "50/200 EMA" in str(t.get("strategy", "")))
             if open_ema_bt >= MAX_EMA_CONCURRENT_TRADES:
@@ -7732,6 +7979,8 @@ def run_portfolio_single_slot_backtest(
         "blocked_by_ema_cap": blocked_ema,
         "blocked_by_free_margin": blocked_margin,
         "blocked_by_4h_zone_lock": blocked_zone,
+        "blocked_by_daily_target": blocked_target,
+        "days_daily_target_hit": len(target_days),
         "blocked_by_btc_impulse": blocked_btc,
         "blocked_by_btc_1h_trend": blocked_btc_1h_trend,
         "blocked_by_same_dir": blocked_same_dir,

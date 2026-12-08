@@ -16,7 +16,9 @@ Interface
 """
 from __future__ import annotations
 
+import contextvars
 import time
+from contextlib import contextmanager
 from datetime import datetime
 
 import numpy as np
@@ -171,6 +173,129 @@ MAX_SL_ROE_PCT = 5.0                # Legacy constant (not enforced): Box catast
 DAILY_WALLET_LOSS_STOP_PCT = 5.0    # STOP trading for the day if 5% of total futures wallet is lost including fees
 MAX_TRADES_PER_DAY = 999            # Legacy trade-count cap removed per discipline update
 DAILY_WIN_ROE_LOCK_PCT = 9999.0     # Legacy daily win-lock removed per discipline update
+
+
+# ----------------------------------------------------------------------------------------------
+# Opt-in Strategy Tuning Filters (all OFF by default = unchanged Daemon behaviour)
+#   Live: read from autotrade_config.json["strategy_tuning"]; Backtest: passed explicitly via
+#   strategy_tuning_override() so a backtest never changes (or depends on) the live daemon's settings.
+# ----------------------------------------------------------------------------------------------
+STRATEGY_TUNING_DEFAULTS: dict = {
+    "box_max_sweep_atr15": 0.0,             # >0: skip Box sweeps deeper than X x 15m ATR14 beyond the swept level
+    "box_disable_daily_ema50_touch": False,  # True: drop Daily 50 EMA touch entries (often mid-box)
+    "box_sweep_candle_sl": False,            # True: SL just beyond the sweep candles' extreme instead of beyond SH/SL
+    "box_min_tp1_r": 0.0,                    # >0: skip Box setups whose TP1 distance < X x SL distance
+    "btc_1h_trend_gate": False,              # True: block trades against BTC 1H close/EMA50/EMA200 trend
+    "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
+    "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
+    "trade_window_utc": "",                  # "" = 24h; "0-7" = only enter when the 15m signal candle opens 00:00-06:59 UTC
+}
+TRADE_WINDOW_CHOICES: dict = {
+    "": "24h (no window)",
+    "0-7": "00-07 UTC (05:30-12:30 IST, Asia) - best on both years",
+    "0-9": "00-09 UTC (05:30-14:30 IST, Asia + early EU)",
+    "0-5": "00-05 UTC (05:30-10:30 IST)",
+    "22-7": "22-07 UTC (03:30-12:30 IST)",
+}
+STRATEGY_TUNING_LABELS: dict = {
+    "box_max_sweep_atr15": "Box: max sweep depth (x 15m ATR14, 0 = off)",
+    "box_disable_daily_ema50_touch": "Box: disable Daily 50 EMA touch entries",
+    "box_sweep_candle_sl": "Box: SL beyond sweep candle (not SH/SL)",
+    "box_min_tp1_r": "Box: min TP1 reward:risk (0 = off)",
+    "btc_1h_trend_gate": "BTC 1H EMA50/200 trend gate",
+    "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
+    "ema9_vwap_anchor": "21 EMA + VWAP anchor",
+    "trade_window_utc": "AutoTrade entry window (UTC)",
+}
+_TUNING_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("strategy_tuning_override", default=None)
+
+
+def _clean_tuning(raw: dict | None) -> dict:
+    out = {}
+    for k, v in (raw or {}).items():
+        if k not in STRATEGY_TUNING_DEFAULTS:
+            continue
+        dv = STRATEGY_TUNING_DEFAULTS[k]
+        try:
+            if isinstance(dv, bool):
+                out[k] = bool(v)
+            elif isinstance(dv, float):
+                out[k] = max(0.0, float(v))
+            elif k == "trade_window_utc":
+                out[k] = str(v or "").strip() if str(v or "").strip() in TRADE_WINDOW_CHOICES else ""
+            else:
+                out[k] = "D" if str(v).strip().upper().startswith("D") else "W"
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def get_strategy_tuning() -> dict:
+    """Effective tuning: backtest override if active, else the live AutoTrade config, else defaults (all off)."""
+    tuning = dict(STRATEGY_TUNING_DEFAULTS)
+    ov = _TUNING_OVERRIDE.get()
+    if ov is not None:
+        tuning.update(_clean_tuning(ov))
+        return tuning
+    try:
+        tuning.update(_clean_tuning((eng.get_autotrade_config() or {}).get("strategy_tuning")))
+    except Exception:
+        pass
+    return tuning
+
+
+@contextmanager
+def strategy_tuning_override(tuning: dict | None):
+    """Applies `tuning` for the current thread/context only (the live daemon thread is never affected)."""
+    token = _TUNING_OVERRIDE.set(dict(tuning or {}))
+    try:
+        yield
+    finally:
+        _TUNING_OVERRIDE.reset(token)
+
+
+def in_trade_window(candle_open_ms: int, window: str | None = None) -> bool:
+    """True when the 15m signal candle (open time, UTC) falls inside the opt-in AutoTrade entry window."""
+    w = (get_strategy_tuning().get("trade_window_utc") if window is None else window) or ""
+    if not w:
+        return True
+    try:
+        lo, hi = (int(x) for x in w.split("-"))
+    except ValueError:
+        return True
+    h = int((int(candle_open_ms) // 3600000) % 24)
+    return (lo <= h < hi) if lo < hi else (h >= lo or h < hi)
+
+
+def _apply_box_tuning(
+    direction: str,
+    entry: float,
+    plan: dict | None,
+    sweep_extreme: float,
+    swept_level: float,
+    atr15: float,
+    tuning: dict,
+) -> dict | None:
+    """Applies opt-in Box filters to a confirmed setup plan (shared by live evaluate_signal & backtest_entry)."""
+    if not plan:
+        return None
+    is_long = str(direction).upper() in ("LONG", "BUY")
+    max_depth_mult = float(tuning.get("box_max_sweep_atr15") or 0.0)
+    if max_depth_mult > 0 and atr15 > 0 and swept_level > 0 and sweep_extreme > 0:
+        depth = (swept_level - sweep_extreme) if is_long else (sweep_extreme - swept_level)
+        if depth > max_depth_mult * atr15:
+            return None
+    out = dict(plan)
+    if tuning.get("box_sweep_candle_sl") and sweep_extreme > 0:
+        out["stop"] = min(sweep_extreme * 0.999, entry * 0.996) if is_long else max(sweep_extreme * 1.001, entry * 1.004)
+        out["sweep_candle_sl"] = True
+    min_r = float(tuning.get("box_min_tp1_r") or 0.0)
+    if min_r > 0:
+        sl_d = abs(float(out["stop"]) - entry)
+        tp1_d = abs(float(out["tp1"]) - entry)
+        if sl_d <= 0 or tp1_d < min_r * sl_d:
+            return None
+    return out
 
 
 def _nearest_box_tp1(
@@ -453,6 +578,8 @@ class Strategy:
         if d is not None:
             d.setdefault("strategy_id", self.id)
             d.setdefault("strategy_name", self.name)
+            if self.id in ("box_theory", "ema50_200") and d.get("signal") in ("LONG", "SHORT") and d.get("pair") and "quality_grade" not in d:
+                _attach_signal_quality(self.id, d)
         return d
 
 
@@ -613,6 +740,65 @@ def get_live_shifted_box_state(pair: str, levels: dict | None = None) -> dict:
         return {"upper_box_broken": False, "lower_box_broken": False, "reconfig": None}
 
 
+def _detect_box_flip_entry(
+    reconfig: dict | None,
+    c_open: float,
+    c_high: float,
+    c_low: float,
+    c_close: float,
+    p_high: float,
+    p_low: float,
+    p_close: float,
+    ema50_15m: float,
+    ref_px: float,
+    leverage: int = DEFAULT_LEVERAGE,
+) -> dict | None:
+    """Box break continuation: retest of the flipped polarity zone (shared by live evaluate_signal & backtest).
+      - SHIFTED_UP:   old RH/SH -> new support [New SL, New RL]; 15m bullish bounce -> LONG to shifted RH.
+      - SHIFTED_DOWN: old RL/SL -> new resistance [New RH, New SH]; 15m bearish rejection -> SHORT to shifted RL.
+    """
+    if not isinstance(reconfig, dict):
+        return None
+    st_ = reconfig.get("state")
+    r_rl, r_sl, r_mid = float(reconfig["RL"]), float(reconfig["SL"]), float(reconfig["MID"])
+    r_rh, r_sh = float(reconfig["RH"]), float(reconfig["SH"])
+    if st_ == "SHIFTED_UP":
+        touched = (p_low <= r_rl * 1.003 or c_low <= r_rl * 1.003) and min(p_low, c_low) >= r_sl * 0.992
+        held = (c_close > r_rl * 0.999) and (c_close > c_open) and (c_close > p_close)
+        if not (touched and held):
+            return None
+        entry = eng.round_asset_price(c_close, ref_px)
+        scale_in_lvl = min(r_sl, p_low, c_low, entry * 0.992)
+        struct_tp1, tp1_ref = _nearest_box_tp1("LONG", entry, r_mid, ema50_15m, r_rh)
+        struct_tp2 = r_rh if entry < r_rh * 0.988 else r_sh
+        plan = build_two_entry_runner_plan("LONG", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref)
+        if not plan:
+            return None
+        stop, tp1, tp2 = (eng.round_asset_price(plan[k], ref_px) for k in ("stop", "tp1", "tp2"))
+        if not (stop < entry < tp1 <= tp2):
+            return None
+        return {"direction": "LONG", "entry": entry, "stop": stop, "tp1": tp1, "tp2": tp2,
+                "tp1_label": plan["tp1_label"], "tp2_label": plan["tp2_label"], "r_rl": r_rl, "r_sl": r_sl}
+    if st_ == "SHIFTED_DOWN":
+        touched = (p_high >= r_rh * 0.997 or c_high >= r_rh * 0.997) and max(p_high, c_high) <= r_sh * 1.008
+        held = (c_close < r_rh * 1.001) and (c_close < c_open) and (c_close < p_close)
+        if not (touched and held):
+            return None
+        entry = eng.round_asset_price(c_close, ref_px)
+        scale_in_lvl = max(r_sh, p_high, c_high, entry * 1.008)
+        struct_tp1, tp1_ref = _nearest_box_tp1("SHORT", entry, r_mid, ema50_15m, r_rl)
+        struct_tp2 = r_rl if entry > r_rl * 1.012 else r_sl
+        plan = build_two_entry_runner_plan("SHORT", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref)
+        if not plan:
+            return None
+        stop, tp1, tp2 = (eng.round_asset_price(plan[k], ref_px) for k in ("stop", "tp1", "tp2"))
+        if not (stop > entry > tp1 >= tp2 > 0):
+            return None
+        return {"direction": "SHORT", "entry": entry, "stop": stop, "tp1": tp1, "tp2": tp2,
+                "tp1_label": plan["tp1_label"], "tp2_label": plan["tp2_label"], "r_rh": r_rh, "r_sh": r_sh}
+    return None
+
+
 class BoxTheorySweep(Strategy):
     id = "box_theory"
     name = "Box Theory Sweep"
@@ -676,6 +862,8 @@ class BoxTheorySweep(Strategy):
         prev_c15_low = float(prev_c15["low"])
         prev_c15_close = float(prev_c15["close"])
         ema50_15m = float(c15.get("EMA50", mid))
+        atr15 = float(c15.get("ATR14", 0.0) or 0.0)
+        tuning = get_strategy_tuning()
 
         candle_time = datetime.fromtimestamp(c15["timestamp"] / 1000, tz=IST).strftime("%H:%M IST")
         near_tp1, near_tp1_lbl = _nearest_box_tp1(
@@ -731,6 +919,9 @@ class BoxTheorySweep(Strategy):
             plan = build_two_entry_runner_plan(
                 "SHORT", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
             )
+            plan = _apply_box_tuning(
+                "SHORT", entry, plan, max(prev_c15_high, c15_high), sh if rejected_sh_15m else rh, atr15, tuning
+            )
             if plan:
                 stop = eng.round_asset_price(plan["stop"], rh)
                 tp1 = eng.round_asset_price(plan["tp1"], rh)
@@ -745,12 +936,12 @@ class BoxTheorySweep(Strategy):
                     "trigger_reason": reason,
                     "setup": f"SELL (Short): {lvl_tag} Sweep + 15m Rejection ({session['name']})",
                     "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                    "candle_ts": int(c15["timestamp"]),
+                    "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
                 })
                 out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                 return self._stamp(out)
 
-        if trend_bias == "BEARISH":
+        if trend_bias == "BEARISH" and not tuning.get("box_disable_daily_ema50_touch"):
             touched_daily_ema50 = (
                 (daily_close < daily_ema50)
                 and (
@@ -772,6 +963,7 @@ class BoxTheorySweep(Strategy):
                 plan = build_two_entry_runner_plan(
                     "SHORT", entry, sweep_high, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
                 )
+                plan = _apply_box_tuning("SHORT", entry, plan, max(prev_c15_high, c15_high), daily_ema50, atr15, tuning)
                 if plan:
                     stop = eng.round_asset_price(plan["stop"], rh)
                     tp1 = eng.round_asset_price(plan["tp1"], rh)
@@ -786,7 +978,7 @@ class BoxTheorySweep(Strategy):
                             "trigger_reason": reason,
                             "setup": f"SELL (Short): Daily 50 EMA Touch + 15m Rejection ({session['name']})",
                             "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                            "candle_ts": int(c15["timestamp"]),
+                            "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
                         })
                         out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                         return self._stamp(out)
@@ -811,6 +1003,9 @@ class BoxTheorySweep(Strategy):
             plan = build_two_entry_runner_plan(
                 "LONG", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
             )
+            plan = _apply_box_tuning(
+                "LONG", entry, plan, min(prev_c15_low, c15_low), sl if rejected_sl_15m else rl, atr15, tuning
+            )
             if plan:
                 stop = eng.round_asset_price(plan["stop"], rl)
                 tp1 = eng.round_asset_price(plan["tp1"], rl)
@@ -825,12 +1020,12 @@ class BoxTheorySweep(Strategy):
                     "trigger_reason": reason,
                     "setup": f"BUY (Long): {lvl_tag} Sweep + 15m Rejection ({session['name']})",
                     "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                    "candle_ts": int(c15["timestamp"]),
+                    "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
                 })
                 out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                 return self._stamp(out)
 
-        if trend_bias == "BULLISH":
+        if trend_bias == "BULLISH" and not tuning.get("box_disable_daily_ema50_touch"):
             touched_daily_ema50 = (
                 (daily_close > daily_ema50)
                 and (
@@ -852,6 +1047,7 @@ class BoxTheorySweep(Strategy):
                 plan = build_two_entry_runner_plan(
                     "LONG", entry, sweep_low, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
                 )
+                plan = _apply_box_tuning("LONG", entry, plan, min(prev_c15_low, c15_low), daily_ema50, atr15, tuning)
                 if plan:
                     stop = eng.round_asset_price(plan["stop"], rl)
                     tp1 = eng.round_asset_price(plan["tp1"], rl)
@@ -866,7 +1062,7 @@ class BoxTheorySweep(Strategy):
                             "trigger_reason": reason,
                             "setup": f"BUY (Long): Daily 50 EMA Touch + 15m Rejection ({session['name']})",
                             "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                            "candle_ts": int(c15["timestamp"]),
+                            "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
                         })
                         out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                         return self._stamp(out)
@@ -880,83 +1076,37 @@ class BoxTheorySweep(Strategy):
         #      - SHIFTED_DOWN: Old RL/SL becomes New Sell Resistance [New RH, New SH] -> TP1 New MID/EMA50, TP2 New RL
         # ------------------------------------------------------------------
         reconfig = brk_state.get("reconfig")
-        if allow_box_flip and isinstance(reconfig, dict):
-            rc_state = reconfig.get("state")
-            r_rl = float(reconfig["RL"])
-            r_sl = float(reconfig["SL"])
-            r_mid = float(reconfig["MID"])
-            r_rh = float(reconfig["RH"])
-            r_sh = float(reconfig["SH"])
-            if rc_state == "SHIFTED_UP":
-                touched_flip_sup = (
-                    (prev_c15_low <= r_rl * 1.003 or c15_low <= r_rl * 1.003)
-                    and min(prev_c15_low, c15_low) >= r_sl * 0.992
+        flip = _detect_box_flip_entry(
+            reconfig, c15_open, c15_high, c15_low, c15_close, prev_c15_high, prev_c15_low, prev_c15_close,
+            ema50_15m, rh if (isinstance(reconfig, dict) and reconfig.get("state") == "SHIFTED_UP") else rl, leverage,
+        ) if allow_box_flip else None
+        if flip:
+            entry, stop, tp1, tp2 = flip["entry"], flip["stop"], flip["tp1"], flip["tp2"]
+            if flip["direction"] == "LONG":
+                reason = (
+                    f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Resistance flipped to Support "
+                    f"(New RL ${flip['r_rl']:,.4f} / SL ${flip['r_sl']:,.4f}) + 15m bullish bounce "
+                    f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {flip['tp1_label']} & Shifted RH ${tp2:,.4f} • No AutoTrade)"
                 )
-                held_flip_sup = (c15_close > r_rl * 0.999) and has_bull_confirm_15m
-                if touched_flip_sup and held_flip_sup:
-                    entry = eng.round_asset_price(c15_close, rh)
-                    scale_in_lvl = min(r_sl, prev_c15_low, c15_low, entry * 0.992)
-                    struct_tp1, tp1_ref = _nearest_box_tp1("LONG", entry, r_mid, ema50_15m, r_rh)
-                    struct_tp2 = r_rh if entry < r_rh * 0.988 else r_sh
-                    plan = build_two_entry_runner_plan(
-                        "LONG", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
-                    )
-                    if plan:
-                        stop = eng.round_asset_price(plan["stop"], rh)
-                        tp1 = eng.round_asset_price(plan["tp1"], rh)
-                        tp2 = eng.round_asset_price(plan["tp2"], rh)
-                        if stop < entry < tp1 <= tp2:
-                            reason = (
-                                f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Resistance flipped to Support "
-                                f"(New RL ${r_rl:,.4f} / SL ${r_sl:,.4f}) + 15m bullish bounce "
-                                f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {plan['tp1_label']} & Shifted RH ${tp2:,.4f} • No AutoTrade)"
-                            )
-                            out.update({
-                                "signal": "LONG", "signal_kind": "BOX_FLIP",
-                                "is_box_flip": True, "manual_only": True,
-                                "trigger_zone": f"Shifted Buy Zone (New RL ${r_rl:,.4f} / SL ${r_sl:,.4f})",
-                                "trigger_reason": reason,
-                                "setup": f"BUY (Long — Shifted Box Flip): Old RH→New RL Bounce ({session['name']})",
-                                "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                                "candle_ts": int(c15["timestamp"]),
-                            })
-                            out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-                            return self._stamp(out)
-            elif rc_state == "SHIFTED_DOWN":
-                touched_flip_res = (
-                    (prev_c15_high >= r_rh * 0.997 or c15_high >= r_rh * 0.997)
-                    and max(prev_c15_high, c15_high) <= r_sh * 1.008
+                zone = f"Shifted Buy Zone (New RL ${flip['r_rl']:,.4f} / SL ${flip['r_sl']:,.4f})"
+                setup = f"BUY (Long — Shifted Box Flip): Old RH→New RL Bounce ({session['name']})"
+            else:
+                reason = (
+                    f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Support flipped to Resistance "
+                    f"(New RH ${flip['r_rh']:,.4f} / SH ${flip['r_sh']:,.4f}) + 15m bearish rejection "
+                    f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {flip['tp1_label']} & Shifted RL ${tp2:,.4f} • No AutoTrade)"
                 )
-                held_flip_res = (c15_close < r_rh * 1.001) and has_bear_confirm_15m
-                if touched_flip_res and held_flip_res:
-                    entry = eng.round_asset_price(c15_close, rl)
-                    scale_in_lvl = max(r_sh, prev_c15_high, c15_high, entry * 1.008)
-                    struct_tp1, tp1_ref = _nearest_box_tp1("SHORT", entry, r_mid, ema50_15m, r_rl)
-                    struct_tp2 = r_rl if entry > r_rl * 1.012 else r_sl
-                    plan = build_two_entry_runner_plan(
-                        "SHORT", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
-                    )
-                    if plan:
-                        stop = eng.round_asset_price(plan["stop"], rl)
-                        tp1 = eng.round_asset_price(plan["tp1"], rl)
-                        tp2 = eng.round_asset_price(plan["tp2"], rl)
-                        if stop > entry > tp1 >= tp2 > 0:
-                            reason = (
-                                f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Support flipped to Resistance "
-                                f"(New RH ${r_rh:,.4f} / SH ${r_sh:,.4f}) + 15m bearish rejection "
-                                f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {plan['tp1_label']} & Shifted RL ${tp2:,.4f} • No AutoTrade)"
-                            )
-                            out.update({
-                                "signal": "SHORT", "signal_kind": "BOX_FLIP",
-                                "is_box_flip": True, "manual_only": True,
-                                "trigger_zone": f"Shifted Sell Zone (New RH ${r_rh:,.4f} / SH ${r_sh:,.4f})",
-                                "trigger_reason": reason,
-                                "setup": f"SELL (Short — Shifted Box Flip): Old RL→New RH Rejection ({session['name']})",
-                                "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                                "candle_ts": int(c15["timestamp"]),
-                            })
-                            out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-                            return self._stamp(out)
+                zone = f"Shifted Sell Zone (New RH ${flip['r_rh']:,.4f} / SH ${flip['r_sh']:,.4f})"
+                setup = f"SELL (Short — Shifted Box Flip): Old RL→New RH Rejection ({session['name']})"
+            out.update({
+                "signal": flip["direction"], "signal_kind": "BOX_FLIP",
+                "is_box_flip": True, "manual_only": True,
+                "trigger_zone": zone, "trigger_reason": reason, "setup": setup,
+                "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
+                "candle_ts": int(c15["timestamp"]),
+            })
+            out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+            return self._stamp(out)
 
         if isinstance(reconfig, dict):
             if reconfig.get("state") == "SHIFTED_UP":
@@ -1131,7 +1281,8 @@ class BoxTheorySweep(Strategy):
                 "EMA50": eng.round_asset_price(ema50, rh), "EMA200": eng.round_asset_price(ema200, rh),
                 "ATR": atr_val, "bias": bias
             }
-        return {"boxes": daily_boxes, "ema50_15m": ema50_15m_list, "ema9_15m": ema9_15m_list}
+        atr14_15m_list = _compute_warmed_15m_ribbon_and_atr(df)[2] if {"high", "low"}.issubset(df.columns) else []
+        return {"boxes": daily_boxes, "ema50_15m": ema50_15m_list, "ema9_15m": ema9_15m_list, "atr14_15m": atr14_15m_list}
 
     def backtest_has_context(self, candle, ctx):
         return bool(ctx["boxes"].get(candle["date_str"]))
@@ -1146,6 +1297,8 @@ class BoxTheorySweep(Strategy):
         sh, sl = box["SH"], box["SL"]
         daily_ema50 = box["EMA50"]
         ema50_15m = float(ctx["ema50_15m"][idx]) if idx < len(ctx.get("ema50_15m", [])) else mid
+        atr15 = float(ctx["atr14_15m"][idx]) if idx < len(ctx.get("atr14_15m") or []) else 0.0
+        tuning = get_strategy_tuning()
         prev = records[idx - 1]
 
         c_high = float(candle["high"])
@@ -1186,6 +1339,7 @@ class BoxTheorySweep(Strategy):
                 "SHORT", c_close, scale_in_lvl, struct_tp1, struct_tp2,
                 leverage=DEFAULT_LEVERAGE, tp1_ref_name=tp1_ref,
             )
+            plan = _apply_box_tuning("SHORT", c_close, plan, max(p_high, c_high), sh if swept_sh_rej else rh, atr15, tuning)
             if plan:
                 z_lbl = "Swept SH Swing High" if swept_sh_rej else "Swept RH Sell Zone"
                 return {
@@ -1197,7 +1351,7 @@ class BoxTheorySweep(Strategy):
                 }
 
         #    B: Daily 50 EMA Touch + 15m Bearish Rejection (No 65% Box Filter)
-        if bias == "BEARISH":
+        if bias == "BEARISH" and not tuning.get("box_disable_daily_ema50_touch"):
             touched_d_ema50 = (
                 (p_high >= daily_ema50 * 0.9995 and p_low <= daily_ema50 * 1.005)
                 or (c_high >= daily_ema50 * 0.9995 and c_low <= daily_ema50 * 1.005)
@@ -1210,6 +1364,7 @@ class BoxTheorySweep(Strategy):
                     "SHORT", c_close, sweep_hi, struct_tp1, struct_tp2,
                     leverage=DEFAULT_LEVERAGE, tp1_ref_name=tp1_ref,
                 )
+                plan = _apply_box_tuning("SHORT", c_close, plan, max(p_high, c_high), daily_ema50, atr15, tuning)
                 if plan and plan["stop"] > c_close > plan["tp1"]:
                     return {
                         "direction": "SHORT", "entry": c_close, "entry2_sweep": plan["entry2_sweep"],
@@ -1236,6 +1391,7 @@ class BoxTheorySweep(Strategy):
                 "LONG", c_close, scale_in_lvl, struct_tp1, struct_tp2,
                 leverage=DEFAULT_LEVERAGE, tp1_ref_name=tp1_ref,
             )
+            plan = _apply_box_tuning("LONG", c_close, plan, min(p_low, c_low), sl if swept_sl_rej else rl, atr15, tuning)
             if plan:
                 z_lbl = "Swept SL Swing Low" if swept_sl_rej else "Swept RL Buy Zone"
                 return {
@@ -1247,7 +1403,7 @@ class BoxTheorySweep(Strategy):
                 }
 
         #    D: Daily 50 EMA Touch + 15m Bullish Rejection (No 65% Box Filter)
-        if bias == "BULLISH":
+        if bias == "BULLISH" and not tuning.get("box_disable_daily_ema50_touch"):
             touched_d_ema50 = (
                 (p_low <= daily_ema50 * 1.0005 and p_high >= daily_ema50 * 0.995)
                 or (c_low <= daily_ema50 * 1.0005 and c_high >= daily_ema50 * 0.995)
@@ -1260,6 +1416,7 @@ class BoxTheorySweep(Strategy):
                     "LONG", c_close, sweep_lo, struct_tp1, struct_tp2,
                     leverage=DEFAULT_LEVERAGE, tp1_ref_name=tp1_ref,
                 )
+                plan = _apply_box_tuning("LONG", c_close, plan, min(p_low, c_low), daily_ema50, atr15, tuning)
                 if plan and plan["stop"] < c_close < plan["tp1"]:
                     return {
                         "direction": "LONG", "entry": c_close, "entry2_sweep": plan["entry2_sweep"],
@@ -2183,6 +2340,47 @@ def _compute_warmed_15m_ribbon_and_atr(df_sub: pd.DataFrame) -> tuple[list[float
     return e9.iloc[-tail_n:].tolist(), e21.iloc[-tail_n:].tolist(), atr14.iloc[-tail_n:].tolist()
 
 
+def _htf_1h_ema_trend_series_from_15m(df_sub: pd.DataFrame) -> list[str]:
+    """Causal 1H EMA50/EMA200 trend ("BULL" / "BEAR" / "FLAT") aligned to each 15m row (completed 1H bars only)."""
+    df_full = df_sub.attrs.get("df_full_15m") if hasattr(df_sub, "attrs") else None
+    src = df_full if (df_full is not None and not df_full.empty and len(df_full) >= len(df_sub)) else df_sub
+    ts = pd.to_numeric(src["timestamp"], errors="coerce").fillna(0).astype("int64")
+    h_start = (ts // 3600000) * 3600000
+    grp = pd.DataFrame({"h": h_start, "close": src["close"].astype(float)}).groupby("h", sort=True)["close"]
+    h = pd.DataFrame({"close": grp.last(), "n": grp.size()})
+    h = h[h["n"] >= 4]
+    if h.empty:
+        return ["FLAT"] * len(df_sub)
+    e50 = h["close"].ewm(span=50, adjust=False).mean().to_numpy()
+    e200 = h["close"].ewm(span=200, adjust=False).mean().to_numpy()
+    trend = np.where(e50 > e200, "BULL", np.where(e50 < e200, "BEAR", "FLAT"))
+    h_close_ts = h.index.to_numpy(dtype=np.int64) + 3600000
+    sub_close_ts = pd.to_numeric(df_sub["timestamp"], errors="coerce").fillna(0).astype("int64").to_numpy() + 900000
+    pos = np.searchsorted(h_close_ts, sub_close_ts, side="right") - 1
+    return [str(trend[i]) if i >= 0 else "FLAT" for i in pos]
+
+
+def _live_1h_ema_trend(pair: str) -> str:
+    """Live closed-1H EMA50/EMA200 trend ("BULL" / "BEAR" / "FLAT") for `pair`."""
+    try:
+        d1h = eng.fetch_coindcx_candles(pair=pair, interval="1h", limit=300, sync_live_price=False)
+        if d1h is None or d1h.empty:
+            return "FLAT"
+        closed = d1h[d1h["timestamp"].astype("int64") + 3600000 <= int(time.time() * 1000)]
+        if len(closed) < 50:
+            return "FLAT"
+        e50 = float(closed["close"].ewm(span=50, adjust=False).mean().iloc[-1])
+        e200 = float(closed["close"].ewm(span=200, adjust=False).mean().iloc[-1])
+        return "BULL" if e50 > e200 else ("BEAR" if e50 < e200 else "FLAT")
+    except Exception:
+        return "FLAT"
+
+
+def _htf_trend_allows(direction: str, htf_trend: str) -> bool:
+    d = str(direction or "").upper()
+    return (d == "LONG" and htf_trend == "BULL") or (d == "SHORT" and htf_trend == "BEAR")
+
+
 EMA50_200_MAX_SL_DIST_PCT = 5.0  # Option A: 5.0% disaster SL cap when 15m 200 EMA gap exceeds 5%
 EMA50_200_MIN_RIBBON_ATR_MULT = 0.50  # P4 Anti-Tangle Guard: Ribbon(9,21,50) >= 0.50 x 15m ATR14
 
@@ -2437,6 +2635,11 @@ class Ema50200PullbackStrategy(Strategy):
             ema21_val=float(cur.get("EMA21", 0.0) or 0.0) or None,
             atr14_val=float(cur.get("ATR14", 0.0) or 0.0) or None,
         )
+        if sig and get_strategy_tuning().get("ema50_200_htf_1h_trend"):
+            _htf = _live_1h_ema_trend(pair)
+            if not _htf_trend_allows(sig.get("direction"), _htf):
+                out["setup"] = f"WAIT: 15m 50/200 EMA {sig.get('direction')} blocked by 1H 50/200 trend ({_htf})"
+                sig = None
         if sig:
             e_px = eng.round_asset_price(sig["entry"], ref_px)
             sl_px = eng.round_asset_price(sig["stop"], ref_px)
@@ -2554,6 +2757,7 @@ class Ema50200PullbackStrategy(Strategy):
             "ema50_15m": e50,
             "ema200_15m": e200,
             "atr14_15m": atr14,
+            "htf_1h_trend": _htf_1h_ema_trend_series_from_15m(df),
         }
 
     def backtest_has_context(self, candle, ctx):
@@ -2572,18 +2776,26 @@ class Ema50200PullbackStrategy(Strategy):
         e9_arr = ctx.get("ema9_15m")
         e21_arr = ctx.get("ema21_15m")
         atr_arr = ctx.get("atr14_15m")
-        return _detect_ema50_200_setup(
+        sig = _detect_ema50_200_setup(
             records, idx, box, e50, e200, prior_e50, prior_e200,
             allow_bear=self.allow_bear, allow_bull=self.allow_bull,
             ema9_val=float(e9_arr[idx]) if e9_arr else None,
             ema21_val=float(e21_arr[idx]) if e21_arr else None,
             atr14_val=float(atr_arr[idx]) if atr_arr else None,
         )
+        if sig and get_strategy_tuning().get("ema50_200_htf_1h_trend"):
+            htf_arr = ctx.get("htf_1h_trend") or []
+            if not _htf_trend_allows(sig.get("direction"), htf_arr[idx] if idx < len(htf_arr) else "FLAT"):
+                return None
+        return sig
 
 
 # ----------------------------------------------------------------------------------------------
-# Strategy 5 (Manual Only): 15m 9 EMA + Weekly VWAP Strategy (v3.1)
+# Strategy 5 (Manual Only): 15m 21 EMA x Weekly/Daily VWAP Strategy (v4: 9 EMA -> 21 EMA)
 # ----------------------------------------------------------------------------------------------
+EMA_VWAP_FAST_SPAN = 21  # fast EMA crossing the anchored VWAP (was 9 EMA up to v3.1)
+
+
 def _price_precision(px: float) -> int:
     p = abs(float(px or 0.0))
     if p >= 1000.0:
@@ -2595,11 +2807,13 @@ def _price_precision(px: float) -> int:
     return 6
 
 
-def _compute_weekly_vwap_and_std(df: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Causal Monday 00:00 UTC anchored Weekly VWAP, rolling std, and bars_since_reset."""
+def _compute_weekly_vwap_and_std(df: pd.DataFrame, anchor: str = "W") -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Causal anchored VWAP, rolling std, and bars_since_reset (anchor "W" = Monday 00:00 UTC, "D" = 00:00 UTC daily)."""
     ts_num = pd.to_numeric(df["timestamp"], errors="coerce").fillna(0).astype("int64")
     utc_dt = pd.to_datetime(ts_num, unit="ms", utc=True)
-    sess = utc_dt.dt.floor("D") - pd.to_timedelta(utc_dt.dt.day_of_week, unit="D")
+    sess = utc_dt.dt.floor("D")
+    if str(anchor).upper() != "D":
+        sess = sess - pd.to_timedelta(utc_dt.dt.day_of_week, unit="D")
     bsr = df.groupby(sess, sort=False).cumcount().to_numpy(dtype=np.int32)
 
     high = df["high"].to_numpy(dtype=np.float64)
@@ -2657,7 +2871,7 @@ def _kaufman_er(close_arr: np.ndarray, period: int) -> np.ndarray:
 
 
 def _compute_1h_htf_from_15m(df_15m: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Resamples 15m -> completed 1H bars and aligns 1H Weekly VWAP trend & 21 EMA causally."""
+    """Resamples 15m -> completed 1H bars and aligns 1H VWAP trend & 21 EMA causally."""
     n = len(df_15m)
     neutral_out = (np.full(n, "NEUTRAL_HTF", dtype=object), np.zeros(n, dtype=np.float64))
     if n < 8:
@@ -2702,7 +2916,7 @@ def _compute_1h_htf_from_15m(df_15m: pd.DataFrame) -> tuple[np.ndarray, np.ndarr
     htf_close = df_htf["close"].to_numpy(dtype=np.float64)
     htf_ema21 = pd.Series(htf_close).ewm(span=21, adjust=False).mean().to_numpy(dtype=np.float64)
 
-    # v3.1 Fix 2: Net 3-bar slope (v[t] > v[t-2]) on completed 1H Weekly VWAP
+    # v3.1 Fix 2: Net 3-bar slope (v[t] > v[t-2]) on completed 1H VWAP
     valid = bsr_htf >= 2
     prev2_v = np.roll(htf_vwap, 2)
     rising = valid & (htf_vwap > prev2_v)
@@ -2740,7 +2954,7 @@ def compute_15m_9ema_vwap_plan(
     df_15m: pd.DataFrame | None = None,
 ) -> dict:
     """
-    Computes 15m 9 EMA + Weekly VWAP setup plans (BUY & SELL) and v3.1 Breakout / Pullback
+    Computes 15m 21 EMA + VWAP setup plans (BUY & SELL) and v3.1 Breakout / Pullback
     signals for manual execution on Signals, Execute, and Chart tabs (never AutoTraded).
     """
     df = df_15m if (df_15m is not None and not df_15m.empty) else _closed_15m(pair, limit=700)
@@ -2759,8 +2973,8 @@ def compute_15m_9ema_vwap_plan(
         else np.ones(len(d), dtype=np.float64)
     )
 
-    ema9 = pd.Series(closes).ewm(span=9, adjust=False).mean().to_numpy(dtype=np.float64)
-    vwap, vwap_std, bsr = _compute_weekly_vwap_and_std(d)
+    ema9 = pd.Series(closes).ewm(span=EMA_VWAP_FAST_SPAN, adjust=False).mean().to_numpy(dtype=np.float64)
+    vwap, vwap_std, bsr = _compute_weekly_vwap_and_std(d, anchor=get_strategy_tuning().get("ema9_vwap_anchor", "W"))
     upper_05 = vwap + 0.50 * vwap_std
     lower_05 = vwap - 0.50 * vwap_std
     rvwap_24h = _compute_rolling_vwap(d, window_bars=96)
@@ -2783,7 +2997,7 @@ def compute_15m_9ema_vwap_plan(
     with np.errstate(divide="ignore", invalid="ignore"):
         rvwap_24h_slope = np.where((lb_roll > 0) & (ref_rvwap > 0.0), (rvwap_24h - ref_rvwap) / ref_rvwap, 0.0)
 
-    # v3.1 Fix 1: Weekly VWAP direction + 24h rolling VWAP magnitude
+    # v3.1 Fix 1: VWAP direction + 24h rolling VWAP magnitude
     bull_slope_ok = (lb_eff > 0) & (vwap > ref_vwap) & (rvwap_24h_slope >= slope_min)
     bear_slope_ok = (lb_eff > 0) & (vwap < ref_vwap) & (rvwap_24h_slope <= -slope_min)
     flat_slope = ~(bull_slope_ok | bear_slope_ok)
@@ -2917,7 +3131,7 @@ def compute_15m_9ema_vwap_plan(
 
     buy_plan = {
         "direction": "BUY",
-        "setup": "15m 9 EMA + Weekly VWAP Bullish Setup (Manual Only)",
+        "setup": "15m 21 EMA + VWAP Bullish Setup (Manual Only)",
         "entry": buy_entry,
         "entry2_sweep": 0.0,
         "stop_loss": buy_sl,
@@ -2925,7 +3139,7 @@ def compute_15m_9ema_vwap_plan(
         "tp2": buy_tp2,
         **buy_m,
         "strategy_id": "ema9_vwap_15m",
-        "strategy_name": "15m 9 EMA + VWAP (Manual)",
+        "strategy_name": "15m 21 EMA + VWAP (Manual)",
         "manual_only": True,
         "ema9": round(e9_val, prec),
         "vwap": round(vwap_val, prec),
@@ -2935,13 +3149,13 @@ def compute_15m_9ema_vwap_plan(
         "htf_ema21": round(htf_e21_val, prec) if htf_e21_val > 0 else 0.0,
         "regime": reg_val,
         "trigger_reason": (
-            f"15m 9 EMA (${e9_val:.{prec}f}) > Weekly VWAP (${vwap_val:.{prec}f}) • "
+            f"15m 21 EMA (${e9_val:.{prec}f}) > VWAP (${vwap_val:.{prec}f}) • "
             f"+0.5σ ${u05_val:.{prec}f} • {htf_tr_val} (Manual Only)"
         ),
     }
     sell_plan = {
         "direction": "SELL",
-        "setup": "15m 9 EMA + Weekly VWAP Bearish Setup (Manual Only)",
+        "setup": "15m 21 EMA + VWAP Bearish Setup (Manual Only)",
         "entry": sell_entry,
         "entry2_sweep": 0.0,
         "stop_loss": sell_sl,
@@ -2949,7 +3163,7 @@ def compute_15m_9ema_vwap_plan(
         "tp2": sell_tp2,
         **sell_m,
         "strategy_id": "ema9_vwap_15m",
-        "strategy_name": "15m 9 EMA + VWAP (Manual)",
+        "strategy_name": "15m 21 EMA + VWAP (Manual)",
         "manual_only": True,
         "ema9": round(e9_val, prec),
         "vwap": round(vwap_val, prec),
@@ -2959,7 +3173,7 @@ def compute_15m_9ema_vwap_plan(
         "htf_ema21": round(htf_e21_val, prec) if htf_e21_val > 0 else 0.0,
         "regime": reg_val,
         "trigger_reason": (
-            f"15m 9 EMA (${e9_val:.{prec}f}) < Weekly VWAP (${vwap_val:.{prec}f}) • "
+            f"15m 21 EMA (${e9_val:.{prec}f}) < VWAP (${vwap_val:.{prec}f}) • "
             f"-0.5σ ${l05_val:.{prec}f} • {htf_tr_val} (Manual Only)"
         ),
     }
@@ -2988,12 +3202,12 @@ def compute_15m_9ema_vwap_plan(
 
 class Ema9Vwap15mStrategy(Strategy):
     id = "ema9_vwap_15m"
-    name = "15m 9 EMA + VWAP (Manual)"
-    short = "9 EMA + VWAP (Manual)"
-    timeframe = "15m 9 EMA + Weekly VWAP Breakout & Pullback (Manual Only)"
+    name = "15m 21 EMA + VWAP (Manual)"
+    short = "21 EMA + VWAP (Manual)"
+    timeframe = "15m 21 EMA x Weekly/Daily VWAP Breakout & Pullback (Manual Only)"
     description = (
-        "Manual-Only 15m 9 EMA + Weekly VWAP strategy (v3.1). Emits live LONG/SHORT signals on "
-        "±0.5σ VWAP expansion breakouts (Setup B) or 9 EMA pullbacks in aligned 1H HTF trends (Setup A), "
+        "Manual-Only 15m 21 EMA + VWAP strategy (v3.1). Emits live LONG/SHORT signals on "
+        "±0.5σ VWAP expansion breakouts (Setup B) or 21 EMA pullbacks in aligned 1H HTF trends (Setup A), "
         "with Hard-CHOP filtering. Never AutoTraded."
     )
     tp1_name, tp2_name = "TP1 (50% Book @ 1.5R)", "TP2 (50% Runner @ 3R / 1H 21 EMA)"
@@ -3005,8 +3219,8 @@ class Ema9Vwap15mStrategy(Strategy):
         df = _closed_15m(pair, limit=700)
         if df is not None and not df.empty and len(df) >= 25:
             d = df.sort_values("timestamp").reset_index(drop=True)
-            e9 = float(d["close"].ewm(span=9, adjust=False).mean().iloc[-1])
-            vwap_arr, vstd_arr, _ = _compute_weekly_vwap_and_std(d)
+            e9 = float(d["close"].ewm(span=EMA_VWAP_FAST_SPAN, adjust=False).mean().iloc[-1])
+            vwap_arr, vstd_arr, _ = _compute_weekly_vwap_and_std(d, anchor=get_strategy_tuning().get("ema9_vwap_anchor", "W"))
             htf_tr_arr, htf_e21_arr = _compute_1h_htf_from_15m(d)
             vw = float(vwap_arr[-1])
             vs = float(vstd_arr[-1])
@@ -3045,24 +3259,24 @@ class Ema9Vwap15mStrategy(Strategy):
             sig_dir, sig_kind = "LONG", "EMA9_VWAP_BREAKOUT"
             trig_reason = (
                 f"15m ±0.5σ VWAP Expansion Breakout LONG: Close > +0.5σ (${plan['vwap_upper_05']:.{prec}f}) "
-                f"& 9 EMA (${e9:.{prec}f}) > Weekly VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
+                f"& 21 EMA (${e9:.{prec}f}) > VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
             )
         elif plan["breakout_short"]:
             sig_dir, sig_kind = "SHORT", "EMA9_VWAP_BREAKOUT"
             trig_reason = (
                 f"15m ±0.5σ VWAP Expansion Breakout SHORT: Close < -0.5σ (${plan['vwap_lower_05']:.{prec}f}) "
-                f"& 9 EMA (${e9:.{prec}f}) < Weekly VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
+                f"& 21 EMA (${e9:.{prec}f}) < VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
             )
         elif plan["pullback_long"]:
             sig_dir, sig_kind = "LONG", "EMA9_VWAP_PULLBACK"
             trig_reason = (
-                f"15m 9 EMA (${e9:.{prec}f}) Pullback Bounce above Weekly VWAP (${vw:.{prec}f}) "
+                f"15m 21 EMA (${e9:.{prec}f}) Pullback Bounce above VWAP (${vw:.{prec}f}) "
                 f"[{htf_tr}] (Manual Only)"
             )
         elif plan["pullback_short"]:
             sig_dir, sig_kind = "SHORT", "EMA9_VWAP_PULLBACK"
             trig_reason = (
-                f"15m 9 EMA (${e9:.{prec}f}) Pullback Rejection below Weekly VWAP (${vw:.{prec}f}) "
+                f"15m 21 EMA (${e9:.{prec}f}) Pullback Rejection below VWAP (${vw:.{prec}f}) "
                 f"[{htf_tr}] (Manual Only)"
             )
 
@@ -3074,7 +3288,7 @@ class Ema9Vwap15mStrategy(Strategy):
             **p_side,
             "signal": sig_dir,
             "signal_kind": sig_kind,
-            "trigger_zone": f"15m 9 EMA + Weekly VWAP ({'Bullish' if sig_dir == 'LONG' else 'Bearish'})",
+            "trigger_zone": f"15m 21 EMA + VWAP ({'Bullish' if sig_dir == 'LONG' else 'Bearish'})",
             "trigger_reason": trig_reason,
             "candle_ts": plan["candle_ts"],
             "levels": levels,
@@ -3097,9 +3311,9 @@ class Ema9Vwap15mStrategy(Strategy):
             return []
         badges = []
         if levels.get("EMA9_15M"):
-            badges.append(("15m 9 EMA", levels["EMA9_15M"]))
+            badges.append(("15m 21 EMA", levels["EMA9_15M"]))
         if levels.get("VWAP_WEEKLY"):
-            badges.append(("Weekly VWAP", levels["VWAP_WEEKLY"]))
+            badges.append(("VWAP", levels["VWAP_WEEKLY"]))
         if levels.get("HTF_1H_EMA21"):
             badges.append(("1H 21 EMA", levels["HTF_1H_EMA21"]))
         return badges
@@ -3236,12 +3450,497 @@ class BoxPlusEma50200Strategy(Strategy):
         return self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
 
 
+# ----------------------------------------------------------------------------------------------
+# Weekly Trend routing (7-day completed-daily-close trend) + Box RSI confirmation
+#   Research (365d, 12 coins, risk-sized Daily Session): 15m 50/200 EMA only in the 7d trend direction was
+#   the best AutoTrade setup; Box Sweep only paid with RSI confirmation in RANGE weeks.
+# ----------------------------------------------------------------------------------------------
+WEEKLY_TREND_LOOKBACK_DAYS = 7
+WEEKLY_TREND_THRESHOLD_PCT = 4.0
+BOX_RSI_SHORT_MIN = 55.0
+BOX_RSI_LONG_MAX = 45.0
+WEEKLY_MODES = ("weekly_trend_ema", "weekly_trend_router")
+
+
+def classify_weekly_trend(completed_closes: list[float]) -> tuple[str, float]:
+    """UP / DOWN / RANGE from the last completed daily close vs the close 7 days earlier (zero lookahead)."""
+    n = WEEKLY_TREND_LOOKBACK_DAYS
+    if len(completed_closes) < n + 1 or float(completed_closes[-1 - n]) <= 0:
+        return "RANGE", 0.0
+    ret = (float(completed_closes[-1]) / float(completed_closes[-1 - n]) - 1.0) * 100.0
+    if ret >= WEEKLY_TREND_THRESHOLD_PCT:
+        return "UP", ret
+    if ret <= -WEEKLY_TREND_THRESHOLD_PCT:
+        return "DOWN", ret
+    return "RANGE", ret
+
+
+def live_weekly_trend(pair: str) -> tuple[str, float]:
+    """Live 7d trend for `pair` using completed daily candles (excludes today's forming candle)."""
+    try:
+        d = eng.fetch_coindcx_candles(pair=pair, interval="1d", limit=40, sync_live_price=False)
+        if d is None or len(d) < WEEKLY_TREND_LOOKBACK_DAYS + 2:
+            return "RANGE", 0.0
+        return classify_weekly_trend(d["close"].astype(float).tolist()[:-1])
+    except Exception:
+        return "RANGE", 0.0
+
+
+def weekly_trend_map_from_daily(df_daily: pd.DataFrame) -> dict:
+    """Backtest: date_str -> (trend, ret%) using daily closes completed before that day."""
+    out = {}
+    if df_daily is None or df_daily.empty or "date_str" not in df_daily.columns:
+        return out
+    closes = df_daily["close"].astype(float).tolist()
+    dates = df_daily["date_str"].tolist()
+    for i in range(WEEKLY_TREND_LOOKBACK_DAYS + 1, len(closes)):
+        out[dates[i]] = classify_weekly_trend(closes[:i])
+    return out
+
+
+def _rsi14(closes) -> np.ndarray:
+    c = np.asarray(closes, dtype=np.float64)
+    d = np.diff(c, prepend=c[0])
+    up = pd.Series(np.maximum(d, 0.0)).ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    dn = pd.Series(np.maximum(-d, 0.0)).ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    return (100.0 - 100.0 / (1.0 + up / dn.replace(0.0, 1e-12))).to_numpy()
+
+
+def live_rsi14_15m(pair: str) -> float:
+    """RSI(14) of the last closed 15m candle (the Box confirmation candle)."""
+    try:
+        df = _closed_15m(pair, 300)
+        return float(_rsi14(df["close"].to_numpy())[-1]) if df is not None and len(df) > 20 else 50.0
+    except Exception:
+        return 50.0
+
+
+def box_rsi_confirms(direction: str, rsi_val: float) -> bool:
+    d = str(direction or "").upper()
+    return (d == "SHORT" and rsi_val >= BOX_RSI_SHORT_MIN) or (d == "LONG" and rsi_val <= BOX_RSI_LONG_MAX)
+
+
+def weekly_mode_allows(mode: str, strategy_id: str, pair: str, direction: str) -> tuple[bool, str]:
+    """Weekly Trend modes: EMA 50/200 only with the 7d trend; Router also allows Box Sweep in RANGE weeks with RSI."""
+    trend, ret = live_weekly_trend(pair)
+    d = str(direction or "").upper()
+    lbl = f"7d trend {trend} ({ret:+.1f}%)"
+    if strategy_id == "ema50_200":
+        ok = (trend == "UP" and d == "LONG") or (trend == "DOWN" and d == "SHORT")
+        return ok, f"{lbl}: EMA {d} {'with' if ok else 'against / no'} weekly trend"
+    if strategy_id == "box_theory" and mode == "weekly_trend_router":
+        if trend != "RANGE":
+            return False, f"{lbl}: Box Sweep only trades RANGE weeks"
+        r = live_rsi14_15m(pair)
+        ok = box_rsi_confirms(d, r)
+        return ok, f"{lbl}: Box {d} RSI {r:.0f} {'confirms' if ok else 'does not confirm'}"
+    return False, f"{lbl}: {strategy_id} not used in {mode}"
+
+
+def _attach_signal_quality(strategy_id: str, sig: dict) -> None:
+    """Manual-trade context from the research: 7d trend alignment (+ RSI for Box) -> grade A-D on the signal."""
+    try:
+        pair, d = sig["pair"], str(sig["signal"]).upper()
+        trend, ret = live_weekly_trend(pair)
+        with_trend = (trend == "UP" and d == "LONG") or (trend == "DOWN" and d == "SHORT")
+        if strategy_id == "ema50_200":
+            grade, why = ("A", "with 7d trend") if with_trend else (("C", "7d range") if trend == "RANGE" else ("D", "against 7d trend"))
+        else:
+            rsi = live_rsi14_15m(pair)
+            sig["rsi14"] = round(rsi, 1)
+            ok = box_rsi_confirms(d, rsi)
+            if trend == "RANGE":
+                grade, why = ("A", f"7d range + RSI {rsi:.0f} confirms") if ok else ("B", f"7d range, RSI {rsi:.0f} not confirming")
+            else:
+                grade, why = ("C", f"trend week ({'with' if with_trend else 'against'} 7d trend), RSI {rsi:.0f}") if with_trend else ("D", f"against 7d trend, RSI {rsi:.0f}")
+        sig["weekly_trend"] = f"{trend} ({ret:+.1f}%)"
+        sig["quality_grade"] = grade
+        sig["quality_note"] = why
+        if sig.get("trigger_reason"):
+            sig["trigger_reason"] = f"{sig['trigger_reason']} | Quality {grade}: {why} (7d {ret:+.1f}%)"
+    except Exception:
+        pass
+
+
+class WeeklyTrendStrategy(Strategy):
+    """AutoTrade/backtest router: 7d UP/DOWN -> 15m 50/200 EMA with the trend; RANGE -> Box Sweep + RSI (router only)."""
+    daily_warmup_days = 1000
+    tp1_name, tp2_name = "TP1 (50% Book)", "TP2 (50% Runner)"
+    uses_live_price = True
+
+    def __init__(self, sid: str, name: str, short_lbl: str, include_box: bool):
+        self.id = sid
+        self.name = name
+        self.short = short_lbl
+        self.include_box = include_box
+        self.timeframe = "7d Trend -> 15m 50/200 EMA" + (" | RANGE -> Box Sweep + RSI" if include_box else "")
+        self.description = (
+            "Weekly Trend routing: trades the 15m 50/200 EMA Pullback only in the direction of the 7-day trend "
+            f"(completed daily close vs 7 days earlier, +/-{WEEKLY_TREND_THRESHOLD_PCT:.0f}%)"
+            + (f"; in RANGE weeks trades Box Sweep only when 15m RSI confirms (Short >= {BOX_RSI_SHORT_MIN:.0f}, Long <= {BOX_RSI_LONG_MAX:.0f})." if include_box else ".")
+        )
+        self.s1 = BoxTheorySweep()
+        self.s4 = Ema50200PullbackStrategy(allow_bear=True, allow_bull=True)
+
+    def compute_levels(self, pair):
+        return self.s4.compute_levels(pair)
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = False):
+        levels = levels or self.compute_levels(pair)
+        sig4 = self.s4.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
+        if sig4 and sig4.get("signal") in ("LONG", "SHORT") and weekly_mode_allows(self.id, "ema50_200", pair, sig4["signal"])[0]:
+            return sig4
+        if self.include_box:
+            sig1 = self.s1.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
+            if sig1 and sig1.get("signal") in ("LONG", "SHORT") and weekly_mode_allows(self.id, "box_theory", pair, sig1["signal"])[0]:
+                return sig1
+            return sig1 if (sig1 and sig1.get("signal") == "NEUTRAL") else (sig4 or sig1)
+        return sig4
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        return self.s1.plan_setups(pair, levels, live_price, margin_inr, leverage, usd_inr)
+
+    def chart_lines(self, levels, plan=None):
+        return self.s4.chart_lines(levels, plan)
+
+    def metric_badges(self, levels):
+        return self.s1.metric_badges(levels) + self.s4.metric_badges(levels)
+
+    def level_rows(self, levels, live_price):
+        return self.s1.level_rows(levels, live_price)
+
+    def prepare_backtest(self, df, df_daily):
+        ctx1 = self.s1.prepare_backtest(df, df_daily)
+        df_full = df.attrs.get("df_full_15m") if hasattr(df, "attrs") else None
+        src = df_full if (df_full is not None and not df_full.empty and len(df_full) >= len(df)) else df
+        rsi = _rsi14(src["close"].to_numpy())[-len(df):].tolist()
+        return {"ctx1": ctx1, "ctx4": self.s4.prepare_backtest(df, df_daily), "boxes": ctx1["boxes"],
+                "weekly": weekly_trend_map_from_daily(df_daily), "rsi14": rsi}
+
+    def backtest_has_context(self, candle, ctx):
+        return self.s1.backtest_has_context(candle, ctx["ctx1"])
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        trend = (ctx.get("weekly") or {}).get(candle["date_str"], ("RANGE", 0.0))[0]
+        if trend in ("UP", "DOWN"):
+            e4 = self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
+            if e4 and ((trend == "UP" and e4.get("direction") == "LONG") or (trend == "DOWN" and e4.get("direction") == "SHORT")):
+                return e4
+            return None
+        if self.include_box:
+            e1 = self.s1.backtest_entry(idx, candle, ctx["ctx1"], records)
+            rsi = ctx["rsi14"][idx] if idx < len(ctx.get("rsi14") or []) else 50.0
+            if e1 and box_rsi_confirms(e1.get("direction"), rsi):
+                return e1
+        return None
+
+
+class BoxFlipContinuationStrategy(Strategy):
+    """Research/backtest: Box break continuation via the flipped polarity zone retest (same rules as the
+    manual Shifted-Box Flip signal). `weekly_aligned=True` only takes flips in the 7d trend direction."""
+    daily_warmup_days = 1000
+    tp1_name, tp2_name = "TP1 (50% Book)", "TP2 (Shifted Box Edge)"
+    uses_live_price = True
+    manual_only = True
+
+    def __init__(self, sid: str, name: str, weekly_aligned: bool = False):
+        self.id, self.name, self.short = sid, name, "Box Flip"
+        self.weekly_aligned = weekly_aligned
+        self.timeframe = "Broken Box -> Flipped Zone Retest (15m)" + (" with 7d trend" if weekly_aligned else "")
+        self.description = "Trades the continuation after a Box breaks: retest of old RH (now support) / old RL (now resistance)."
+        self.s1 = BoxTheorySweep()
+
+    def compute_levels(self, pair):
+        return self.s1.compute_levels(pair)
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = True):
+        sig = self.s1.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr, allow_box_flip=True)
+        if sig and sig.get("signal_kind") == "BOX_FLIP":
+            if self.weekly_aligned:
+                trend = live_weekly_trend(pair)[0]
+                if not ((trend == "UP" and sig["signal"] == "LONG") or (trend == "DOWN" and sig["signal"] == "SHORT")):
+                    return None
+            return sig
+        return None
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        return self.s1.plan_setups(pair, levels, live_price, margin_inr, leverage, usd_inr)
+
+    def prepare_backtest(self, df, df_daily):
+        ctx = self.s1.prepare_backtest(df, df_daily)
+        ctx["weekly"] = weekly_trend_map_from_daily(df_daily) if self.weekly_aligned else {}
+        return ctx
+
+    def backtest_has_context(self, candle, ctx):
+        return bool(ctx["boxes"].get(candle["date_str"]))
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        if idx < 1:
+            return None
+        box = ctx["boxes"][candle["date_str"]]
+        ema50_15m = float(ctx["ema50_15m"][idx]) if idx < len(ctx.get("ema50_15m", [])) else box["MID"]
+        if "EMA9" not in candle and idx < len(ctx.get("ema9_15m", [])):
+            candle["EMA9"] = float(ctx["ema9_15m"][idx])
+        brk = _check_box_breakout_state(records, idx, box["RH"], box["RL"], box["SH"], box["SL"], ema50_15m)
+        rc = brk.get("reconfig")
+        if not isinstance(rc, dict):
+            return None
+        prev = records[idx - 1]
+        flip = _detect_box_flip_entry(
+            rc, float(candle.get("open", candle["close"])), float(candle["high"]), float(candle["low"]), float(candle["close"]),
+            float(prev["high"]), float(prev["low"]), float(prev["close"]), ema50_15m,
+            box["RH"] if rc.get("state") == "SHIFTED_UP" else box["RL"], DEFAULT_LEVERAGE,
+        )
+        if not flip:
+            return None
+        if self.weekly_aligned:
+            trend = (ctx.get("weekly") or {}).get(candle["date_str"], ("RANGE", 0.0))[0]
+            if not ((trend == "UP" and flip["direction"] == "LONG") or (trend == "DOWN" and flip["direction"] == "SHORT")):
+                return None
+        return {
+            "direction": flip["direction"], "entry": flip["entry"], "entry2_sweep": 0.0,
+            "stop": flip["stop"], "tp1": flip["tp1"], "tp2": flip["tp2"],
+            "tp1_label": flip["tp1_label"], "tp2_label": flip["tp2_label"],
+            "reason": f"Box Flip Continuation ({rc.get('trigger')})", "strategy_tag": "Box Flip Continuation",
+        }
+
+
+# ----------------------------------------------------------------------------------------------
+# EMA Cross Trend (AutoTrade): 15m 50/200 EMA crossover in the 7d trend direction, first touch & bounce of the
+# 15m 50 EMA -> entry; SL 10 ticks beyond the 15m 200 EMA, trailed with the 200 EMA (no fixed TP).
+#   Research (both years, 12 coins, 1 slot, 5% daily cap): PF 1.48 / 1.06 @ 1% risk, 1.52 / 1.10 @ 0.5% risk.
+# ----------------------------------------------------------------------------------------------
+EMA_CROSS_TRAIL_TICKS = 10
+EMA_CROSS_MIN_SL_PCT = 0.15  # skip setups whose 200 EMA SL is closer than this to entry (same rule live & backtest)
+EMA_CROSS_FAR_TP_PCT = 25.0  # exchange TP placeholder only; the trade exits on the trailing 200 EMA SL
+TRAIL_EMA200_STRATEGIES = ("ema_cross_trend",)
+
+
+def _ema_cross_scan(e50, e200, o, h, l, c, trend_ok) -> tuple[list[int], dict]:
+    """Single pass of the EMA Cross Trend state machine: entry flags + final state (for live diagnostics)."""
+    flags = [0] * len(c)
+    armed, last_cross_i, last_cross_side, last_entry_i = 0, -1, 0, -1
+    for i in range(1, len(c)):
+        if e50[i - 1] <= e200[i - 1] and e50[i] > e200[i]:
+            armed, last_cross_i, last_cross_side = 1, i, 1
+        elif e50[i - 1] >= e200[i - 1] and e50[i] < e200[i]:
+            armed, last_cross_i, last_cross_side = -1, i, -1
+        if armed == 0 or not trend_ok(i, armed):
+            continue
+        if armed == 1 and l[i] <= e50[i] and c[i] > e50[i] and c[i] > o[i]:
+            flags[i], armed, last_entry_i = 1, 0, i
+        elif armed == -1 and h[i] >= e50[i] and c[i] < e50[i] and c[i] < o[i]:
+            flags[i], armed, last_entry_i = -1, 0, i
+    return flags, {"armed": armed, "last_cross_i": last_cross_i, "last_cross_side": last_cross_side, "last_entry_i": last_entry_i}
+
+
+def ema_cross_entry_flags(e50, e200, o, h, l, c, trend_ok) -> list[int]:
+    """+1 / -1 at bars that are the first 50 EMA touch & bounce after a 50/200 cross (trend_ok(i, side) gates)."""
+    return _ema_cross_scan(e50, e200, o, h, l, c, trend_ok)[0]
+
+
+def signal_trigger_diagnostics(pair: str) -> dict:
+    """Live inputs behind every AutoTrade trigger for the Signals matrix (same data & rules as the strategies)."""
+    out = {"pair": pair, "ok": False}
+    try:
+        df = _closed_15m(pair, 700)
+        d1 = eng.fetch_coindcx_candles(pair=pair, interval="1d", limit=1000, sync_live_price=False)
+        if df is None or len(df) < 210 or d1 is None or d1.empty:
+            return out
+        d1 = d1.copy()
+        d1["date_str"] = pd.to_datetime(d1["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d")
+        weekly, bias = weekly_trend_map_from_daily(d1), daily_bias_map_from_daily(d1)
+        days = pd.to_datetime(df["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d").tolist()
+        e50, e200 = df["EMA50"].to_numpy(), df["EMA200"].to_numpy()
+        flags, stt = _ema_cross_scan(
+            e50, e200, df["open"].to_numpy(float), df["high"].to_numpy(float), df["low"].to_numpy(float),
+            df["close"].to_numpy(float), ema_cross_gate(weekly, bias, days),
+        )
+        trend, ret = live_weekly_trend(pair)
+        today_bias = bias.get(days[-1], "NEUTRAL")
+        px = float(df["close"].iloc[-1])
+        n = len(df) - 1
+        side_trend = {"UP": 1, "DOWN": -1}.get(trend, 0)
+        cross_side = stt["last_cross_side"]
+        if flags[-1]:
+            setup = "ENTRY NOW"
+        elif side_trend == 0:
+            setup = "OFF (7d range)"
+        elif stt["armed"] and stt["armed"] == side_trend:
+            setup = "ARMED: wait 50 EMA bounce"
+        elif cross_side == side_trend and stt["last_entry_i"] > stt["last_cross_i"]:
+            setup = "USED: wait next cross"
+        elif cross_side and cross_side != side_trend:
+            setup = "CHoCH (EMA): 15m vs 7d trend"
+        else:
+            setup = "WAIT: no cross yet"
+        if setup.startswith(("ARMED", "ENTRY")) and ((today_bias == "BEARISH" and side_trend == 1) or (today_bias == "BULLISH" and side_trend == -1)):
+            setup = "BLOCKED: Daily Bias"
+        sl = ema_cross_trail_stop(pair, side_trend or (1 if e50[-1] > e200[-1] else -1), float(e200[-1]))
+        out.update({
+            "ok": True, "price": px, "weekly_trend": trend, "weekly_ret": ret, "daily_bias": today_bias,
+            "ema50": float(e50[-1]), "ema200": float(e200[-1]),
+            "ema_state": "50>200" if e50[-1] > e200[-1] else "50<200",
+            "cross_side": cross_side, "cross_bars_ago": (n - stt["last_cross_i"]) if stt["last_cross_i"] >= 0 else None,
+            "setup": setup, "dist50_pct": (px / float(e50[-1]) - 1.0) * 100.0,
+            "sl_dist_pct": abs(px - sl) / px * 100.0 if px > 0 else 0.0,
+            "rsi14": float(_rsi14(df["close"].to_numpy())[-1]),
+        })
+    except Exception as e:
+        out["error"] = str(e)
+    return out
+
+
+def daily_bias_map_from_daily(df_daily: pd.DataFrame) -> dict:
+    """date_str -> Daily 50/200 EMA bias locked to the previous completed daily close (same rule as live execution)."""
+    out = {}
+    if df_daily is None or df_daily.empty or "date_str" not in df_daily.columns:
+        return out
+    cl = df_daily["close"].astype(float)
+    e50 = cl.ewm(span=50, adjust=False).mean().tolist()
+    e200 = cl.ewm(span=200, adjust=False).mean().tolist()
+    cl, dates = cl.tolist(), df_daily["date_str"].tolist()
+    for i in range(1, len(cl)):
+        out[dates[i]] = classify_daily_ema_bias(cl[i - 1], e50[i - 1], e200[i - 1])
+    return out
+
+
+def ema_cross_gate(weekly: dict, bias: dict, days: list):
+    """trend_ok(i, side) for ema_cross_entry_flags: 7d trend must match and the Daily Bias must not oppose."""
+    def _ok(i, side):
+        d = days[i]
+        if side != {"UP": 1, "DOWN": -1}.get((weekly.get(d) or ("RANGE", 0.0))[0], 0):
+            return False
+        b = bias.get(d, "NEUTRAL")
+        return not ((b == "BEARISH" and side == 1) or (b == "BULLISH" and side == -1))
+    return _ok
+
+
+def ema_cross_trail_stop(pair: str, side: int, ema200: float) -> float:
+    tick = float(eng.get_pair_lot_spec(pair).get("tick_size", 0.0001) or 0.0001)
+    return float(ema200) - side * EMA_CROSS_TRAIL_TICKS * tick
+
+
+def live_ema200_trail_sl(pair: str, is_long: bool) -> float:
+    """Live trailing SL for open EMA Cross Trend trades: last closed 15m 200 EMA -/+ 10 ticks."""
+    try:
+        df = _closed_15m(pair, 300)
+        if df is None or df.empty:
+            return 0.0
+        return ema_cross_trail_stop(pair, 1 if is_long else -1, float(df["EMA200"].iloc[-1]))
+    except Exception:
+        return 0.0
+
+
+class EmaCrossTrendStrategy(Strategy):
+    id = "ema_cross_trend"
+    name = "EMA Cross Trend (50/200 Cross -> 50 EMA Bounce, 200 EMA Trail)"
+    short = "EMA Cross Trend"
+    timeframe = "7d Trend -> 15m 50/200 EMA Cross -> First 50 EMA Touch & Bounce"
+    description = (
+        "Trades only in the 7-day trend direction: after a 15m 50/200 EMA cross in that direction, enters on the first 15m "
+        "candle that touches the 50 EMA and closes back on the trend side. Stop Loss starts 10 ticks beyond the 15m 200 EMA "
+        "and trails with it after every 15m close (no fixed take-profit). Ranging weeks: no trades."
+    )
+    daily_warmup_days = 1000
+    tp1_name, tp2_name = "Trailing 200 EMA SL", "Trailing 200 EMA SL"
+    uses_live_price = True
+    trail_ema200 = True
+
+    def compute_levels(self, pair):
+        return Ema50200PullbackStrategy().compute_levels(pair)
+
+    def _far_targets(self, side, entry):
+        tp = entry * (1.0 + side * EMA_CROSS_FAR_TP_PCT / 100.0)
+        return tp, tp
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = False):
+        levels = levels or self.compute_levels(pair)
+        df = _closed_15m(pair, 700)
+        if df is None or len(df) < 210:
+            return None
+        trend, ret = live_weekly_trend(pair)
+        d1 = eng.fetch_coindcx_candles(pair=pair, interval="1d", limit=1000, sync_live_price=False)
+        if d1 is None or d1.empty:
+            return None
+        d1 = d1.copy()
+        d1["date_str"] = pd.to_datetime(d1["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d")
+        days = pd.to_datetime(df["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d").tolist()
+        cur = df.iloc[-1]
+        out = {
+            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"), "pair": pair, "levels": levels,
+            "candle_ts": int(cur["timestamp"]), "signal": "NEUTRAL", "signal_kind": None, "trigger_zone": None,
+            "trigger_reason": "", "entry": float(cur["close"]), "entry2_sweep": 0.0, "stop_loss": 0.0, "tp1": 0.0, "tp2": 0.0,
+            "setup": f"WAIT: 7d trend {trend} ({ret:+.1f}%) - waiting for 50/200 cross + first 50 EMA bounce",
+        }
+        flags = ema_cross_entry_flags(
+            df["EMA50"].to_numpy(), df["EMA200"].to_numpy(), df["open"].to_numpy(float), df["high"].to_numpy(float),
+            df["low"].to_numpy(float), df["close"].to_numpy(float),
+            ema_cross_gate(weekly_trend_map_from_daily(d1), daily_bias_map_from_daily(d1), days),
+        )
+        side = flags[-1]
+        if side == 0:
+            return self._stamp(out)
+        entry = float(cur["close"])
+        stop = eng.round_asset_price(ema_cross_trail_stop(pair, side, float(cur["EMA200"])), entry)
+        if side * (entry - stop) < entry * EMA_CROSS_MIN_SL_PCT / 100.0:
+            out["setup"] = f"SKIP: 200 EMA SL {abs(entry - stop) / entry * 100:.2f}% < {EMA_CROSS_MIN_SL_PCT:.2f}% minimum"
+            return self._stamp(out)
+        tp1, tp2 = (eng.round_asset_price(x, entry) for x in self._far_targets(side, entry))
+        d = "LONG" if side == 1 else "SHORT"
+        out.update({
+            "signal": d, "signal_kind": "EMA_CROSS_TREND", "trigger_zone": f"15m 50 EMA bounce ({'Bull' if side == 1 else 'Bear'} cross)",
+            "trigger_reason": (
+                f"7d trend {trend} ({ret:+.1f}%) | 15m 50/200 EMA {'cross-up' if side == 1 else 'cross-down'} -> first 50 EMA "
+                f"touch & bounce @ ${entry:,.4f} | SL ${stop:,.4f} (10 ticks beyond 200 EMA, trailing) | no fixed TP"
+            ),
+            "setup": f"{d}: EMA Cross Trend (first 50 EMA bounce, trailing 200 EMA SL)",
+            "entry": eng.round_asset_price(entry, entry), "stop_loss": stop, "tp1": tp1, "tp2": tp2, "trail_ema200": True,
+        })
+        out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+        return self._stamp(out)
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        return Ema50200PullbackStrategy().plan_setups(pair, levels, live_price, margin_inr, leverage, usd_inr)
+
+    def prepare_backtest(self, df, df_daily):
+        df_full = df.attrs.get("df_full_15m") if hasattr(df, "attrs") else None
+        src = df_full if (df_full is not None and not df_full.empty and len(df_full) >= len(df)) else df
+        n = len(df)
+        e50 = src["close"].ewm(span=50, adjust=False).mean().to_numpy()[-n:]
+        e200 = src["close"].ewm(span=200, adjust=False).mean().to_numpy()[-n:]
+        flags = ema_cross_entry_flags(
+            e50, e200, df["open"].to_numpy(float), df["high"].to_numpy(float), df["low"].to_numpy(float), df["close"].to_numpy(float),
+            ema_cross_gate(weekly_trend_map_from_daily(df_daily), daily_bias_map_from_daily(df_daily), df["date_str"].tolist()),
+        )
+        return {"flags": flags, "ema200_15m": e200.tolist(), "pair": str(df.attrs.get("pair", ""))}
+
+    def backtest_has_context(self, candle, ctx):
+        return True
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        side = ctx["flags"][idx] if idx < len(ctx["flags"]) else 0
+        if side == 0:
+            return None
+        entry = float(candle["close"])
+        stop = ema_cross_trail_stop(ctx.get("pair") or "", side, ctx["ema200_15m"][idx])
+        if side * (entry - stop) < entry * EMA_CROSS_MIN_SL_PCT / 100.0:
+            return None
+        tp1, tp2 = self._far_targets(side, entry)
+        return {"direction": "LONG" if side == 1 else "SHORT", "entry": entry, "entry2_sweep": 0.0, "stop": stop,
+                "tp1": tp1, "tp2": tp2, "tp1_label": "Trailing 200 EMA SL", "tp2_label": "Trailing 200 EMA SL",
+                "reason": "EMA Cross Trend: first 50 EMA bounce", "strategy_tag": "EMA Cross Trend", "trail_ema200": True}
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
     ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA] (Recommended)"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),
     ("box_theory", "Box Theory Sweep Only (v27)"),
     ("ema50_200", "15m 50/200 EMA Pullback Only"),
+    ("ema_cross_trend", "EMA Cross Trend: 7d Trend -> 50/200 Cross -> 50 EMA Bounce, 200 EMA Trailing SL (Best on both years)"),
+    ("weekly_trend_ema", "Weekly Trend: 15m 50/200 EMA with 7d Trend Only"),
+    ("weekly_trend_router", "Weekly Trend Router: 7d Trend -> EMA 50/200 | Range -> Box Sweep + RSI"),
 ]
 DEFAULT_AUTOTRADE_MODE = "box_plus_ema50_200_regime"
 
@@ -3264,6 +3963,12 @@ def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
         return ["box_theory"]
     if m == "ema50_200":
         return ["ema50_200"]
+    if m == "weekly_trend_ema":
+        return ["ema50_200"]
+    if m == "ema_cross_trend":
+        return ["ema_cross_trend"]
+    if m == "weekly_trend_router":
+        return ["box_theory", "ema50_200"]
     if m == "box_plus_ema50_200_regime":
         try:
             reg = str(eng.compute_market_regime().get("regime", "RANGING_CHOP"))
@@ -3303,6 +4008,15 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
         allow_bull_ema=True,
     ),
     CombinedPriorityStrategy.id: CombinedPriorityStrategy(include_strategy3_entry=True),
+    "weekly_trend_ema": WeeklyTrendStrategy(
+        sid="weekly_trend_ema", name="Weekly Trend: 15m 50/200 EMA with 7d Trend", short_lbl="Weekly Trend EMA", include_box=False,
+    ),
+    EmaCrossTrendStrategy.id: EmaCrossTrendStrategy(),
+    "box_flip": BoxFlipContinuationStrategy(sid="box_flip", name="Box Flip Continuation (Manual)"),
+    "box_flip_weekly": BoxFlipContinuationStrategy(sid="box_flip_weekly", name="Box Flip Continuation + 7d Trend (Manual)", weekly_aligned=True),
+    "weekly_trend_router": WeeklyTrendStrategy(
+        sid="weekly_trend_router", name="Weekly Trend Router: EMA (Trend) + Box+RSI (Range)", short_lbl="Weekly Router", include_box=True,
+    ),
 }
 DEFAULT_STRATEGY_ID = BoxTheorySweep.id
 
@@ -3315,6 +4029,7 @@ def list_strategies() -> list[Strategy]:
     return [
         STRATEGY_REGISTRY[BoxTheorySweep.id],
         STRATEGY_REGISTRY[Ema50200PullbackStrategy.id],
+        STRATEGY_REGISTRY[EmaCrossTrendStrategy.id],
         STRATEGY_REGISTRY[Ema9Vwap15mStrategy.id],
         STRATEGY_REGISTRY[AtrReversal.id],
         STRATEGY_REGISTRY[Ema9RetestStrategy.id],
