@@ -3972,6 +3972,7 @@ def list_strategies() -> list[Strategy]:
     return [
         STRATEGY_REGISTRY[BoxTheorySweep.id],
         STRATEGY_REGISTRY[Ema50200PullbackStrategy.id],
+        STRATEGY_REGISTRY[EmaCrossTrendStrategy.id],
         STRATEGY_REGISTRY[Ema9Vwap15mStrategy.id],
         STRATEGY_REGISTRY[AtrReversal.id],
         STRATEGY_REGISTRY[Ema9RetestStrategy.id],

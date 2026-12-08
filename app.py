@@ -912,6 +912,12 @@ else:
         )
     )
 
+# AutoTrade Strategy, Daily Session & Strategy Filters render here (top of the sidebar) although they are defined further below
+_sb_strategy_slot = st.sidebar.container(border=True, key="sb_strategy_slot")
+_sb_strategy_slot.html(
+    f'<div style="font-size:0.86rem;font-weight:800;color:{_sb_txt};margin:0 0 2px 0;">AutoTrade Strategy &amp; Risk</div>'
+)
+
 wallet_data = dict(get_cached_balance() or {})
 if _is_staging_env:
     _stg_migrated, _ = coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
@@ -1215,7 +1221,7 @@ def _on_sidebar_autotrade_strategy_change():
     get_cached_signals_scan.clear()
     get_cached_positions.clear()
 
-selected_autotrade_mode = st.sidebar.selectbox(
+selected_autotrade_mode = _sb_strategy_slot.selectbox(
     "AutoTrade Strategy",
     options=_auto_mode_keys,
     format_func=lambda k: _auto_mode_labels.get(k, k),
@@ -1224,7 +1230,7 @@ selected_autotrade_mode = st.sidebar.selectbox(
     help="Select what 24/7 AutoTrade & the default Scanner run: Regime-Adaptive (Box Sweep in all markets + Auto Bull/Bear 15m 50/200 EMA in Strong Trends, paused in Chop), Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
 )
 _sess_cfg = coindcx_engine.get_daily_session_settings(_auto_cfg)
-with st.sidebar.expander(
+with _sb_strategy_slot.expander(
     f"Daily Session {'ON' if _sess_cfg['enabled'] else 'OFF'} (Target / Loss / Risk Sizing)",
     icon=":material/flag:",
 ):
@@ -1252,7 +1258,7 @@ with st.sidebar.expander(
         get_cached_signals_scan.clear()
         st.toast("Daily Session settings saved for the AutoTrade daemon.")
 
-with st.sidebar.expander("Strategy Filters (opt-in)", icon=":material/tune:"):
+with _sb_strategy_slot.expander("Strategy Filters (opt-in)", icon=":material/tune:"):
     st.caption("Off by default. Saved to the AutoTrade config and used by the 24/7 daemon, Signals & Backtest defaults.")
     _sb_tuning_saved = strategy_registry.get_strategy_tuning()
     _sb_tuning_new = _render_strategy_tuning_inputs("sb_tuning", _sb_tuning_saved)
@@ -1265,7 +1271,7 @@ _live_regime_info = get_cached_market_regime()
 _active_mode_strats = strategy_registry.autotrade_mode_strategy_ids(selected_autotrade_mode)
 _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
-st.sidebar.html(
+_sb_strategy_slot.html(
     f'<div style="font-size:0.78rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
     f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">Mode:</b> <code>{_auto_mode_labels.get(selected_autotrade_mode, selected_autotrade_mode)}</code></div>'
     f'<div style="margin-top:4px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
@@ -1634,6 +1640,16 @@ st.html(f"""
     div[data-testid="stSidebarUserContent"] {{
         background: transparent !important;
         color: {text_color} !important;
+    }}
+    /* Keep the long sidebar scrollable (desktop, touch & trackpad) */
+    div[data-testid="stSidebarContent"] {{
+        height: 100% !important;
+        max-height: 100vh !important;
+        overflow-y: auto !important;
+        overflow-x: hidden !important;
+        overscroll-behavior: contain !important;
+        -webkit-overflow-scrolling: touch !important;
+        padding-bottom: 4rem !important;
     }}
     section[data-testid="stSidebar"] h1,
     section[data-testid="stSidebar"] h2,
