@@ -2887,7 +2887,8 @@ if active_section == "⚡ Signals":
         st.caption(
             "Every input behind an AutoTrade trigger, from the same data & rules the strategies use: "
             "**7d Trend** (completed daily close vs 7 days earlier, ±4%) • **Daily Bias** (prev daily close vs Daily 50/200 EMA) • "
-            "**15m 50/200** state & bars since the last cross • **EMA Cross Setup** stage • distance to the 15m 50 EMA (entry touch) • "
+            "**15m 50/200** state & bars since the last cross • **EMA Cross Setup** stage (**CHoCH (EMA)** = the last 15m 50/200 cross went against the 7d trend: "
+            "short-term change of character, no EMA Cross trade until a new cross back with the trend) • distance to the 15m 50 EMA (entry touch) • "
             "**SL** distance to the 15m 200 EMA ±10 ticks (min 0.15%) • **RSI(14)** 15m (Box: Short ≥55 / Long ≤45) • Box Zone & levels."
         )
         _tone_of = {"UP": "bull", "DOWN": "bear", "BULLISH": "bull", "BEARISH": "bear"}
@@ -2925,7 +2926,7 @@ if active_section == "⚡ Signals":
                     size=9,
                 )
                 _stg = dg["setup"]
-                _stg_tone = "bull" if _stg.startswith("ENTRY") else ("blue" if _stg.startswith("ARMED") else ("bear" if _stg.startswith("BLOCKED") else "neutral"))
+                _stg_tone = "bull" if _stg.startswith("ENTRY") else ("blue" if _stg.startswith("ARMED") else ("bear" if _stg.startswith("BLOCKED") else ("amber" if _stg.startswith("CHoCH") else "neutral")))
                 setup_lbl = ui_icons.orb_3d(_stg_tone, _stg, size=9)
                 d50_lbl = f"{dg['dist50_pct']:+.2f}%"
                 _sl_d = float(dg["sl_dist_pct"])

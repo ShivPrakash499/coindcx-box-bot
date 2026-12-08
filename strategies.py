@@ -3771,7 +3771,7 @@ def signal_trigger_diagnostics(pair: str) -> dict:
         elif cross_side == side_trend and stt["last_entry_i"] > stt["last_cross_i"]:
             setup = "USED: wait next cross"
         elif cross_side and cross_side != side_trend:
-            setup = "WAIT: cross vs 7d trend"
+            setup = "CHoCH (EMA): 15m vs 7d trend"
         else:
             setup = "WAIT: no cross yet"
         if setup.startswith(("ARMED", "ENTRY")) and ((today_bias == "BEARISH" and side_trend == 1) or (today_bias == "BULLISH" and side_trend == -1)):
