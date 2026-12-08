@@ -554,6 +554,8 @@ class Strategy:
         if d is not None:
             d.setdefault("strategy_id", self.id)
             d.setdefault("strategy_name", self.name)
+            if self.id in ("box_theory", "ema50_200") and d.get("signal") in ("LONG", "SHORT") and d.get("pair") and "quality_grade" not in d:
+                _attach_signal_quality(self.id, d)
         return d
 
 
@@ -2752,8 +2754,11 @@ class Ema50200PullbackStrategy(Strategy):
 
 
 # ----------------------------------------------------------------------------------------------
-# Strategy 5 (Manual Only): 15m 9 EMA + Weekly VWAP Strategy (v3.1)
+# Strategy 5 (Manual Only): 15m 21 EMA x Weekly/Daily VWAP Strategy (v4: 9 EMA -> 21 EMA)
 # ----------------------------------------------------------------------------------------------
+EMA_VWAP_FAST_SPAN = 21  # fast EMA crossing the anchored VWAP (was 9 EMA up to v3.1)
+
+
 def _price_precision(px: float) -> int:
     p = abs(float(px or 0.0))
     if p >= 1000.0:
@@ -2829,7 +2834,7 @@ def _kaufman_er(close_arr: np.ndarray, period: int) -> np.ndarray:
 
 
 def _compute_1h_htf_from_15m(df_15m: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    """Resamples 15m -> completed 1H bars and aligns 1H Weekly VWAP trend & 21 EMA causally."""
+    """Resamples 15m -> completed 1H bars and aligns 1H VWAP trend & 21 EMA causally."""
     n = len(df_15m)
     neutral_out = (np.full(n, "NEUTRAL_HTF", dtype=object), np.zeros(n, dtype=np.float64))
     if n < 8:
@@ -2874,7 +2879,7 @@ def _compute_1h_htf_from_15m(df_15m: pd.DataFrame) -> tuple[np.ndarray, np.ndarr
     htf_close = df_htf["close"].to_numpy(dtype=np.float64)
     htf_ema21 = pd.Series(htf_close).ewm(span=21, adjust=False).mean().to_numpy(dtype=np.float64)
 
-    # v3.1 Fix 2: Net 3-bar slope (v[t] > v[t-2]) on completed 1H Weekly VWAP
+    # v3.1 Fix 2: Net 3-bar slope (v[t] > v[t-2]) on completed 1H VWAP
     valid = bsr_htf >= 2
     prev2_v = np.roll(htf_vwap, 2)
     rising = valid & (htf_vwap > prev2_v)
@@ -2912,7 +2917,7 @@ def compute_15m_9ema_vwap_plan(
     df_15m: pd.DataFrame | None = None,
 ) -> dict:
     """
-    Computes 15m 9 EMA + Weekly VWAP setup plans (BUY & SELL) and v3.1 Breakout / Pullback
+    Computes 15m 21 EMA + VWAP setup plans (BUY & SELL) and v3.1 Breakout / Pullback
     signals for manual execution on Signals, Execute, and Chart tabs (never AutoTraded).
     """
     df = df_15m if (df_15m is not None and not df_15m.empty) else _closed_15m(pair, limit=700)
@@ -2931,7 +2936,7 @@ def compute_15m_9ema_vwap_plan(
         else np.ones(len(d), dtype=np.float64)
     )
 
-    ema9 = pd.Series(closes).ewm(span=9, adjust=False).mean().to_numpy(dtype=np.float64)
+    ema9 = pd.Series(closes).ewm(span=EMA_VWAP_FAST_SPAN, adjust=False).mean().to_numpy(dtype=np.float64)
     vwap, vwap_std, bsr = _compute_weekly_vwap_and_std(d, anchor=get_strategy_tuning().get("ema9_vwap_anchor", "W"))
     upper_05 = vwap + 0.50 * vwap_std
     lower_05 = vwap - 0.50 * vwap_std
@@ -2955,7 +2960,7 @@ def compute_15m_9ema_vwap_plan(
     with np.errstate(divide="ignore", invalid="ignore"):
         rvwap_24h_slope = np.where((lb_roll > 0) & (ref_rvwap > 0.0), (rvwap_24h - ref_rvwap) / ref_rvwap, 0.0)
 
-    # v3.1 Fix 1: Weekly VWAP direction + 24h rolling VWAP magnitude
+    # v3.1 Fix 1: VWAP direction + 24h rolling VWAP magnitude
     bull_slope_ok = (lb_eff > 0) & (vwap > ref_vwap) & (rvwap_24h_slope >= slope_min)
     bear_slope_ok = (lb_eff > 0) & (vwap < ref_vwap) & (rvwap_24h_slope <= -slope_min)
     flat_slope = ~(bull_slope_ok | bear_slope_ok)
@@ -3089,7 +3094,7 @@ def compute_15m_9ema_vwap_plan(
 
     buy_plan = {
         "direction": "BUY",
-        "setup": "15m 9 EMA + Weekly VWAP Bullish Setup (Manual Only)",
+        "setup": "15m 21 EMA + VWAP Bullish Setup (Manual Only)",
         "entry": buy_entry,
         "entry2_sweep": 0.0,
         "stop_loss": buy_sl,
@@ -3097,7 +3102,7 @@ def compute_15m_9ema_vwap_plan(
         "tp2": buy_tp2,
         **buy_m,
         "strategy_id": "ema9_vwap_15m",
-        "strategy_name": "15m 9 EMA + VWAP (Manual)",
+        "strategy_name": "15m 21 EMA + VWAP (Manual)",
         "manual_only": True,
         "ema9": round(e9_val, prec),
         "vwap": round(vwap_val, prec),
@@ -3107,13 +3112,13 @@ def compute_15m_9ema_vwap_plan(
         "htf_ema21": round(htf_e21_val, prec) if htf_e21_val > 0 else 0.0,
         "regime": reg_val,
         "trigger_reason": (
-            f"15m 9 EMA (${e9_val:.{prec}f}) > Weekly VWAP (${vwap_val:.{prec}f}) • "
+            f"15m 21 EMA (${e9_val:.{prec}f}) > VWAP (${vwap_val:.{prec}f}) • "
             f"+0.5σ ${u05_val:.{prec}f} • {htf_tr_val} (Manual Only)"
         ),
     }
     sell_plan = {
         "direction": "SELL",
-        "setup": "15m 9 EMA + Weekly VWAP Bearish Setup (Manual Only)",
+        "setup": "15m 21 EMA + VWAP Bearish Setup (Manual Only)",
         "entry": sell_entry,
         "entry2_sweep": 0.0,
         "stop_loss": sell_sl,
@@ -3121,7 +3126,7 @@ def compute_15m_9ema_vwap_plan(
         "tp2": sell_tp2,
         **sell_m,
         "strategy_id": "ema9_vwap_15m",
-        "strategy_name": "15m 9 EMA + VWAP (Manual)",
+        "strategy_name": "15m 21 EMA + VWAP (Manual)",
         "manual_only": True,
         "ema9": round(e9_val, prec),
         "vwap": round(vwap_val, prec),
@@ -3131,7 +3136,7 @@ def compute_15m_9ema_vwap_plan(
         "htf_ema21": round(htf_e21_val, prec) if htf_e21_val > 0 else 0.0,
         "regime": reg_val,
         "trigger_reason": (
-            f"15m 9 EMA (${e9_val:.{prec}f}) < Weekly VWAP (${vwap_val:.{prec}f}) • "
+            f"15m 21 EMA (${e9_val:.{prec}f}) < VWAP (${vwap_val:.{prec}f}) • "
             f"-0.5σ ${l05_val:.{prec}f} • {htf_tr_val} (Manual Only)"
         ),
     }
@@ -3160,12 +3165,12 @@ def compute_15m_9ema_vwap_plan(
 
 class Ema9Vwap15mStrategy(Strategy):
     id = "ema9_vwap_15m"
-    name = "15m 9 EMA + VWAP (Manual)"
-    short = "9 EMA + VWAP (Manual)"
-    timeframe = "15m 9 EMA + Weekly VWAP Breakout & Pullback (Manual Only)"
+    name = "15m 21 EMA + VWAP (Manual)"
+    short = "21 EMA + VWAP (Manual)"
+    timeframe = "15m 21 EMA x Weekly/Daily VWAP Breakout & Pullback (Manual Only)"
     description = (
-        "Manual-Only 15m 9 EMA + Weekly VWAP strategy (v3.1). Emits live LONG/SHORT signals on "
-        "±0.5σ VWAP expansion breakouts (Setup B) or 9 EMA pullbacks in aligned 1H HTF trends (Setup A), "
+        "Manual-Only 15m 21 EMA + VWAP strategy (v3.1). Emits live LONG/SHORT signals on "
+        "±0.5σ VWAP expansion breakouts (Setup B) or 21 EMA pullbacks in aligned 1H HTF trends (Setup A), "
         "with Hard-CHOP filtering. Never AutoTraded."
     )
     tp1_name, tp2_name = "TP1 (50% Book @ 1.5R)", "TP2 (50% Runner @ 3R / 1H 21 EMA)"
@@ -3177,7 +3182,7 @@ class Ema9Vwap15mStrategy(Strategy):
         df = _closed_15m(pair, limit=700)
         if df is not None and not df.empty and len(df) >= 25:
             d = df.sort_values("timestamp").reset_index(drop=True)
-            e9 = float(d["close"].ewm(span=9, adjust=False).mean().iloc[-1])
+            e9 = float(d["close"].ewm(span=EMA_VWAP_FAST_SPAN, adjust=False).mean().iloc[-1])
             vwap_arr, vstd_arr, _ = _compute_weekly_vwap_and_std(d, anchor=get_strategy_tuning().get("ema9_vwap_anchor", "W"))
             htf_tr_arr, htf_e21_arr = _compute_1h_htf_from_15m(d)
             vw = float(vwap_arr[-1])
@@ -3217,24 +3222,24 @@ class Ema9Vwap15mStrategy(Strategy):
             sig_dir, sig_kind = "LONG", "EMA9_VWAP_BREAKOUT"
             trig_reason = (
                 f"15m ±0.5σ VWAP Expansion Breakout LONG: Close > +0.5σ (${plan['vwap_upper_05']:.{prec}f}) "
-                f"& 9 EMA (${e9:.{prec}f}) > Weekly VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
+                f"& 21 EMA (${e9:.{prec}f}) > VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
             )
         elif plan["breakout_short"]:
             sig_dir, sig_kind = "SHORT", "EMA9_VWAP_BREAKOUT"
             trig_reason = (
                 f"15m ±0.5σ VWAP Expansion Breakout SHORT: Close < -0.5σ (${plan['vwap_lower_05']:.{prec}f}) "
-                f"& 9 EMA (${e9:.{prec}f}) < Weekly VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
+                f"& 21 EMA (${e9:.{prec}f}) < VWAP (${vw:.{prec}f}) [{htf_tr}] (Manual Only)"
             )
         elif plan["pullback_long"]:
             sig_dir, sig_kind = "LONG", "EMA9_VWAP_PULLBACK"
             trig_reason = (
-                f"15m 9 EMA (${e9:.{prec}f}) Pullback Bounce above Weekly VWAP (${vw:.{prec}f}) "
+                f"15m 21 EMA (${e9:.{prec}f}) Pullback Bounce above VWAP (${vw:.{prec}f}) "
                 f"[{htf_tr}] (Manual Only)"
             )
         elif plan["pullback_short"]:
             sig_dir, sig_kind = "SHORT", "EMA9_VWAP_PULLBACK"
             trig_reason = (
-                f"15m 9 EMA (${e9:.{prec}f}) Pullback Rejection below Weekly VWAP (${vw:.{prec}f}) "
+                f"15m 21 EMA (${e9:.{prec}f}) Pullback Rejection below VWAP (${vw:.{prec}f}) "
                 f"[{htf_tr}] (Manual Only)"
             )
 
@@ -3246,7 +3251,7 @@ class Ema9Vwap15mStrategy(Strategy):
             **p_side,
             "signal": sig_dir,
             "signal_kind": sig_kind,
-            "trigger_zone": f"15m 9 EMA + Weekly VWAP ({'Bullish' if sig_dir == 'LONG' else 'Bearish'})",
+            "trigger_zone": f"15m 21 EMA + VWAP ({'Bullish' if sig_dir == 'LONG' else 'Bearish'})",
             "trigger_reason": trig_reason,
             "candle_ts": plan["candle_ts"],
             "levels": levels,
@@ -3269,9 +3274,9 @@ class Ema9Vwap15mStrategy(Strategy):
             return []
         badges = []
         if levels.get("EMA9_15M"):
-            badges.append(("15m 9 EMA", levels["EMA9_15M"]))
+            badges.append(("15m 21 EMA", levels["EMA9_15M"]))
         if levels.get("VWAP_WEEKLY"):
-            badges.append(("Weekly VWAP", levels["VWAP_WEEKLY"]))
+            badges.append(("VWAP", levels["VWAP_WEEKLY"]))
         if levels.get("HTF_1H_EMA21"):
             badges.append(("1H 21 EMA", levels["HTF_1H_EMA21"]))
         return badges
@@ -3408,12 +3413,199 @@ class BoxPlusEma50200Strategy(Strategy):
         return self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
 
 
+# ----------------------------------------------------------------------------------------------
+# Weekly Trend routing (7-day completed-daily-close trend) + Box RSI confirmation
+#   Research (365d, 12 coins, risk-sized Daily Session): 15m 50/200 EMA only in the 7d trend direction was
+#   the best AutoTrade setup; Box Sweep only paid with RSI confirmation in RANGE weeks.
+# ----------------------------------------------------------------------------------------------
+WEEKLY_TREND_LOOKBACK_DAYS = 7
+WEEKLY_TREND_THRESHOLD_PCT = 4.0
+BOX_RSI_SHORT_MIN = 55.0
+BOX_RSI_LONG_MAX = 45.0
+WEEKLY_MODES = ("weekly_trend_ema", "weekly_trend_router")
+
+
+def classify_weekly_trend(completed_closes: list[float]) -> tuple[str, float]:
+    """UP / DOWN / RANGE from the last completed daily close vs the close 7 days earlier (zero lookahead)."""
+    n = WEEKLY_TREND_LOOKBACK_DAYS
+    if len(completed_closes) < n + 1 or float(completed_closes[-1 - n]) <= 0:
+        return "RANGE", 0.0
+    ret = (float(completed_closes[-1]) / float(completed_closes[-1 - n]) - 1.0) * 100.0
+    if ret >= WEEKLY_TREND_THRESHOLD_PCT:
+        return "UP", ret
+    if ret <= -WEEKLY_TREND_THRESHOLD_PCT:
+        return "DOWN", ret
+    return "RANGE", ret
+
+
+def live_weekly_trend(pair: str) -> tuple[str, float]:
+    """Live 7d trend for `pair` using completed daily candles (excludes today's forming candle)."""
+    try:
+        d = eng.fetch_coindcx_candles(pair=pair, interval="1d", limit=40, sync_live_price=False)
+        if d is None or len(d) < WEEKLY_TREND_LOOKBACK_DAYS + 2:
+            return "RANGE", 0.0
+        return classify_weekly_trend(d["close"].astype(float).tolist()[:-1])
+    except Exception:
+        return "RANGE", 0.0
+
+
+def weekly_trend_map_from_daily(df_daily: pd.DataFrame) -> dict:
+    """Backtest: date_str -> (trend, ret%) using daily closes completed before that day."""
+    out = {}
+    if df_daily is None or df_daily.empty or "date_str" not in df_daily.columns:
+        return out
+    closes = df_daily["close"].astype(float).tolist()
+    dates = df_daily["date_str"].tolist()
+    for i in range(WEEKLY_TREND_LOOKBACK_DAYS + 1, len(closes)):
+        out[dates[i]] = classify_weekly_trend(closes[:i])
+    return out
+
+
+def _rsi14(closes) -> np.ndarray:
+    c = np.asarray(closes, dtype=np.float64)
+    d = np.diff(c, prepend=c[0])
+    up = pd.Series(np.maximum(d, 0.0)).ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    dn = pd.Series(np.maximum(-d, 0.0)).ewm(alpha=1.0 / 14.0, adjust=False).mean()
+    return (100.0 - 100.0 / (1.0 + up / dn.replace(0.0, 1e-12))).to_numpy()
+
+
+def live_rsi14_15m(pair: str) -> float:
+    """RSI(14) of the last closed 15m candle (the Box confirmation candle)."""
+    try:
+        df = _closed_15m(pair, 300)
+        return float(_rsi14(df["close"].to_numpy())[-1]) if df is not None and len(df) > 20 else 50.0
+    except Exception:
+        return 50.0
+
+
+def box_rsi_confirms(direction: str, rsi_val: float) -> bool:
+    d = str(direction or "").upper()
+    return (d == "SHORT" and rsi_val >= BOX_RSI_SHORT_MIN) or (d == "LONG" and rsi_val <= BOX_RSI_LONG_MAX)
+
+
+def weekly_mode_allows(mode: str, strategy_id: str, pair: str, direction: str) -> tuple[bool, str]:
+    """Weekly Trend modes: EMA 50/200 only with the 7d trend; Router also allows Box Sweep in RANGE weeks with RSI."""
+    trend, ret = live_weekly_trend(pair)
+    d = str(direction or "").upper()
+    lbl = f"7d trend {trend} ({ret:+.1f}%)"
+    if strategy_id == "ema50_200":
+        ok = (trend == "UP" and d == "LONG") or (trend == "DOWN" and d == "SHORT")
+        return ok, f"{lbl}: EMA {d} {'with' if ok else 'against / no'} weekly trend"
+    if strategy_id == "box_theory" and mode == "weekly_trend_router":
+        if trend != "RANGE":
+            return False, f"{lbl}: Box Sweep only trades RANGE weeks"
+        r = live_rsi14_15m(pair)
+        ok = box_rsi_confirms(d, r)
+        return ok, f"{lbl}: Box {d} RSI {r:.0f} {'confirms' if ok else 'does not confirm'}"
+    return False, f"{lbl}: {strategy_id} not used in {mode}"
+
+
+def _attach_signal_quality(strategy_id: str, sig: dict) -> None:
+    """Manual-trade context from the research: 7d trend alignment (+ RSI for Box) -> grade A-D on the signal."""
+    try:
+        pair, d = sig["pair"], str(sig["signal"]).upper()
+        trend, ret = live_weekly_trend(pair)
+        with_trend = (trend == "UP" and d == "LONG") or (trend == "DOWN" and d == "SHORT")
+        if strategy_id == "ema50_200":
+            grade, why = ("A", "with 7d trend") if with_trend else (("C", "7d range") if trend == "RANGE" else ("D", "against 7d trend"))
+        else:
+            rsi = live_rsi14_15m(pair)
+            sig["rsi14"] = round(rsi, 1)
+            ok = box_rsi_confirms(d, rsi)
+            if trend == "RANGE":
+                grade, why = ("A", f"7d range + RSI {rsi:.0f} confirms") if ok else ("B", f"7d range, RSI {rsi:.0f} not confirming")
+            else:
+                grade, why = ("C", f"trend week ({'with' if with_trend else 'against'} 7d trend), RSI {rsi:.0f}") if with_trend else ("D", f"against 7d trend, RSI {rsi:.0f}")
+        sig["weekly_trend"] = f"{trend} ({ret:+.1f}%)"
+        sig["quality_grade"] = grade
+        sig["quality_note"] = why
+        if sig.get("trigger_reason"):
+            sig["trigger_reason"] = f"{sig['trigger_reason']} | Quality {grade}: {why} (7d {ret:+.1f}%)"
+    except Exception:
+        pass
+
+
+class WeeklyTrendStrategy(Strategy):
+    """AutoTrade/backtest router: 7d UP/DOWN -> 15m 50/200 EMA with the trend; RANGE -> Box Sweep + RSI (router only)."""
+    daily_warmup_days = 1000
+    tp1_name, tp2_name = "TP1 (50% Book)", "TP2 (50% Runner)"
+    uses_live_price = True
+
+    def __init__(self, sid: str, name: str, short_lbl: str, include_box: bool):
+        self.id = sid
+        self.name = name
+        self.short = short_lbl
+        self.include_box = include_box
+        self.timeframe = "7d Trend -> 15m 50/200 EMA" + (" | RANGE -> Box Sweep + RSI" if include_box else "")
+        self.description = (
+            "Weekly Trend routing: trades the 15m 50/200 EMA Pullback only in the direction of the 7-day trend "
+            f"(completed daily close vs 7 days earlier, +/-{WEEKLY_TREND_THRESHOLD_PCT:.0f}%)"
+            + (f"; in RANGE weeks trades Box Sweep only when 15m RSI confirms (Short >= {BOX_RSI_SHORT_MIN:.0f}, Long <= {BOX_RSI_LONG_MAX:.0f})." if include_box else ".")
+        )
+        self.s1 = BoxTheorySweep()
+        self.s4 = Ema50200PullbackStrategy(allow_bear=True, allow_bull=True)
+
+    def compute_levels(self, pair):
+        return self.s4.compute_levels(pair)
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = False):
+        levels = levels or self.compute_levels(pair)
+        sig4 = self.s4.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
+        if sig4 and sig4.get("signal") in ("LONG", "SHORT") and weekly_mode_allows(self.id, "ema50_200", pair, sig4["signal"])[0]:
+            return sig4
+        if self.include_box:
+            sig1 = self.s1.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
+            if sig1 and sig1.get("signal") in ("LONG", "SHORT") and weekly_mode_allows(self.id, "box_theory", pair, sig1["signal"])[0]:
+                return sig1
+            return sig1 if (sig1 and sig1.get("signal") == "NEUTRAL") else (sig4 or sig1)
+        return sig4
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        return self.s1.plan_setups(pair, levels, live_price, margin_inr, leverage, usd_inr)
+
+    def chart_lines(self, levels, plan=None):
+        return self.s4.chart_lines(levels, plan)
+
+    def metric_badges(self, levels):
+        return self.s1.metric_badges(levels) + self.s4.metric_badges(levels)
+
+    def level_rows(self, levels, live_price):
+        return self.s1.level_rows(levels, live_price)
+
+    def prepare_backtest(self, df, df_daily):
+        ctx1 = self.s1.prepare_backtest(df, df_daily)
+        df_full = df.attrs.get("df_full_15m") if hasattr(df, "attrs") else None
+        src = df_full if (df_full is not None and not df_full.empty and len(df_full) >= len(df)) else df
+        rsi = _rsi14(src["close"].to_numpy())[-len(df):].tolist()
+        return {"ctx1": ctx1, "ctx4": self.s4.prepare_backtest(df, df_daily), "boxes": ctx1["boxes"],
+                "weekly": weekly_trend_map_from_daily(df_daily), "rsi14": rsi}
+
+    def backtest_has_context(self, candle, ctx):
+        return self.s1.backtest_has_context(candle, ctx["ctx1"])
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        trend = (ctx.get("weekly") or {}).get(candle["date_str"], ("RANGE", 0.0))[0]
+        if trend in ("UP", "DOWN"):
+            e4 = self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
+            if e4 and ((trend == "UP" and e4.get("direction") == "LONG") or (trend == "DOWN" and e4.get("direction") == "SHORT")):
+                return e4
+            return None
+        if self.include_box:
+            e1 = self.s1.backtest_entry(idx, candle, ctx["ctx1"], records)
+            rsi = ctx["rsi14"][idx] if idx < len(ctx.get("rsi14") or []) else 50.0
+            if e1 and box_rsi_confirms(e1.get("direction"), rsi):
+                return e1
+        return None
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
     ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA] (Recommended)"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),
     ("box_theory", "Box Theory Sweep Only (v27)"),
     ("ema50_200", "15m 50/200 EMA Pullback Only"),
+    ("weekly_trend_ema", "Weekly Trend: 15m 50/200 EMA with 7d Trend Only (Research Best)"),
+    ("weekly_trend_router", "Weekly Trend Router: 7d Trend -> EMA 50/200 | Range -> Box Sweep + RSI"),
 ]
 DEFAULT_AUTOTRADE_MODE = "box_plus_ema50_200_regime"
 
@@ -3436,6 +3628,10 @@ def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
         return ["box_theory"]
     if m == "ema50_200":
         return ["ema50_200"]
+    if m == "weekly_trend_ema":
+        return ["ema50_200"]
+    if m == "weekly_trend_router":
+        return ["box_theory", "ema50_200"]
     if m == "box_plus_ema50_200_regime":
         try:
             reg = str(eng.compute_market_regime().get("regime", "RANGING_CHOP"))
@@ -3475,6 +3671,12 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
         allow_bull_ema=True,
     ),
     CombinedPriorityStrategy.id: CombinedPriorityStrategy(include_strategy3_entry=True),
+    "weekly_trend_ema": WeeklyTrendStrategy(
+        sid="weekly_trend_ema", name="Weekly Trend: 15m 50/200 EMA with 7d Trend", short_lbl="Weekly Trend EMA", include_box=False,
+    ),
+    "weekly_trend_router": WeeklyTrendStrategy(
+        sid="weekly_trend_router", name="Weekly Trend Router: EMA (Trend) + Box+RSI (Range)", short_lbl="Weekly Router", include_box=True,
+    ),
 }
 DEFAULT_STRATEGY_ID = BoxTheorySweep.id
 

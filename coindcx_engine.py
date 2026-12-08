@@ -4665,6 +4665,10 @@ _AUTOTRADE_CFG_MEM_CACHE = _PERSIST.setdefault("autotrade_cfg_cache", {"mtime": 
 # Keys that must survive a Streamlit Cloud restart (persisted per deployment to the Google Sheet)
 _DURABLE_AUTOTRADE_KEYS = (
     "enabled",
+    "daily_session_enabled",
+    "daily_target_pct",
+    "daily_loss_pct",
+    "session_risk_frac",
     "paper_autotrade_enabled",
     "email_alerts_enabled",
     "autotrade_strategy_mode",
@@ -5110,6 +5114,10 @@ def get_autotrade_config() -> dict:
         "fixed_risk_sizing_enabled": False,
         "fixed_risk_pct": DEFAULT_FIXED_RISK_PCT,
         "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
+        "daily_session_enabled": False,
+        "daily_target_pct": DEFAULT_DAILY_TARGET_PCT,
+        "daily_loss_pct": DEFAULT_DAILY_LOSS_PCT,
+        "session_risk_frac": DEFAULT_SESSION_RISK_FRAC,
         "wallet_balance_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else DEFAULT_WALLET_INR,
         "single_trade_margin_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else round(DEFAULT_WALLET_INR * _eff_alloc, 2),
         "user_custom_margin": False,
@@ -6746,6 +6754,63 @@ def unlock_autotrade_daily_loss_stop(wallet: dict | None = None) -> dict:
     return ds
 
 
+# Daily Session mode (opt-in): risk-sized entries + daily profit target / loss limit on the Box trading day
+DEFAULT_DAILY_TARGET_PCT = 5.0
+DEFAULT_DAILY_LOSS_PCT = 2.5
+DEFAULT_SESSION_RISK_FRAC = 1.0  # 1.0 = one full SL uses the whole daily loss limit; 0.5 = two attempts
+SESSION_MAX_LEVERAGE = 5
+SESSION_ROUND_TRIP_FEE_PCT = (0.0002 + 0.0005) * 1.18  # maker entry + taker SL exit (incl. 18% GST)
+
+
+def _session_target_hit(session: dict, start: float, cur: float, label: str) -> tuple[bool, str]:
+    if not session.get("enabled") or session.get("target_pct", 0.0) <= 0 or start <= 0:
+        return False, ""
+    gain = cur - start
+    target = start * session["target_pct"] / 100.0
+    if gain >= target:
+        return True, (
+            f"Daily Session Target Hit ({label}): +₹{gain:,.2f} today (start ₹{start:,.2f}, target "
+            f"+{session['target_pct']:.1f}% = ₹{target:,.2f}). New trades paused until 05:30 AM IST Box refresh (00:00 UTC)."
+        )
+    return False, ""
+
+
+def get_daily_session_settings(cfg: dict | None = None) -> dict:
+    """Returns the Daily Session settings (enabled, target %, loss %, risk fraction) from the AutoTrade config."""
+    c = cfg if isinstance(cfg, dict) else get_autotrade_config()
+    return {
+        "enabled": bool(c.get("daily_session_enabled", False)),
+        "target_pct": max(0.0, float(c.get("daily_target_pct", DEFAULT_DAILY_TARGET_PCT) or 0.0)),
+        "loss_pct": max(0.1, float(c.get("daily_loss_pct", DEFAULT_DAILY_LOSS_PCT) or DEFAULT_DAILY_LOSS_PCT)),
+        "risk_frac": min(1.0, max(0.1, float(c.get("session_risk_frac", DEFAULT_SESSION_RISK_FRAC) or DEFAULT_SESSION_RISK_FRAC))),
+    }
+
+
+def compute_session_risk_margin_inr(
+    entry_px: float,
+    sl_px: float,
+    leverage: int,
+    day_start_inr: float,
+    day_loss_inr: float,
+    session: dict,
+) -> tuple[float, str]:
+    """Margin so that a full SL (+ round-trip fees) loses at most `risk_frac` x the remaining daily loss budget."""
+    if entry_px <= 0 or sl_px <= 0 or day_start_inr <= 0:
+        return 0.0, "Daily Session sizing: missing entry/SL/day-start wallet"
+    limit = day_start_inr * session["loss_pct"] / 100.0
+    remaining = limit - max(0.0, day_loss_inr)
+    risk_amt = min(limit * session["risk_frac"], remaining)
+    if risk_amt <= 0:
+        return 0.0, f"Daily Session: daily loss budget ₹{limit:,.2f} already used"
+    sl_pct = abs(entry_px - sl_px) / entry_px
+    notional = risk_amt / (sl_pct + SESSION_ROUND_TRIP_FEE_PCT)
+    margin = notional / max(1, int(leverage))
+    return round(margin, 2), (
+        f"Daily Session sizing: risk ₹{risk_amt:,.2f} ({session['risk_frac'] * 100:.0f}% of ₹{limit:,.2f} day limit) / "
+        f"SL {sl_pct * 100:.2f}% -> notional ₹{notional:,.0f} (margin ₹{margin:,.2f} @ {leverage}x)"
+    )
+
+
 def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, dict]:
     """
     Live & Staging-Paper 5% Daily Loss Stop (Box trading day 05:30 AM IST -> 05:30 AM IST / 00:00 UTC):
@@ -6760,6 +6825,9 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
     pct = float(getattr(_strategies, "DAILY_WALLET_LOSS_STOP_PCT", 5.0) or 5.0)
     today = get_box_trading_day_str()
     cfg = get_autotrade_config()
+    session = get_daily_session_settings(cfg)
+    if session["enabled"]:
+        pct = session["loss_pct"]
     is_stg_paper = (
         isinstance(wallet, dict) and bool(wallet.get("is_paper_wallet"))
     ) or (
@@ -6784,6 +6852,9 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
             "date": today, "day_start_inr": start, "current_inr": cur,
             "loss_inr": round(loss, 2), "limit_inr": round(limit, 2), "is_paper_wallet": True,
         }
+        _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Staging Paper")
+        if _tgt_hit:
+            return True, _tgt_msg, {**info, "daily_target_hit": True}
         if loss >= limit:
             if cfg.get("daily_loss_stop_hit") != today:
                 save_autotrade_config({"daily_loss_stop_hit": today})
@@ -6810,6 +6881,9 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
     loss = start - cur
     limit = start * pct / 100.0
     info = {"date": today, "day_start_inr": start, "current_inr": cur, "loss_inr": round(loss, 2), "limit_inr": round(limit, 2)}
+    _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Live")
+    if _tgt_hit:
+        return True, _tgt_msg, {**info, "daily_target_hit": True}
     if loss >= limit:
         if cfg.get("daily_loss_stop_hit") != today:
             save_autotrade_config({"daily_loss_stop_hit": today})
@@ -7046,6 +7120,10 @@ def execute_autotrade_two_entry_signal(
                 f"AutoTrade Mode Guard: Bear-Only 15m 50/200 EMA mode skips {norm_dir} EMA entries on {pair} "
                 f"(switch to Combo: Regime-Adaptive or Bull & Bear EMA to enable Bullish EMA Longs)."
             ), {"strategy_id": sig_strat_id, "mode": auto_mode, "direction": norm_dir}
+        if auto_mode in getattr(_strat_mod, "WEEKLY_MODES", ()):
+            _wk_ok, _wk_why = _strat_mod.weekly_mode_allows(auto_mode, sig_strat_id, pair, norm_dir)
+            if not _wk_ok:
+                return False, f"Weekly Trend Mode Guard: {_wk_why}; skipping {pair}.", {"strategy_id": sig_strat_id, "mode": auto_mode}
         if auto_mode == "box_plus_ema50_200_regime" and sig_strat_id == "ema50_200":
             # Daemon v33 Regime-Adaptive: Box Sweep active in all 3 regimes; 15m 50/200 EMA gated by regime
             reg_info = compute_market_regime()
@@ -7155,6 +7233,21 @@ def execute_autotrade_two_entry_signal(
 
     # Daemon v33 Sizing: 100% Single-Slot Maker Limit margin (full 1/3 wallet or Sidebar margin;
     # Arm E 1.5% risk shrink and Box R:R>=0.75 filter reverted to v33).
+    _session = get_daily_session_settings(cfg)
+    if _session["enabled"] and not bool(sig.get("manual_override")):
+        lev = min(lev, SESSION_MAX_LEVERAGE)
+        _sess_m, _sess_note = compute_session_risk_margin_inr(
+            entry1_px, sl_px, lev,
+            float((_stop_info or {}).get("day_start_inr") or (_wallet_now or {}).get("total_inr") or 0.0),
+            float((_stop_info or {}).get("loss_inr") or 0.0),
+            _session,
+        )
+        margin_inr = min(margin_inr, _sess_m)
+        if (margin_inr * lev) < 2448.0:
+            return False, (
+                f"{_sess_note}. Risk-sized notional ₹{margin_inr * lev:,.2f} is below CoinDCX's ₹2,448 minimum; skipping {pair}."
+            ), {"daily_session": _session}
+        _cap_note = f"{_cap_note} | {_sess_note}" if _cap_note else _sess_note
     tranche_margin_inr = (margin_inr * 0.5) if has_second_entry else margin_inr
     tranche_notional_usd = (tranche_margin_inr * lev) / u_inr
     qty1 = format_order_quantity(pair, tranche_notional_usd / entry1_px) if entry1_px > 0 else 0.0
@@ -7357,6 +7450,8 @@ def run_portfolio_single_slot_backtest(
     enforce_btc_1h_trend_gate: bool = False,
     enforce_4h_ema_zone_lock: bool = False,
     strategy_tuning: dict | None = None,
+    session_target_pct: float = 0.0,
+    session_risk_frac: float = 0.0,
 ) -> dict:
     """
     Simulates the exact Daemon v33 Main Live Portfolio Engine across the High-Volatility Futures Universe:
@@ -7376,6 +7471,7 @@ def run_portfolio_single_slot_backtest(
                 enforce_same_dir_guard=enforce_same_dir_guard, enforce_rollover_blackout=enforce_rollover_blackout,
                 enforce_box_time_stop=enforce_box_time_stop, min_box_tp1_rr=min_box_tp1_rr,
                 enforce_btc_1h_trend_gate=enforce_btc_1h_trend_gate, enforce_4h_ema_zone_lock=enforce_4h_ema_zone_lock,
+                session_target_pct=session_target_pct, session_risk_frac=session_risk_frac,
             )
     # Same opt-in BTC 1H trend gate as the live daemon (strategy_tuning["btc_1h_trend_gate"])
     enforce_btc_1h_trend_gate = bool(enforce_btc_1h_trend_gate or _strategies.get_strategy_tuning().get("btc_1h_trend_gate"))
@@ -7447,6 +7543,8 @@ def run_portfolio_single_slot_backtest(
         "blocked_by_rollover_blackout": 0,
         "blocked_by_min_rr": 0,
         "blocked_by_risk_floor": 0,
+        "blocked_by_daily_target": 0,
+        "days_daily_target_hit": 0,
         "time_stop_exits": 0,
         "use_fixed_risk_sizing": bool(use_fixed_risk_sizing),
         "fixed_risk_pct": float(fixed_risk_pct),
@@ -7474,6 +7572,10 @@ def run_portfolio_single_slot_backtest(
     day_pnl = {}
     day_start_wallet: dict[str, float] = {}
     locked_days = set()
+    target_days: set = set()
+    blocked_target = 0
+    sess_target = max(0.0, float(session_target_pct or 0.0))
+    sess_risk = min(1.0, max(0.0, float(session_risk_frac or 0.0)))
 
     current_wallet_inr = float(eff_wallet_inr)
     peak_wallet_inr = float(eff_wallet_inr)
@@ -7560,6 +7662,8 @@ def run_portfolio_single_slot_backtest(
             day_pnl[t_ext_day] = day_pnl.get(t_ext_day, 0.0) + pnl_v
             if t_ent_day != t_ext_day:
                 day_pnl[t_ent_day] = day_pnl.get(t_ent_day, 0.0) + pnl_v
+            if sess_target > 0 and day_pnl.get(t_ext_day, 0.0) >= day_start_wallet[t_ext_day] * (sess_target / 100.0):
+                target_days.add(t_ext_day)
             if dl_stop_pct > 0:
                 lim_ext = day_start_wallet[t_ext_day] * (dl_stop_pct / 100.0)
                 lim_ent = day_start_wallet[t_ent_day] * (dl_stop_pct / 100.0)
@@ -7585,6 +7689,9 @@ def run_portfolio_single_slot_backtest(
             day_start_wallet[day_str] = max(1.0, current_wallet_inr)
         if day_str in locked_days:
             blocked_sl += 1
+            continue
+        if day_str in target_days:
+            blocked_target += 1
             continue
         # Only 1 active trade per coin at a time, and at most `max_slots` (3) concurrent trades across the wallet
         if any(t.get("pair") == tr["pair"] for t in active_open_trades):
@@ -7667,6 +7774,18 @@ def run_portfolio_single_slot_backtest(
                 continue
             eff_trade_margin = _rm
 
+        # Daily Session risk sizing (same formula as live compute_session_risk_margin_inr)
+        if sess_risk > 0 and dl_stop_pct > 0 and ent_px_bt > 0 and init_sl_bt > 0:
+            _sess_m, _ = compute_session_risk_margin_inr(
+                ent_px_bt, init_sl_bt, leverage, day_start_wallet[day_str],
+                max(0.0, -day_pnl.get(day_str, 0.0)),
+                {"loss_pct": dl_stop_pct, "risk_frac": sess_risk},
+            )
+            if _sess_m <= 0:
+                blocked_sl += 1
+                continue
+            eff_trade_margin = min(eff_trade_margin, _sess_m)
+
         # Main-Parity <90% Free-Margin Anti-Crumb Guard against running wallet equity. Like the daemon
         # (execute_autotrade_two_entry_signal + compute_wallet_capped_margin), the target slot is capped to what the
         # running wallet can fund, so a drawdown shrinks the trade size instead of blocking every later trade.
@@ -7737,6 +7856,8 @@ def run_portfolio_single_slot_backtest(
         "blocked_by_ema_cap": blocked_ema,
         "blocked_by_free_margin": blocked_margin,
         "blocked_by_4h_zone_lock": blocked_zone,
+        "blocked_by_daily_target": blocked_target,
+        "days_daily_target_hit": len(target_days),
         "blocked_by_btc_impulse": blocked_btc,
         "blocked_by_btc_1h_trend": blocked_btc_1h_trend,
         "blocked_by_same_dir": blocked_same_dir,
