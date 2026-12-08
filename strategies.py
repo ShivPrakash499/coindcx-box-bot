@@ -188,6 +188,14 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "btc_1h_trend_gate": False,              # True: block trades against BTC 1H close/EMA50/EMA200 trend
     "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
+    "trade_window_utc": "",                  # "" = 24h; "0-7" = only enter when the 15m signal candle opens 00:00-06:59 UTC
+}
+TRADE_WINDOW_CHOICES: dict = {
+    "": "24h (no window)",
+    "0-7": "00-07 UTC (05:30-12:30 IST, Asia) - best on both years",
+    "0-9": "00-09 UTC (05:30-14:30 IST, Asia + early EU)",
+    "0-5": "00-05 UTC (05:30-10:30 IST)",
+    "22-7": "22-07 UTC (03:30-12:30 IST)",
 }
 STRATEGY_TUNING_LABELS: dict = {
     "box_max_sweep_atr15": "Box: max sweep depth (x 15m ATR14, 0 = off)",
@@ -196,7 +204,8 @@ STRATEGY_TUNING_LABELS: dict = {
     "box_min_tp1_r": "Box: min TP1 reward:risk (0 = off)",
     "btc_1h_trend_gate": "BTC 1H EMA50/200 trend gate",
     "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
-    "ema9_vwap_anchor": "9 EMA + VWAP anchor",
+    "ema9_vwap_anchor": "21 EMA + VWAP anchor",
+    "trade_window_utc": "AutoTrade entry window (UTC)",
 }
 _TUNING_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("strategy_tuning_override", default=None)
 
@@ -212,6 +221,8 @@ def _clean_tuning(raw: dict | None) -> dict:
                 out[k] = bool(v)
             elif isinstance(dv, float):
                 out[k] = max(0.0, float(v))
+            elif k == "trade_window_utc":
+                out[k] = str(v or "").strip() if str(v or "").strip() in TRADE_WINDOW_CHOICES else ""
             else:
                 out[k] = "D" if str(v).strip().upper().startswith("D") else "W"
         except (TypeError, ValueError):
@@ -241,6 +252,19 @@ def strategy_tuning_override(tuning: dict | None):
         yield
     finally:
         _TUNING_OVERRIDE.reset(token)
+
+
+def in_trade_window(candle_open_ms: int, window: str | None = None) -> bool:
+    """True when the 15m signal candle (open time, UTC) falls inside the opt-in AutoTrade entry window."""
+    w = (get_strategy_tuning().get("trade_window_utc") if window is None else window) or ""
+    if not w:
+        return True
+    try:
+        lo, hi = (int(x) for x in w.split("-"))
+    except ValueError:
+        return True
+    h = int((int(candle_open_ms) // 3600000) % 24)
+    return (lo <= h < hi) if lo < hi else (h >= lo or h < hi)
 
 
 def _apply_box_tuning(
@@ -716,6 +740,65 @@ def get_live_shifted_box_state(pair: str, levels: dict | None = None) -> dict:
         return {"upper_box_broken": False, "lower_box_broken": False, "reconfig": None}
 
 
+def _detect_box_flip_entry(
+    reconfig: dict | None,
+    c_open: float,
+    c_high: float,
+    c_low: float,
+    c_close: float,
+    p_high: float,
+    p_low: float,
+    p_close: float,
+    ema50_15m: float,
+    ref_px: float,
+    leverage: int = DEFAULT_LEVERAGE,
+) -> dict | None:
+    """Box break continuation: retest of the flipped polarity zone (shared by live evaluate_signal & backtest).
+      - SHIFTED_UP:   old RH/SH -> new support [New SL, New RL]; 15m bullish bounce -> LONG to shifted RH.
+      - SHIFTED_DOWN: old RL/SL -> new resistance [New RH, New SH]; 15m bearish rejection -> SHORT to shifted RL.
+    """
+    if not isinstance(reconfig, dict):
+        return None
+    st_ = reconfig.get("state")
+    r_rl, r_sl, r_mid = float(reconfig["RL"]), float(reconfig["SL"]), float(reconfig["MID"])
+    r_rh, r_sh = float(reconfig["RH"]), float(reconfig["SH"])
+    if st_ == "SHIFTED_UP":
+        touched = (p_low <= r_rl * 1.003 or c_low <= r_rl * 1.003) and min(p_low, c_low) >= r_sl * 0.992
+        held = (c_close > r_rl * 0.999) and (c_close > c_open) and (c_close > p_close)
+        if not (touched and held):
+            return None
+        entry = eng.round_asset_price(c_close, ref_px)
+        scale_in_lvl = min(r_sl, p_low, c_low, entry * 0.992)
+        struct_tp1, tp1_ref = _nearest_box_tp1("LONG", entry, r_mid, ema50_15m, r_rh)
+        struct_tp2 = r_rh if entry < r_rh * 0.988 else r_sh
+        plan = build_two_entry_runner_plan("LONG", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref)
+        if not plan:
+            return None
+        stop, tp1, tp2 = (eng.round_asset_price(plan[k], ref_px) for k in ("stop", "tp1", "tp2"))
+        if not (stop < entry < tp1 <= tp2):
+            return None
+        return {"direction": "LONG", "entry": entry, "stop": stop, "tp1": tp1, "tp2": tp2,
+                "tp1_label": plan["tp1_label"], "tp2_label": plan["tp2_label"], "r_rl": r_rl, "r_sl": r_sl}
+    if st_ == "SHIFTED_DOWN":
+        touched = (p_high >= r_rh * 0.997 or c_high >= r_rh * 0.997) and max(p_high, c_high) <= r_sh * 1.008
+        held = (c_close < r_rh * 1.001) and (c_close < c_open) and (c_close < p_close)
+        if not (touched and held):
+            return None
+        entry = eng.round_asset_price(c_close, ref_px)
+        scale_in_lvl = max(r_sh, p_high, c_high, entry * 1.008)
+        struct_tp1, tp1_ref = _nearest_box_tp1("SHORT", entry, r_mid, ema50_15m, r_rl)
+        struct_tp2 = r_rl if entry > r_rl * 1.012 else r_sl
+        plan = build_two_entry_runner_plan("SHORT", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref)
+        if not plan:
+            return None
+        stop, tp1, tp2 = (eng.round_asset_price(plan[k], ref_px) for k in ("stop", "tp1", "tp2"))
+        if not (stop > entry > tp1 >= tp2 > 0):
+            return None
+        return {"direction": "SHORT", "entry": entry, "stop": stop, "tp1": tp1, "tp2": tp2,
+                "tp1_label": plan["tp1_label"], "tp2_label": plan["tp2_label"], "r_rh": r_rh, "r_sh": r_sh}
+    return None
+
+
 class BoxTheorySweep(Strategy):
     id = "box_theory"
     name = "Box Theory Sweep"
@@ -993,83 +1076,37 @@ class BoxTheorySweep(Strategy):
         #      - SHIFTED_DOWN: Old RL/SL becomes New Sell Resistance [New RH, New SH] -> TP1 New MID/EMA50, TP2 New RL
         # ------------------------------------------------------------------
         reconfig = brk_state.get("reconfig")
-        if allow_box_flip and isinstance(reconfig, dict):
-            rc_state = reconfig.get("state")
-            r_rl = float(reconfig["RL"])
-            r_sl = float(reconfig["SL"])
-            r_mid = float(reconfig["MID"])
-            r_rh = float(reconfig["RH"])
-            r_sh = float(reconfig["SH"])
-            if rc_state == "SHIFTED_UP":
-                touched_flip_sup = (
-                    (prev_c15_low <= r_rl * 1.003 or c15_low <= r_rl * 1.003)
-                    and min(prev_c15_low, c15_low) >= r_sl * 0.992
+        flip = _detect_box_flip_entry(
+            reconfig, c15_open, c15_high, c15_low, c15_close, prev_c15_high, prev_c15_low, prev_c15_close,
+            ema50_15m, rh if (isinstance(reconfig, dict) and reconfig.get("state") == "SHIFTED_UP") else rl, leverage,
+        ) if allow_box_flip else None
+        if flip:
+            entry, stop, tp1, tp2 = flip["entry"], flip["stop"], flip["tp1"], flip["tp2"]
+            if flip["direction"] == "LONG":
+                reason = (
+                    f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Resistance flipped to Support "
+                    f"(New RL ${flip['r_rl']:,.4f} / SL ${flip['r_sl']:,.4f}) + 15m bullish bounce "
+                    f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {flip['tp1_label']} & Shifted RH ${tp2:,.4f} • No AutoTrade)"
                 )
-                held_flip_sup = (c15_close > r_rl * 0.999) and has_bull_confirm_15m
-                if touched_flip_sup and held_flip_sup:
-                    entry = eng.round_asset_price(c15_close, rh)
-                    scale_in_lvl = min(r_sl, prev_c15_low, c15_low, entry * 0.992)
-                    struct_tp1, tp1_ref = _nearest_box_tp1("LONG", entry, r_mid, ema50_15m, r_rh)
-                    struct_tp2 = r_rh if entry < r_rh * 0.988 else r_sh
-                    plan = build_two_entry_runner_plan(
-                        "LONG", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
-                    )
-                    if plan:
-                        stop = eng.round_asset_price(plan["stop"], rh)
-                        tp1 = eng.round_asset_price(plan["tp1"], rh)
-                        tp2 = eng.round_asset_price(plan["tp2"], rh)
-                        if stop < entry < tp1 <= tp2:
-                            reason = (
-                                f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Resistance flipped to Support "
-                                f"(New RL ${r_rl:,.4f} / SL ${r_sl:,.4f}) + 15m bullish bounce "
-                                f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {plan['tp1_label']} & Shifted RH ${tp2:,.4f} • No AutoTrade)"
-                            )
-                            out.update({
-                                "signal": "LONG", "signal_kind": "BOX_FLIP",
-                                "is_box_flip": True, "manual_only": True,
-                                "trigger_zone": f"Shifted Buy Zone (New RL ${r_rl:,.4f} / SL ${r_sl:,.4f})",
-                                "trigger_reason": reason,
-                                "setup": f"BUY (Long — Shifted Box Flip): Old RH→New RL Bounce ({session['name']})",
-                                "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                                "candle_ts": int(c15["timestamp"]),
-                            })
-                            out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-                            return self._stamp(out)
-            elif rc_state == "SHIFTED_DOWN":
-                touched_flip_res = (
-                    (prev_c15_high >= r_rh * 0.997 or c15_high >= r_rh * 0.997)
-                    and max(prev_c15_high, c15_high) <= r_sh * 1.008
+                zone = f"Shifted Buy Zone (New RL ${flip['r_rl']:,.4f} / SL ${flip['r_sl']:,.4f})"
+                setup = f"BUY (Long — Shifted Box Flip): Old RH→New RL Bounce ({session['name']})"
+            else:
+                reason = (
+                    f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Support flipped to Resistance "
+                    f"(New RH ${flip['r_rh']:,.4f} / SH ${flip['r_sh']:,.4f}) + 15m bearish rejection "
+                    f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {flip['tp1_label']} & Shifted RL ${tp2:,.4f} • No AutoTrade)"
                 )
-                held_flip_res = (c15_close < r_rh * 1.001) and has_bear_confirm_15m
-                if touched_flip_res and held_flip_res:
-                    entry = eng.round_asset_price(c15_close, rl)
-                    scale_in_lvl = max(r_sh, prev_c15_high, c15_high, entry * 1.008)
-                    struct_tp1, tp1_ref = _nearest_box_tp1("SHORT", entry, r_mid, ema50_15m, r_rl)
-                    struct_tp2 = r_rl if entry > r_rl * 1.012 else r_sl
-                    plan = build_two_entry_runner_plan(
-                        "SHORT", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
-                    )
-                    if plan:
-                        stop = eng.round_asset_price(plan["stop"], rl)
-                        tp1 = eng.round_asset_price(plan["tp1"], rl)
-                        tp2 = eng.round_asset_price(plan["tp2"], rl)
-                        if stop > entry > tp1 >= tp2 > 0:
-                            reason = (
-                                f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Support flipped to Resistance "
-                                f"(New RH ${r_rh:,.4f} / SH ${r_sh:,.4f}) + 15m bearish rejection "
-                                f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {plan['tp1_label']} & Shifted RL ${tp2:,.4f} • No AutoTrade)"
-                            )
-                            out.update({
-                                "signal": "SHORT", "signal_kind": "BOX_FLIP",
-                                "is_box_flip": True, "manual_only": True,
-                                "trigger_zone": f"Shifted Sell Zone (New RH ${r_rh:,.4f} / SH ${r_sh:,.4f})",
-                                "trigger_reason": reason,
-                                "setup": f"SELL (Short — Shifted Box Flip): Old RL→New RH Rejection ({session['name']})",
-                                "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                                "candle_ts": int(c15["timestamp"]),
-                            })
-                            out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-                            return self._stamp(out)
+                zone = f"Shifted Sell Zone (New RH ${flip['r_rh']:,.4f} / SH ${flip['r_sh']:,.4f})"
+                setup = f"SELL (Short — Shifted Box Flip): Old RL→New RH Rejection ({session['name']})"
+            out.update({
+                "signal": flip["direction"], "signal_kind": "BOX_FLIP",
+                "is_box_flip": True, "manual_only": True,
+                "trigger_zone": zone, "trigger_reason": reason, "setup": setup,
+                "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
+                "candle_ts": int(c15["timestamp"]),
+            })
+            out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+            return self._stamp(out)
 
         if isinstance(reconfig, dict):
             if reconfig.get("state") == "SHIFTED_UP":
@@ -3598,6 +3635,76 @@ class WeeklyTrendStrategy(Strategy):
         return None
 
 
+class BoxFlipContinuationStrategy(Strategy):
+    """Research/backtest: Box break continuation via the flipped polarity zone retest (same rules as the
+    manual Shifted-Box Flip signal). `weekly_aligned=True` only takes flips in the 7d trend direction."""
+    daily_warmup_days = 1000
+    tp1_name, tp2_name = "TP1 (50% Book)", "TP2 (Shifted Box Edge)"
+    uses_live_price = True
+    manual_only = True
+
+    def __init__(self, sid: str, name: str, weekly_aligned: bool = False):
+        self.id, self.name, self.short = sid, name, "Box Flip"
+        self.weekly_aligned = weekly_aligned
+        self.timeframe = "Broken Box -> Flipped Zone Retest (15m)" + (" with 7d trend" if weekly_aligned else "")
+        self.description = "Trades the continuation after a Box breaks: retest of old RH (now support) / old RL (now resistance)."
+        self.s1 = BoxTheorySweep()
+
+    def compute_levels(self, pair):
+        return self.s1.compute_levels(pair)
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = True):
+        sig = self.s1.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr, allow_box_flip=True)
+        if sig and sig.get("signal_kind") == "BOX_FLIP":
+            if self.weekly_aligned:
+                trend = live_weekly_trend(pair)[0]
+                if not ((trend == "UP" and sig["signal"] == "LONG") or (trend == "DOWN" and sig["signal"] == "SHORT")):
+                    return None
+            return sig
+        return None
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        return self.s1.plan_setups(pair, levels, live_price, margin_inr, leverage, usd_inr)
+
+    def prepare_backtest(self, df, df_daily):
+        ctx = self.s1.prepare_backtest(df, df_daily)
+        ctx["weekly"] = weekly_trend_map_from_daily(df_daily) if self.weekly_aligned else {}
+        return ctx
+
+    def backtest_has_context(self, candle, ctx):
+        return bool(ctx["boxes"].get(candle["date_str"]))
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        if idx < 1:
+            return None
+        box = ctx["boxes"][candle["date_str"]]
+        ema50_15m = float(ctx["ema50_15m"][idx]) if idx < len(ctx.get("ema50_15m", [])) else box["MID"]
+        if "EMA9" not in candle and idx < len(ctx.get("ema9_15m", [])):
+            candle["EMA9"] = float(ctx["ema9_15m"][idx])
+        brk = _check_box_breakout_state(records, idx, box["RH"], box["RL"], box["SH"], box["SL"], ema50_15m)
+        rc = brk.get("reconfig")
+        if not isinstance(rc, dict):
+            return None
+        prev = records[idx - 1]
+        flip = _detect_box_flip_entry(
+            rc, float(candle.get("open", candle["close"])), float(candle["high"]), float(candle["low"]), float(candle["close"]),
+            float(prev["high"]), float(prev["low"]), float(prev["close"]), ema50_15m,
+            box["RH"] if rc.get("state") == "SHIFTED_UP" else box["RL"], DEFAULT_LEVERAGE,
+        )
+        if not flip:
+            return None
+        if self.weekly_aligned:
+            trend = (ctx.get("weekly") or {}).get(candle["date_str"], ("RANGE", 0.0))[0]
+            if not ((trend == "UP" and flip["direction"] == "LONG") or (trend == "DOWN" and flip["direction"] == "SHORT")):
+                return None
+        return {
+            "direction": flip["direction"], "entry": flip["entry"], "entry2_sweep": 0.0,
+            "stop": flip["stop"], "tp1": flip["tp1"], "tp2": flip["tp2"],
+            "tp1_label": flip["tp1_label"], "tp2_label": flip["tp2_label"],
+            "reason": f"Box Flip Continuation ({rc.get('trigger')})", "strategy_tag": "Box Flip Continuation",
+        }
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
     ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA] (Recommended)"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
@@ -3674,6 +3781,8 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
     "weekly_trend_ema": WeeklyTrendStrategy(
         sid="weekly_trend_ema", name="Weekly Trend: 15m 50/200 EMA with 7d Trend", short_lbl="Weekly Trend EMA", include_box=False,
     ),
+    "box_flip": BoxFlipContinuationStrategy(sid="box_flip", name="Box Flip Continuation (Manual)"),
+    "box_flip_weekly": BoxFlipContinuationStrategy(sid="box_flip_weekly", name="Box Flip Continuation + 7d Trend (Manual)", weekly_aligned=True),
     "weekly_trend_router": WeeklyTrendStrategy(
         sid="weekly_trend_router", name="Weekly Trend Router: EMA (Trend) + Box+RSI (Range)", short_lbl="Weekly Router", include_box=True,
     ),

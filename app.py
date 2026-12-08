@@ -1088,6 +1088,12 @@ def _render_strategy_tuning_inputs(prefix: str, base: dict) -> dict:
             _out[_k] = _col.checkbox(_lbls.get(_k, _k), value=bool(_cur), key=f"{prefix}_{_k}")
         elif isinstance(_dv, float):
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=10.0, value=float(_cur), step=0.25, key=f"{prefix}_{_k}"))
+        elif _k == "trade_window_utc":
+            _wopts = list(strategy_registry.TRADE_WINDOW_CHOICES.keys())
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _wopts, index=_wopts.index(_cur) if _cur in _wopts else 0,
+                format_func=lambda v: strategy_registry.TRADE_WINDOW_CHOICES.get(v, v), key=f"{prefix}_{_k}",
+            )
         else:
             _opts = ["W", "D"]
             _out[_k] = _col.selectbox(

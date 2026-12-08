@@ -3431,6 +3431,7 @@ def run_strategy_backtest(
     exit_mode: str = "hybrid",
     box_time_stop_bars: int = 0,
     strategy_tuning: dict | None = None,
+    apply_daily_loss_lock: bool = True,
 ) -> dict:
     """
     Executes a real-time historical simulation of any registered strategy (see strategies.py).
@@ -3451,7 +3452,7 @@ def run_strategy_backtest(
                 pair=pair, duration_days=duration_days, interval=interval, margin_inr=margin_inr,
                 leverage=leverage, target_mode=target_mode, usd_inr=usd_inr, progress_callback=progress_callback,
                 strategy_id=strategy_id, wallet_inr=wallet_inr, exit_mode=exit_mode,
-                box_time_stop_bars=box_time_stop_bars,
+                box_time_stop_bars=box_time_stop_bars, apply_daily_loss_lock=apply_daily_loss_lock,
             )
     strat = _strategies.get_strategy(strategy_id)
 
@@ -3843,12 +3844,14 @@ def run_strategy_backtest(
                 last_exit_idx = idx
 
         # Daily Discipline Gate: Lock until 05:30 AM IST Box refresh (00:00 UTC)
-        if c_box_day in day_locked:
+        if apply_daily_loss_lock and c_box_day in day_locked:
             continue
 
         # If no active trade, ask the strategy whether this closed candle is an entry
         if not active_trade and (idx - last_exit_idx >= 1):
             entry_sig = strat.backtest_entry(idx, candle, strat_ctx, df_records)
+            if entry_sig and not _strategies.in_trade_window(int(candle["timestamp"])):
+                entry_sig = None
             if entry_sig:
                 trade_dir = entry_sig["direction"]
                 entry_p = entry_sig["entry"]
@@ -7157,6 +7160,12 @@ def execute_autotrade_two_entry_signal(
         return False, (
             f"Daily Bias Guard: {pair} Daily Bias is {daily_bias}, blocking counter-trend {norm_dir} AutoTrade."
         ), {"daily_bias": daily_bias, "direction": norm_dir}
+    _sig_candle_ms = int(sig.get("candle_ts") or (time.time() // 900 * 900 - 900) * 1000)
+    if (not allow_mode_override) and not _strat_mod.in_trade_window(_sig_candle_ms):
+        return False, (
+            f"Trade Window Guard: signal candle is outside the AutoTrade entry window "
+            f"({_strat_mod.get_strategy_tuning().get('trade_window_utc')} UTC); skipping {pair}."
+        ), {"trade_window_utc": _strat_mod.get_strategy_tuning().get("trade_window_utc")}
     if (not allow_mode_override) and _strat_mod.get_strategy_tuning().get("btc_1h_trend_gate"):
         _btc_blocked, _btc_msg = check_btc_1h_ema_trend_gate(pair, norm_dir)
         if _btc_blocked:
@@ -7494,6 +7503,9 @@ def run_portfolio_single_slot_backtest(
             margin_inr=margin_inr, leverage=leverage, usd_inr=usd_inr,
             strategy_id=strategy_id, wallet_inr=eff_wallet_inr, exit_mode=exit_mode,
             box_time_stop_bars=ts_bars,
+            # The portfolio enforces the wallet-level daily loss stop itself (like the live daemon), so the
+            # per-coin simulation must not drop candidates with its own fixed-wallet daily lock.
+            apply_daily_loss_lock=False,
         )
         st_tot = int(res.get("total_trades", 0) or 0)
         st_wins = int(res.get("win_count", 0) or 0)
