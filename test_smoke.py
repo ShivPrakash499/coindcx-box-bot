@@ -3080,6 +3080,104 @@ def test_26_one_time_sl_no_reinforcement_keep_profit_ratchets():
     print("  -> PASS: One-Time Initial SL (Zero Auto-Heal / Reinforcement on Manual & Open App Trades) + Profit Ratchets verified!")
 
 
+def test_27_futures_conversion_rate_and_400_proxy_error_handling():
+    print("[27/27] Verifying Futures USDT/INR Conversion Rate (Rs.106), 3% Margin Buffer & HTTP 400 Non-Masking...")
+    import json
+    import coindcx_engine as eng
+
+    class _FakeHttpResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+            self.text = json.dumps(payload) if isinstance(payload, (dict, list)) else str(payload)
+
+        def json(self):
+            return self._payload
+
+    # 1. Business 400/422 errors MUST NOT be classified as auth/IP failures
+    assert eng._is_coindcx_auth_or_ip_error(_FakeHttpResp(200, {"ok": True})) is False
+    assert eng._is_coindcx_auth_or_ip_error(_FakeHttpResp(400, {"code": 400, "message": "Insufficient funds"})) is False
+    assert eng._is_coindcx_auth_or_ip_error(_FakeHttpResp(422, {"message": "Invalid price increment"})) is False
+    assert eng._is_coindcx_auth_or_ip_error(_FakeHttpResp(401, {"code": 401, "message": "Invalid credentials"})) is True
+    assert eng._is_coindcx_auth_or_ip_error(_FakeHttpResp(400, {"message": "Invalid signature"})) is True
+    assert eng._is_coindcx_auth_or_ip_error(_FakeHttpResp(502, "Bad Gateway")) is True
+    assert eng._is_coindcx_auth_or_ip_error(None) is True
+
+    # 2. _send_coindcx_signed_request preserves session_verified and returns real HTTP 400 (never triggers NAT pinner or HTTP 401)
+    class _FakePinnedSess:
+        def post(self, url, data=None, headers=None, timeout=None):
+            assert float(timeout) >= 8.0, f"Expected >=8s timeout on POST order, got {timeout}"
+            return _FakeHttpResp(400, {"code": 400, "message": "Insufficient funds"})
+
+    saved_persist = dict(eng._PERSIST)
+    try:
+        eng._PERSIST["session"] = _FakePinnedSess()
+        eng._PERSIST["session_verified"] = True
+        eng._PERSIST["using_sheet_bridge"] = False
+        eng._PERSIST["pinned_ip"] = "35.230.95.39"
+        eng._PERSIST["last_auth_error"] = ""
+        with patch.object(eng, "_get_coindcx_credentials", return_value=("key123", "sec123")), \
+             patch.object(eng, "_pin_coindcx_nat_session") as mock_pin:
+            res_400, err_400 = eng._send_coindcx_signed_request(
+                "POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders/create", {"pair": "B-RENDER_USDT"}, timeout=3.5
+            )
+            assert err_400 is None and res_400 is not None and res_400.status_code == 400, (res_400, err_400)
+            assert not mock_pin.called, "HTTP 400 Insufficient funds MUST NOT invoke _pin_coindcx_nat_session!"
+            assert eng._PERSIST["session_verified"] is True, "HTTP 400 business error MUST NOT clear session_verified!"
+
+        # 3. No 30-second proxy lockout: even when last_proxy_probe_ts was 0.5s ago, proxy is immediately retried for POST orders
+        eng._PERSIST["session"] = None
+        eng._PERSIST["session_verified"] = False
+        eng._PERSIST["last_proxy_probe_ts"] = time.time() - 0.5
+        eng._PERSIST["last_proxy_401_ts"] = 0.0
+
+        class _FakeProxySess:
+            def post(self, url, data=None, headers=None, timeout=None):
+                assert float(timeout) >= 8.0, f"Expected >=8s proxy timeout, got {timeout}"
+                return _FakeHttpResp(200, [{"id": "ord_ok_1"}])
+
+            def close(self):
+                pass
+
+        with patch.object(eng, "_get_coindcx_proxy_url", return_value="http://35.230.95.39:8888"), \
+             patch.object(eng, "_make_single_socket_session", return_value=_FakeProxySess()):
+            r_pin = eng._pin_coindcx_nat_session(
+                "key123", "sec123", method="POST",
+                url="https://api.coindcx.com/exchange/v1/derivatives/futures/orders/create",
+                payload={"pair": "B-RENDER_USDT"}, timeout=3.5,
+            )
+            assert r_pin is not None and r_pin.status_code == 200, f"Expected immediate proxy recovery without 30s lockout, got {r_pin}"
+            assert eng._PERSIST["session_verified"] is True and eng._PERSIST["pinned_ip"] == "35.230.95.39"
+    finally:
+        eng._PERSIST.clear()
+        eng._PERSIST.update(saved_persist)
+
+    # 4. get_coindcx_live_usdt_inr_rate prefers official Futures conversion_price (106.0) over Spot USDTINR (101.86)
+    saved_rate_cache = dict(eng._LIVE_USDT_INR_CACHE)
+    try:
+        eng._LIVE_USDT_INR_CACHE["timestamp"] = 0.0
+        eng._LIVE_USDT_INR_CACHE["rate"] = 0.0
+        with patch.object(
+            eng.requests, "get",
+            return_value=_FakeHttpResp(200, [{"symbol": "USDTINR", "margin_currency_short_name": "INR", "target_currency_short_name": "USDT", "conversion_price": 106.0}]),
+        ):
+            u_rate = eng.get_coindcx_live_usdt_inr_rate()
+            assert abs(u_rate - 106.0) < 0.01, f"Expected official CoinDCX Futures rate 106.0, got {u_rate}"
+
+        # 5. Live full-wallet margin sizing with Rs.12,132.90 @ 5x + Rs.106 conversion rate stays safely under wallet free balance
+        w_live = {"is_live_api": True, "total_inr": 12132.90, "available_inr": 12132.90}
+        eff_m, _ = eng.compute_wallet_capped_margin(12132.90, 5, w_live, max_slots=1, honor_custom_margin=False)
+        assert abs(eff_m - round(12132.90 * 0.97, 2)) < 0.02, f"Expected 97% capped live margin, got {eff_m}"
+        qty_render = eng.format_order_quantity("B-RENDER_USDT", (eff_m * 5 / 106.0) / 1.105)
+        req_margin_inr = (qty_render * 1.105 * 106.0) / 5.0
+        assert req_margin_inr <= 12132.90 - 300.0, f"Expected >=Rs.300 fee headroom on live full-wallet order, got margin={req_margin_inr:.2f}"
+    finally:
+        eng._LIVE_USDT_INR_CACHE.clear()
+        eng._LIVE_USDT_INR_CACHE.update(saved_rate_cache)
+
+    print("  -> PASS: Official Futures USDT/INR rate (106.0), 3% fee buffer, non-masked HTTP 400 & zero 30s proxy lockout verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -3115,6 +3213,7 @@ if __name__ == "__main__":
     test_24_ema50_200_5pct_disaster_sl_cap()
     test_25_ema50_200_p4_anti_tangle_ribbon_guard()
     test_26_one_time_sl_no_reinforcement_keep_profit_ratchets()
+    test_27_futures_conversion_rate_and_400_proxy_error_handling()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
