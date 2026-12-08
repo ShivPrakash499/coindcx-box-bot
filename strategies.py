@@ -189,6 +189,8 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
     "trade_window_utc": "",                  # "" = 24h; "0-7" = only enter when the 15m signal candle opens 00:00-06:59 UTC
+    "ema_cross_fixed_rr_mult": 3.0,          # Fixed R:R multiple (>=1.0x SL) for EMA Cross Fixed R:R (No Bias)
+    "ema_cross_fixed_min_sl_pct": 0.5,       # Minimum 200 EMA SL distance % for EMA Cross Fixed R:R (avoids 0.15% fee drag)
 }
 TRADE_WINDOW_CHOICES: dict = {
     "": "24h (no window)",
@@ -206,6 +208,8 @@ STRATEGY_TUNING_LABELS: dict = {
     "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
     "ema9_vwap_anchor": "21 EMA + VWAP anchor",
     "trade_window_utc": "AutoTrade entry window (UTC)",
+    "ema_cross_fixed_rr_mult": "EMA Cross Fixed R:R target (>=1.0x SL)",
+    "ema_cross_fixed_min_sl_pct": "EMA Cross Fixed R:R min SL dist (%)",
 }
 _TUNING_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("strategy_tuning_override", default=None)
 
@@ -220,7 +224,12 @@ def _clean_tuning(raw: dict | None) -> dict:
             if isinstance(dv, bool):
                 out[k] = bool(v)
             elif isinstance(dv, float):
-                out[k] = max(0.0, float(v))
+                val = max(0.0, float(v))
+                if k == "ema_cross_fixed_rr_mult":
+                    val = max(1.0, val)
+                elif k == "ema_cross_fixed_min_sl_pct":
+                    val = max(0.15, val)
+                out[k] = val
             elif k == "trade_window_utc":
                 out[k] = str(v or "").strip() if str(v or "").strip() in TRADE_WINDOW_CHOICES else ""
             else:
@@ -3713,7 +3722,10 @@ class BoxFlipContinuationStrategy(Strategy):
 EMA_CROSS_TRAIL_TICKS = 10
 EMA_CROSS_MIN_SL_PCT = 0.15  # skip setups whose 200 EMA SL is closer than this to entry (same rule live & backtest)
 EMA_CROSS_FAR_TP_PCT = 25.0  # exchange TP placeholder only; the trade exits on the trailing 200 EMA SL
+EMA_CROSS_FIXED_RR_DEFAULT = 3.0  # Default fixed R:R >= 1:1 (configurable via strategy_tuning["ema_cross_fixed_rr_mult"])
 TRAIL_EMA200_STRATEGIES = ("ema_cross_trend",)
+FIXED_SL_NO_TRAIL_STRATEGIES = ("ema_cross_fixed_rr",)
+NO_DAILY_BIAS_STRATEGIES = ("ema_cross_fixed_rr",)
 
 
 def _ema_cross_scan(e50, e200, o, h, l, c, trend_ok) -> tuple[list[int], dict]:
@@ -3932,7 +3944,118 @@ class EmaCrossTrendStrategy(Strategy):
                 "reason": "EMA Cross Trend: first 50 EMA bounce", "strategy_tag": "EMA Cross Trend", "trail_ema200": True}
 
 
+class EmaCrossFixedRRStrategy(EmaCrossTrendStrategy):
+    """
+    Experiment strategy: EMA Cross (15m 50/200 cross -> first 50 EMA touch & bounce) WITHOUT any trend bias
+    (no 7d weekly filter, no Daily 50/200 bias gate), with Fixed initial 15m 200 EMA SL (no trailing, no BE move),
+    Fixed 100% Take Profit at R:R >= 1:1 (default 1:3, configurable via Strategy Filters), <=5% risk sizing,
+    and Daily Lock on either TP hit or SL hit (1 resolved trade per Box day).
+    """
+    id = "ema_cross_fixed_rr"
+    name = "EMA Cross Fixed R:R (No Trend Bias • Fixed 200 EMA SL • Daily TP/SL Lock)"
+    short = "EMA Cross Fixed R:R"
+    timeframe = "15m 50/200 EMA Cross -> First 50 EMA Bounce (No Trend Bias • Fixed R:R >= SL)"
+    description = (
+        "15m 50/200 EMA crossover -> first 50 EMA touch & bounce in BOTH directions without any 7d or Daily trend bias. "
+        "Places a FIXED initial Stop Loss 10 ticks beyond the 15m 200 EMA (no trailing SL, no breakeven move, no TP1 partial), "
+        "exits 100% at a Fixed R:R >= 1:1 Take Profit (configurable in Strategy Filters, default 1:3 with 0.5% min SL), "
+        "and locks trading for the rest of the UTC Box day once either TP or SL hits."
+    )
+    tp1_name = "Fixed R:R TP (100%)"
+    tp2_name = "Fixed R:R TP (100%)"
+    trail_ema200 = False
+    fixed_sl_no_trail = True
+
+    def _effective_rr_and_min_sl(self) -> tuple[float, float]:
+        t = get_strategy_tuning()
+        rr = max(1.0, float(t.get("ema_cross_fixed_rr_mult") or EMA_CROSS_FIXED_RR_DEFAULT))
+        min_sl_pct = max(EMA_CROSS_MIN_SL_PCT, float(t.get("ema_cross_fixed_min_sl_pct") or 0.5))
+        return rr, min_sl_pct
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = False):
+        levels = levels or self.compute_levels(pair)
+        df = _closed_15m(pair, 700)
+        if df is None or len(df) < 210:
+            return None
+        cur = df.iloc[-1]
+        rr_mult, min_sl_pct = self._effective_rr_and_min_sl()
+        out = {
+            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"), "pair": pair, "levels": levels,
+            "candle_ts": int(cur["timestamp"]), "signal": "NEUTRAL", "signal_kind": None, "trigger_zone": None,
+            "trigger_reason": "", "entry": float(cur["close"]), "entry2_sweep": 0.0, "stop_loss": 0.0, "tp1": 0.0, "tp2": 0.0,
+            "setup": f"WAIT: No-Bias EMA Cross (Fixed 1:{rr_mult:g} R:R, min SL {min_sl_pct:.2f}%) - waiting for 50/200 cross + first 50 EMA bounce",
+            "fixed_sl_no_trail": True, "no_daily_bias": True,
+        }
+        flags = ema_cross_entry_flags(
+            df["EMA50"].to_numpy(), df["EMA200"].to_numpy(), df["open"].to_numpy(float), df["high"].to_numpy(float),
+            df["low"].to_numpy(float), df["close"].to_numpy(float),
+            lambda _i, _s: True,  # Strictly NO trend bias (no 7d weekly, no Daily 50/200 gate)
+        )
+        side = flags[-1]
+        if side == 0:
+            return self._stamp(out)
+        entry = float(cur["close"])
+        stop = eng.round_asset_price(ema_cross_trail_stop(pair, side, float(cur["EMA200"])), entry)
+        sl_dist_pct = (side * (entry - stop) / entry * 100.0) if entry > 0 else 0.0
+        if sl_dist_pct < min_sl_pct or sl_dist_pct > 25.0:
+            out["setup"] = f"SKIP: 200 EMA SL {sl_dist_pct:.2f}% outside [{min_sl_pct:.2f}%, 25%]"
+            return self._stamp(out)
+        tp = eng.round_asset_price(entry + side * rr_mult * abs(entry - stop), entry)
+        if tp <= 0:
+            return self._stamp(out)
+        d = "LONG" if side == 1 else "SHORT"
+        out.update({
+            "signal": d, "signal_kind": "EMA_CROSS_FIXED_RR",
+            "trigger_zone": f"15m 50 EMA bounce ({'Bull' if side == 1 else 'Bear'} cross • No Bias)",
+            "trigger_reason": (
+                f"No Trend Bias | 15m 50/200 EMA {'cross-up' if side == 1 else 'cross-down'} -> first 50 EMA bounce @ ${entry:,.4f} | "
+                f"Fixed SL ${stop:,.4f} ({sl_dist_pct:.2f}%, 10 ticks beyond 200 EMA, no trail) | Fixed 1:{rr_mult:g} R:R TP ${tp:,.4f} (Daily Lock)"
+            ),
+            "setup": f"{d}: EMA Cross Fixed 1:{rr_mult:g} R:R (No Trend Bias • Daily TP/SL Lock)",
+            "entry": eng.round_asset_price(entry, entry), "stop_loss": stop, "tp1": tp, "tp2": tp,
+            "fixed_sl_no_trail": True, "no_daily_bias": True, "fixed_rr_mult": rr_mult,
+        })
+        out.update(position_metrics(pair, entry, stop, tp, tp, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+        return self._stamp(out)
+
+    def prepare_backtest(self, df, df_daily):
+        df_full = df.attrs.get("df_full_15m") if hasattr(df, "attrs") else None
+        src = df_full if (df_full is not None and not df_full.empty and len(df_full) >= len(df)) else df
+        n = len(df)
+        e50 = src["close"].ewm(span=50, adjust=False).mean().to_numpy()[-n:]
+        e200 = src["close"].ewm(span=200, adjust=False).mean().to_numpy()[-n:]
+        flags = ema_cross_entry_flags(
+            e50, e200, df["open"].to_numpy(float), df["high"].to_numpy(float), df["low"].to_numpy(float), df["close"].to_numpy(float),
+            lambda _i, _s: True,  # Strictly NO trend bias
+        )
+        rr_mult, min_sl_pct = self._effective_rr_and_min_sl()
+        return {"flags": flags, "ema200_15m": e200.tolist(), "pair": str(df.attrs.get("pair", "")), "rr_mult": rr_mult, "min_sl_pct": min_sl_pct}
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        side = ctx["flags"][idx] if idx < len(ctx["flags"]) else 0
+        if side == 0:
+            return None
+        entry = float(candle["close"])
+        stop = ema_cross_trail_stop(ctx.get("pair") or "", side, ctx["ema200_15m"][idx])
+        min_sl_pct = float(ctx.get("min_sl_pct", 0.5))
+        rr_mult = max(1.0, float(ctx.get("rr_mult", EMA_CROSS_FIXED_RR_DEFAULT)))
+        sl_dist_pct = (side * (entry - stop) / entry * 100.0) if entry > 0 else 0.0
+        if sl_dist_pct < min_sl_pct or sl_dist_pct > 25.0:
+            return None
+        tp = entry + side * rr_mult * abs(entry - stop)
+        if tp <= 0:
+            return None
+        return {
+            "direction": "LONG" if side == 1 else "SHORT", "entry": entry, "entry2_sweep": 0.0,
+            "stop": stop, "tp1": tp, "tp2": tp,
+            "tp1_label": f"Fixed 1:{rr_mult:g} R:R TP (100%)", "tp2_label": f"Fixed 1:{rr_mult:g} R:R TP (100%)",
+            "reason": f"EMA Cross Fixed 1:{rr_mult:g} R:R (No Trend Bias • Fixed 200 EMA SL)",
+            "strategy_tag": "EMA Cross Fixed R:R", "fixed_sl_no_trail": True, "fixed_rr_mult": rr_mult,
+        }
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
+    ("ema_cross_fixed_rr", "EMA Cross Fixed R:R (No Trend Bias • Fixed 200 EMA SL • Daily TP/SL Lock)"),
     ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA] (Recommended)"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),
@@ -3965,6 +4088,8 @@ def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
         return ["ema50_200"]
     if m == "weekly_trend_ema":
         return ["ema50_200"]
+    if m == "ema_cross_fixed_rr":
+        return ["ema_cross_fixed_rr"]
     if m == "ema_cross_trend":
         return ["ema_cross_trend"]
     if m == "weekly_trend_router":
@@ -4012,6 +4137,7 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
         sid="weekly_trend_ema", name="Weekly Trend: 15m 50/200 EMA with 7d Trend", short_lbl="Weekly Trend EMA", include_box=False,
     ),
     EmaCrossTrendStrategy.id: EmaCrossTrendStrategy(),
+    EmaCrossFixedRRStrategy.id: EmaCrossFixedRRStrategy(),
     "box_flip": BoxFlipContinuationStrategy(sid="box_flip", name="Box Flip Continuation (Manual)"),
     "box_flip_weekly": BoxFlipContinuationStrategy(sid="box_flip_weekly", name="Box Flip Continuation + 7d Trend (Manual)", weekly_aligned=True),
     "weekly_trend_router": WeeklyTrendStrategy(
@@ -4030,6 +4156,7 @@ def list_strategies() -> list[Strategy]:
         STRATEGY_REGISTRY[BoxTheorySweep.id],
         STRATEGY_REGISTRY[Ema50200PullbackStrategy.id],
         STRATEGY_REGISTRY[EmaCrossTrendStrategy.id],
+        STRATEGY_REGISTRY[EmaCrossFixedRRStrategy.id],
         STRATEGY_REGISTRY[Ema9Vwap15mStrategy.id],
         STRATEGY_REGISTRY[AtrReversal.id],
         STRATEGY_REGISTRY[Ema9RetestStrategy.id],

@@ -102,6 +102,8 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str,
         return (strategy_id == "box_theory") or (strategy_id == "ema50_200" and d == "SHORT")
     if m == "box_plus_ema50_200_both":
         return strategy_id in ("box_theory", "ema50_200")
+    if m == "ema_cross_fixed_rr":
+        return strategy_id == "ema_cross_fixed_rr"
     if m == "ema_cross_trend":
         return strategy_id == "ema_cross_trend"
     if m in getattr(strat_registry, "WEEKLY_MODES", ()):
@@ -134,6 +136,12 @@ def _note(strategy_id: str, sig: dict) -> str:
     e2 = float(sig.get("entry2_sweep", 0.0) or 0.0)
     tp1 = sig.get("tp1", 0.0)
     tp2 = sig.get("tp2", 0.0)
+    if strategy_id in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ()):
+        return (
+            f"EMA Cross Fixed R:R Plan (No Trend Bias): Place 100% Maker Limit Order at ${e1:,.4f}. "
+            f"Keep initial structural 200 EMA Stop Loss untouched (NO trailing, NO BE move, NO TP1 partial) and exit 100% at "
+            f"Fixed R:R TP (${tp2:,.4f}). Locks trading for the rest of the UTC Box day on either TP or SL."
+        )
     if e2 > 0:
         return (
             f"2-Entry + Runner Plan: Enter 50% (Tranche 1) at ${e1:,.2f} and place an equal 50% Limit Order (Tranche 2) "
@@ -307,7 +315,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                 if sid in ("box_theory", "atr_reversal"):
                     pair_primary_triggered = True
 
-                if float(sig.get("roe_tp1", 0.0)) < 3.0:
+                if float(sig.get("roe_tp1", 0.0)) < 3.0 and s.id not in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ()):
                     results.append({**row, "message": f"skipped: TP ROE ({sig.get('roe_tp1')}%) < 3% minimum"})
                     continue
 

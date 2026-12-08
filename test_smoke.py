@@ -3178,6 +3178,110 @@ def test_27_futures_conversion_rate_and_400_proxy_error_handling():
     print("  -> PASS: Official Futures USDT/INR rate (106.0), 3% fee buffer, non-masked HTTP 400 & zero 30s proxy lockout verified!")
 
 
+def test_28_ema_cross_fixed_rr_no_bias_and_daily_lock():
+    print("[28/28] Verifying EMA Cross Fixed R:R (No Trend Bias • Fixed 200 EMA SL • No Trail • Daily TP/SL Lock)...")
+    import tempfile
+    import coindcx_engine as eng
+    import strategies as st_mod
+    import signal_monitor as sm
+    import sheets_logger as sl
+
+    # 1. Registry, routing & tuning defaults
+    assert "ema_cross_fixed_rr" in st_mod.STRATEGY_REGISTRY
+    assert any(k == "ema_cross_fixed_rr" for k, _ in st_mod.AUTOTRADE_MODE_CHOICES)
+    assert st_mod.autotrade_mode_strategy_ids("ema_cross_fixed_rr") == ["ema_cross_fixed_rr"]
+    assert sm._autotrade_signal_eligible("ema_cross_fixed_rr", "LONG", "ema_cross_fixed_rr") is True
+    assert sm._autotrade_signal_eligible("ema_cross_trend", "LONG", "ema_cross_fixed_rr") is False
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["ema_cross_fixed_rr_mult"] >= 1.0
+
+    # 2. No-Trend-Bias signal + Fixed 200 EMA SL + Fixed R:R >= 1:1 (default 1:3 and configurable 1:2)
+    strat = st_mod.get_strategy("ema_cross_fixed_rr")
+    ctx = {"flags": [0, 1], "ema200_15m": [98.0, 98.0], "pair": "B-SOL_USDT", "rr_mult": 2.0, "min_sl_pct": 0.5}
+    ent = strat.backtest_entry(1, {"close": 100.0}, ctx, [{}, {}])
+    assert ent is not None and ent["direction"] == "LONG" and ent["fixed_sl_no_trail"] is True, ent
+    assert ent["stop"] < 98.0 and abs((ent["tp2"] - 100.0) - 2.0 * (100.0 - ent["stop"])) < 1e-6, ent
+    assert ent["tp1"] == ent["tp2"]
+    # Micro-SL (< min_sl_pct) is skipped
+    assert strat.backtest_entry(1, {"close": 98.2}, ctx, [{}, {}]) is None
+
+    # 3. Counter-Daily-Bias trade ALLOWED (strictly NO trend bias!), exact fixed R:R preserved, ZERO trail/BE, Daily TP & SL Lock!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        closed_logs = []
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.dict(os.environ, {"APP_ENV": "staging"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+             patch.object(sl, "log_trade_closed", side_effect=lambda d, **kw: closed_logs.append(d) or True), \
+             patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+             patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=106.0):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "autotrade_strategy_mode": "ema_cross_fixed_rr",
+                "paper_autotrade_enabled": True,
+                "paper_wallet_inr": 30000.0,
+                "paper_starting_wallet_inr": 30000.0,
+                "single_trade_margin_inr": 30000.0,
+                "leverage": 5,
+                "daily_session_enabled": True,
+                "daily_loss_pct": 5.0,
+                "daily_target_pct": 10.0,
+                "session_risk_frac": 0.4,  # 2% wallet risk
+                "active_trade_locks": {},
+            })
+            # LONG signal even when Daily Bias is BEARISH -> MUST be allowed (no trend bias!)
+            sig_long = {
+                "signal": "LONG", "strategy_id": "ema_cross_fixed_rr",
+                "fixed_sl_no_trail": True, "no_daily_bias": True, "fixed_rr_mult": 2.0,
+                "entry": 100.0, "stop_loss": 98.0, "tp1": 104.0, "tp2": 104.0,
+                "levels": {"trend_bias": "BEARISH"},
+            }
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.99, "ask": 100.01}):
+                ok1, msg1, meta1 = eng.execute_autotrade_two_entry_signal(pair="B-SOL_USDT", sig=sig_long, single_trade_margin_inr=30000.0, leverage=5)
+                assert ok1 and meta1.get("paper_mode") is True, (ok1, msg1)
+                lk1 = meta1["lock"]
+                assert abs(float(lk1["stop_loss"]) - 98.0) < 0.05 and lk1["tp1"] == lk1["tp2"] and lk1["tp1_order_id"] == "FIXED_RR_FULL_TP2", lk1
+                assert abs((float(lk1["tp2"]) - float(lk1["entry"])) - 2.0 * (float(lk1["entry"]) - float(lk1["stop_loss"]))) < 0.05, lk1
+                # 2% risk of 30,000 = 600 INR / ~2.08% SL+fee / 5x ~= 5,760 INR margin
+                assert 5000.0 <= float(lk1["margin_inr"]) <= 6200.0, lk1
+
+            # Price moves 90% of the way to TP ($103.60) -> SL MUST stay fixed at $98.0 (zero BE / 200 EMA trail!)
+            lk_mod = dict(eng._get_active_locks_map()["B-SOL_USDT"])
+            lk_mod["opened_ts"] = time.time() - 3600
+            eng.save_autotrade_config({"active_trade_locks": {"B-SOL_USDT": lk_mod}})
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 103.60}):
+                st_mid = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert st_mid["is_occupied"] is True
+                assert abs(float(eng._get_active_locks_map()["B-SOL_USDT"]["stop_loss"]) - 98.0) < 0.05
+
+            # Hits TP ($104.20) -> closes 100% at TP & triggers Daily Lock blocking 2nd trade today
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 104.20}):
+                st_tp = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert st_tp["is_occupied"] is False and len(closed_logs) == 1 and closed_logs[0]["net_pnl_inr"] > 0
+            blk, _, info_b = eng.check_live_daily_loss_stop(eng.get_paper_wallet_snapshot())
+            assert blk is True and info_b.get("daily_session_locked") is True
+
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.99, "ask": 100.01}):
+                ok2, msg2, _ = eng.execute_autotrade_two_entry_signal(pair="B-ETH_USDT", sig=sig_long, single_trade_margin_inr=30000.0, leverage=5)
+                assert ok2 is False and "Daily Lock Active" in msg2, (ok2, msg2)
+
+            # Unlock -> open new trade -> hit SL -> triggers Daily Lock again
+            eng.unlock_autotrade_daily_loss_stop(eng.get_paper_wallet_snapshot())
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.99, "ask": 100.01}):
+                ok3, msg3, _ = eng.execute_autotrade_two_entry_signal(pair="B-ETH_USDT", sig=sig_long, single_trade_margin_inr=30000.0, leverage=5)
+                assert ok3 is True, (ok3, msg3)
+            lk3 = dict(eng._get_active_locks_map()["B-ETH_USDT"])
+            lk3["opened_ts"] = time.time() - 60
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": lk3}})
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 97.50}):
+                st_sl = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert st_sl["is_occupied"] is False and len(closed_logs) == 2 and closed_logs[1]["net_pnl_inr"] < 0
+            blk2, _, info_b2 = eng.check_live_daily_loss_stop(eng.get_paper_wallet_snapshot())
+            assert blk2 is True and info_b2.get("daily_session_locked") is True
+
+    print("  -> PASS: EMA Cross Fixed R:R (No Trend Bias, Fixed 200 EMA SL, zero trail, Daily TP & SL Lock) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -3214,6 +3318,7 @@ if __name__ == "__main__":
     test_25_ema50_200_p4_anti_tangle_ribbon_guard()
     test_26_one_time_sl_no_reinforcement_keep_profit_ratchets()
     test_27_futures_conversion_rate_and_400_proxy_error_handling()
+    test_28_ema_cross_fixed_rr_no_bias_and_daily_lock()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
