@@ -3716,22 +3716,79 @@ EMA_CROSS_FAR_TP_PCT = 25.0  # exchange TP placeholder only; the trade exits on 
 TRAIL_EMA200_STRATEGIES = ("ema_cross_trend",)
 
 
-def ema_cross_entry_flags(e50, e200, o, h, l, c, trend_ok) -> list[int]:
-    """+1 / -1 at bars that are the first 50 EMA touch & bounce after a 50/200 cross (trend_ok(i, side) gates)."""
+def _ema_cross_scan(e50, e200, o, h, l, c, trend_ok) -> tuple[list[int], dict]:
+    """Single pass of the EMA Cross Trend state machine: entry flags + final state (for live diagnostics)."""
     flags = [0] * len(c)
-    armed = 0
+    armed, last_cross_i, last_cross_side, last_entry_i = 0, -1, 0, -1
     for i in range(1, len(c)):
         if e50[i - 1] <= e200[i - 1] and e50[i] > e200[i]:
-            armed = 1
+            armed, last_cross_i, last_cross_side = 1, i, 1
         elif e50[i - 1] >= e200[i - 1] and e50[i] < e200[i]:
-            armed = -1
+            armed, last_cross_i, last_cross_side = -1, i, -1
         if armed == 0 or not trend_ok(i, armed):
             continue
         if armed == 1 and l[i] <= e50[i] and c[i] > e50[i] and c[i] > o[i]:
-            flags[i], armed = 1, 0
+            flags[i], armed, last_entry_i = 1, 0, i
         elif armed == -1 and h[i] >= e50[i] and c[i] < e50[i] and c[i] < o[i]:
-            flags[i], armed = -1, 0
-    return flags
+            flags[i], armed, last_entry_i = -1, 0, i
+    return flags, {"armed": armed, "last_cross_i": last_cross_i, "last_cross_side": last_cross_side, "last_entry_i": last_entry_i}
+
+
+def ema_cross_entry_flags(e50, e200, o, h, l, c, trend_ok) -> list[int]:
+    """+1 / -1 at bars that are the first 50 EMA touch & bounce after a 50/200 cross (trend_ok(i, side) gates)."""
+    return _ema_cross_scan(e50, e200, o, h, l, c, trend_ok)[0]
+
+
+def signal_trigger_diagnostics(pair: str) -> dict:
+    """Live inputs behind every AutoTrade trigger for the Signals matrix (same data & rules as the strategies)."""
+    out = {"pair": pair, "ok": False}
+    try:
+        df = _closed_15m(pair, 700)
+        d1 = eng.fetch_coindcx_candles(pair=pair, interval="1d", limit=1000, sync_live_price=False)
+        if df is None or len(df) < 210 or d1 is None or d1.empty:
+            return out
+        d1 = d1.copy()
+        d1["date_str"] = pd.to_datetime(d1["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d")
+        weekly, bias = weekly_trend_map_from_daily(d1), daily_bias_map_from_daily(d1)
+        days = pd.to_datetime(df["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d").tolist()
+        e50, e200 = df["EMA50"].to_numpy(), df["EMA200"].to_numpy()
+        flags, stt = _ema_cross_scan(
+            e50, e200, df["open"].to_numpy(float), df["high"].to_numpy(float), df["low"].to_numpy(float),
+            df["close"].to_numpy(float), ema_cross_gate(weekly, bias, days),
+        )
+        trend, ret = live_weekly_trend(pair)
+        today_bias = bias.get(days[-1], "NEUTRAL")
+        px = float(df["close"].iloc[-1])
+        n = len(df) - 1
+        side_trend = {"UP": 1, "DOWN": -1}.get(trend, 0)
+        cross_side = stt["last_cross_side"]
+        if flags[-1]:
+            setup = "ENTRY NOW"
+        elif side_trend == 0:
+            setup = "OFF (7d range)"
+        elif stt["armed"] and stt["armed"] == side_trend:
+            setup = "ARMED: wait 50 EMA bounce"
+        elif cross_side == side_trend and stt["last_entry_i"] > stt["last_cross_i"]:
+            setup = "USED: wait next cross"
+        elif cross_side and cross_side != side_trend:
+            setup = "WAIT: cross vs 7d trend"
+        else:
+            setup = "WAIT: no cross yet"
+        if setup.startswith(("ARMED", "ENTRY")) and ((today_bias == "BEARISH" and side_trend == 1) or (today_bias == "BULLISH" and side_trend == -1)):
+            setup = "BLOCKED: Daily Bias"
+        sl = ema_cross_trail_stop(pair, side_trend or (1 if e50[-1] > e200[-1] else -1), float(e200[-1]))
+        out.update({
+            "ok": True, "price": px, "weekly_trend": trend, "weekly_ret": ret, "daily_bias": today_bias,
+            "ema50": float(e50[-1]), "ema200": float(e200[-1]),
+            "ema_state": "50>200" if e50[-1] > e200[-1] else "50<200",
+            "cross_side": cross_side, "cross_bars_ago": (n - stt["last_cross_i"]) if stt["last_cross_i"] >= 0 else None,
+            "setup": setup, "dist50_pct": (px / float(e50[-1]) - 1.0) * 100.0,
+            "sl_dist_pct": abs(px - sl) / px * 100.0 if px > 0 else 0.0,
+            "rsi14": float(_rsi14(df["close"].to_numpy())[-1]),
+        })
+    except Exception as e:
+        out["error"] = str(e)
+    return out
 
 
 def daily_bias_map_from_daily(df_daily: pd.DataFrame) -> dict:

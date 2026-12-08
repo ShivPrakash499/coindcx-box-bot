@@ -536,6 +536,13 @@ def get_cached_shifted_box_state(pair: str):
     return {"upper_box_broken": False, "lower_box_broken": False, "reconfig": None}
 
 @st.cache_data(ttl=45, show_spinner=False)
+def get_cached_trigger_diagnostics(pair: str) -> dict:
+    """7d trend, Daily Bias, 15m 50/200 cross state, EMA Cross setup stage, SL distance & RSI for the Signals matrix."""
+    if hasattr(strategy_registry, "signal_trigger_diagnostics"):
+        return strategy_registry.signal_trigger_diagnostics(pair)
+    return {"ok": False}
+
+@st.cache_data(ttl=45, show_spinner=False)
 def get_cached_strategy_signal(strategy_id, pair, m_inr, lev, u_inr):
     s = strategy_registry.get_strategy(strategy_id)
     return s.evaluate_signal(pair, get_cached_strategy_levels(strategy_id, pair), m_inr, lev, u_inr)
@@ -2603,7 +2610,7 @@ if active_section == "⚡ Signals":
                             f"<span class='{_p_badge}'>{_p_sig} {_p_sym}/USDT</span>"
                             f"{ui_icons.icon_3d('mobile', size=18, margin_right=0)}"
                             f"<b style='color:{text_color};'>iPhone Air CoinDCX Alert</b> "
-                            f"<span style='font-size:0.80rem;color:{subtext_color};'>(<code>{_item_p.get('timestamp', '')}</code>) • Bias: <b>{_item_p.get('daily_bias', 'RANGE')}</b></span>"
+                            f"<span style='font-size:0.80rem;color:{subtext_color};'>(<code>{_item_p.get('timestamp', '')}</code>) • 7d Trend: <b>{(get_cached_trigger_diagnostics(_p_pair) or {}).get('weekly_trend', '—')}</b> • Daily Bias: <b>{_item_p.get('daily_bias', 'RANGE')}</b></span>"
                             f"</div>"
                             f"<div style='font-size:0.82rem;color:{subtext_color};'>Raw Notification: <code>{_raw_clean[:180]}</code></div>"
                         )
@@ -2672,12 +2679,38 @@ if active_section == "⚡ Signals":
                         f"<span style='font-size:0.84rem;color:{subtext_color};'>• {_trig_txt}</span>"
                         f"</div>"
                     )
+                    _dg_r = get_cached_trigger_diagnostics(pair_r) or {}
+                    if _dg_r.get("ok"):
+                        _chips = [
+                            ("7d Trend", f"{_dg_r['weekly_trend']} {_dg_r['weekly_ret']:+.1f}%"),
+                            ("Daily Bias", _dg_r["daily_bias"]),
+                            ("15m 50/200", _dg_r["ema_state"].replace(">", "&gt;").replace("<", "&lt;")),
+                            ("EMA Cross", _dg_r["setup"]),
+                            ("vs 50 EMA", f"{_dg_r['dist50_pct']:+.2f}%"),
+                            ("RSI 15m", f"{_dg_r['rsi14']:.0f}"),
+                        ]
+                        if sig.get("quality_grade"):
+                            _chips.append(("Quality", f"{sig['quality_grade']} - {sig.get('quality_note', '')}"))
+                        st.html(
+                            "<div style='display:flex;flex-wrap:wrap;gap:6px;margin:2px 0 6px 0;'>" + "".join(
+                                f"<span style='font-size:0.74rem;padding:2px 8px;border-radius:10px;border:1px solid {card_border};color:{subtext_color};'>"
+                                f"{k}: <b style='color:{text_color};'>{v}</b></span>"
+                                for k, v in _chips
+                            ) + "</div>"
+                        )
                     m1, m2, m3, m4 = st.columns(4)
-                    _is_ema_sig = (str(sig.get("strategy_id") or r.get("strategy_id")) == "ema50_200")
+                    _sid_r = str(sig.get("strategy_id") or r.get("strategy_id"))
+                    _is_ema_sig = _sid_r == "ema50_200"
+                    _is_trail_sig = bool(sig.get("trail_ema200")) or _sid_r == "ema_cross_trend"
                     m1.metric("Entry (100% Limit)", fmt_px(sig["entry"]))
-                    m2.metric("TP1 (50% -> Lock SL)", fmt_px(sig["tp1"]), f"+{sig['roe_tp1']}% ROE")
-                    m3.metric("TP2 (RL/RH Runner)" if _is_ema_sig else "TP2 (50% Runner)", fmt_px(sig["tp2"]), f"+{sig['roe_tp2']}% ROE")
-                    m4.metric("SL (15m 200 EMA)" if _is_ema_sig else "Catastrophe SL", fmt_px(sig["stop_loss"]), f"-{sig['roe_sl']}% ROE")
+                    if _is_trail_sig:
+                        m2.metric("Exit", "Trailing SL", "200 EMA ±10 ticks")
+                        m3.metric("Fixed TP", "None", "runner rides the trend")
+                        m4.metric("Initial SL (200 EMA)", fmt_px(sig["stop_loss"]), f"-{sig['roe_sl']}% ROE")
+                    else:
+                        m2.metric("TP1 (50% -> Lock SL)", fmt_px(sig["tp1"]), f"+{sig['roe_tp1']}% ROE")
+                        m3.metric("TP2 (RL/RH Runner)" if _is_ema_sig else "TP2 (50% Runner)", fmt_px(sig["tp2"]), f"+{sig['roe_tp2']}% ROE")
+                        m4.metric("SL (15m 200 EMA)" if _is_ema_sig else "Catastrophe SL", fmt_px(sig["stop_loss"]), f"-{sig['roe_sl']}% ROE")
 
                     b1, b2 = st.columns(2)
                     b1.button(
@@ -2851,11 +2884,19 @@ if active_section == "⚡ Signals":
                 margin_bottom="4px",
             )
         )
+        st.caption(
+            "Every input behind an AutoTrade trigger, from the same data & rules the strategies use: "
+            "**7d Trend** (completed daily close vs 7 days earlier, ±4%) • **Daily Bias** (prev daily close vs Daily 50/200 EMA) • "
+            "**15m 50/200** state & bars since the last cross • **EMA Cross Setup** stage • distance to the 15m 50 EMA (entry touch) • "
+            "**SL** distance to the 15m 200 EMA ±10 ticks (min 0.15%) • **RSI(14)** 15m (Box: Short ≥55 / Long ≤45) • Box Zone & levels."
+        )
+        _tone_of = {"UP": "bull", "DOWN": "bear", "BULLISH": "bull", "BEARISH": "bear"}
         matrix_rows = []
         for pair_w in monitor_pairs:
             sym_w = clean_sym(pair_w)
             lv = get_cached_box_levels(pair_w)
-            px = float(get_cached_ticker(pair_w).get("last_price", 0.0))
+            dg = get_cached_trigger_diagnostics(pair_w) or {}
+            px = float(get_cached_ticker(pair_w).get("last_price", 0.0) or 0.0) or float(dg.get("price", 0.0) or 0.0)
             pair_res = [r for r in results if r["pair"] == pair_w]
             active_r = next((r for r in pair_res if r.get("signal") and r["signal"].get("signal") not in (None, "NEUTRAL")), None)
 
@@ -2866,70 +2907,65 @@ if active_section == "⚡ Signals":
                     zone = ui_icons.orb_3d("bull", "Buy Zone" if px >= lv["SL"] else "Below SL", size=9)
                 else:
                     zone = ui_icons.orb_3d("neutral", "Mid-Range", size=9)
-                tb = lv.get("trend_bias", "RANGE")
-                bias_lbl = (
-                    ui_icons.orb_3d("bull", "BULL", size=9)
-                    if tb == "BULLISH"
-                    else (ui_icons.orb_3d("bear", "BEAR", size=9) if tb == "BEARISH" else ui_icons.orb_3d("amber", "RANGE", size=9))
-                )
                 sh_s, rh_s, mid_s, rl_s, sl_s = fmt_px(lv["SH"]), fmt_px(lv["RH"]), fmt_px(lv["MID"]), fmt_px(lv["RL"]), fmt_px(lv["SL"])
             else:
-                zone, bias_lbl = "—", "—"
+                zone = "—"
                 sh_s = rh_s = mid_s = rl_s = sl_s = "—"
 
-            sig_lv = next(
-                (pr_r.get("signal", {}).get("levels", {}) for pr_r in pair_res if isinstance(pr_r.get("signal"), dict) and isinstance(pr_r["signal"].get("levels"), dict) and pr_r["signal"]["levels"].get("ema_15m_trend")),
-                {},
-            )
-            _raw_15m = str(sig_lv.get("ema_15m_trend") or "")
-            ema15_lbl = (
-                ui_icons.orb_3d("bear", "50&lt;200", size=9)
-                if "BEAR" in _raw_15m
-                else (ui_icons.orb_3d("bull", "50&gt;200", size=9) if "BULL" in _raw_15m else "—")
-            )
+            if dg.get("ok"):
+                _wt = dg["weekly_trend"]
+                wk_lbl = ui_icons.orb_3d(_tone_of.get(_wt, "amber"), f"{_wt} {dg['weekly_ret']:+.1f}%", size=9)
+                _db = dg["daily_bias"]
+                db_lbl = ui_icons.orb_3d(_tone_of.get(_db, "amber"), {"BULLISH": "BULL", "BEARISH": "BEAR"}.get(_db, "RANGE"), size=9)
+                _ago = dg.get("cross_bars_ago")
+                _cs = {1: "up", -1: "down"}.get(dg.get("cross_side"), "")
+                ema_lbl = ui_icons.orb_3d(
+                    "bull" if dg["ema_state"] == "50>200" else "bear",
+                    dg["ema_state"].replace(">", "&gt;").replace("<", "&lt;") + (f" · {_cs} {_ago} bars" if _ago is not None else ""),
+                    size=9,
+                )
+                _stg = dg["setup"]
+                _stg_tone = "bull" if _stg.startswith("ENTRY") else ("blue" if _stg.startswith("ARMED") else ("bear" if _stg.startswith("BLOCKED") else "neutral"))
+                setup_lbl = ui_icons.orb_3d(_stg_tone, _stg, size=9)
+                d50_lbl = f"{dg['dist50_pct']:+.2f}%"
+                _sl_d = float(dg["sl_dist_pct"])
+                sl_lbl = f"<span style='color:{'#ef4444' if _sl_d < float(getattr(strategy_registry, 'EMA_CROSS_MIN_SL_PCT', 0.15)) else text_color};'>{_sl_d:.2f}%</span>"
+                _r = float(dg["rsi14"])
+                rsi_lbl = f"<span style='color:{'#ef4444' if _r >= 55 else ('#10b981' if _r <= 45 else text_color)};'>{_r:.0f}</span>"
+            else:
+                wk_lbl = db_lbl = ema_lbl = setup_lbl = "—"
+                d50_lbl = sl_lbl = rsi_lbl = "—"
+
             if active_r:
                 _asig_dir = active_r["signal"]["signal"]
                 _asig_tone = "bull" if _asig_dir == "LONG" else "bear"
-                sig_status = ui_icons.orb_3d(_asig_tone, f"{_asig_dir} ({active_r.get('strategy_name', '')[:12]})", size=9)
+                sig_status = ui_icons.orb_3d(_asig_tone, f"{_asig_dir} ({active_r.get('strategy_name', '')[:14]})", size=9)
             else:
-                sig_status = ui_icons.orb_3d("blue", "Watching", size=8)
+                _why = next((str(r.get("message", "")) for r in pair_res if str(r.get("message", "")).startswith(("paused", "skipped"))), "")
+                sig_status = ui_icons.orb_3d("blue", "Watching" if not _why else "Paused", size=8)
             matrix_rows.append({
-                "Asset": sym_w,
-                "Price": fmt_px(px),
-                "Bias": bias_lbl,
-                "15m EMA": ema15_lbl,
-                "Zone": zone,
-                "Status": sig_status,
-                "SH": sh_s,
-                "RH": rh_s,
-                "MID": mid_s,
-                "RL": rl_s,
-                "SL": sl_s,
+                "Asset": sym_w, "Price": fmt_px(px), "7d Trend": wk_lbl, "Daily Bias": db_lbl, "15m 50/200": ema_lbl,
+                "EMA Cross Setup": setup_lbl, "vs 50 EMA": d50_lbl, "SL dist": sl_lbl, "RSI": rsi_lbl,
+                "Zone": zone, "Status": sig_status, "SH": sh_s, "RH": rh_s, "MID": mid_s, "RL": rl_s, "SL": sl_s,
             })
 
         if matrix_rows:
+            _cols = ["Asset", "Price", "7d Trend", "Daily Bias", "15m 50/200", "EMA Cross Setup", "vs 50 EMA", "SL dist", "RSI", "Zone", "Status"]
+            _lvl_cols = [("SH", "#ef4444"), ("RH", "#f97316"), ("MID", "#38bdf8"), ("RL", "#10b981"), ("SL", "#059669")]
             _m_trs = []
             for _mr in matrix_rows:
                 _st_col = "#10b981" if "LONG" in _mr["Status"] else ("#ef4444" if "SHORT" in _mr["Status"] else subtext_color)
-                _m_trs.append(
-                    f"<tr>"
-                    f"<td style='font-weight:800;'>{_mr['Asset']}</td>"
-                    f"<td>{_mr['Price']}</td>"
-                    f"<td>{_mr['Bias']}</td>"
-                    f"<td>{_mr['15m EMA']}</td>"
-                    f"<td>{_mr['Zone']}</td>"
-                    f"<td style='color:{_st_col};font-weight:700;'>{_mr['Status']}</td>"
-                    f"<td style='color:#ef4444;'>{_mr['SH']}</td>"
-                    f"<td style='color:#f97316;'>{_mr['RH']}</td>"
-                    f"<td style='color:#38bdf8;'>{_mr['MID']}</td>"
-                    f"<td style='color:#10b981;'>{_mr['RL']}</td>"
-                    f"<td style='color:#059669;'>{_mr['SL']}</td>"
-                    f"</tr>"
+                _cells = "".join(
+                    f"<td style='font-weight:800;'>{_mr[c]}</td>" if c == "Asset"
+                    else (f"<td style='color:{_st_col};font-weight:700;'>{_mr[c]}</td>" if c == "Status" else f"<td>{_mr[c]}</td>")
+                    for c in _cols
                 )
+                _cells += "".join(f"<td style='color:{col};'>{_mr[c]}</td>" for c, col in _lvl_cols)
+                _m_trs.append(f"<tr>{_cells}</tr>")
+            _th = "".join(f"<th>{c}</th>" for c in _cols) + "".join(f"<th>{c}</th>" for c, _ in _lvl_cols)
             st.html(
                 f"<div class='pro-table-wrap'><table class='pro-table'>"
-                f"<thead><tr><th>Asset</th><th>Price</th><th>Bias</th><th>15m EMA</th><th>Zone</th><th>Status</th>"
-                f"<th>SH</th><th>RH</th><th>MID</th><th>RL</th><th>SL</th></tr></thead>"
+                f"<thead><tr>{_th}</tr></thead>"
                 f"<tbody>{''.join(_m_trs)}</tbody></table></div>"
             )
 
