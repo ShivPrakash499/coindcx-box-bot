@@ -3705,13 +3705,184 @@ class BoxFlipContinuationStrategy(Strategy):
         }
 
 
+# ----------------------------------------------------------------------------------------------
+# EMA Cross Trend (AutoTrade): 15m 50/200 EMA crossover in the 7d trend direction, first touch & bounce of the
+# 15m 50 EMA -> entry; SL 10 ticks beyond the 15m 200 EMA, trailed with the 200 EMA (no fixed TP).
+#   Research (both years, 12 coins, 1 slot, 5% daily cap): PF 1.48 / 1.06 @ 1% risk, 1.52 / 1.10 @ 0.5% risk.
+# ----------------------------------------------------------------------------------------------
+EMA_CROSS_TRAIL_TICKS = 10
+EMA_CROSS_MIN_SL_PCT = 0.15  # skip setups whose 200 EMA SL is closer than this to entry (same rule live & backtest)
+EMA_CROSS_FAR_TP_PCT = 25.0  # exchange TP placeholder only; the trade exits on the trailing 200 EMA SL
+TRAIL_EMA200_STRATEGIES = ("ema_cross_trend",)
+
+
+def ema_cross_entry_flags(e50, e200, o, h, l, c, trend_ok) -> list[int]:
+    """+1 / -1 at bars that are the first 50 EMA touch & bounce after a 50/200 cross (trend_ok(i, side) gates)."""
+    flags = [0] * len(c)
+    armed = 0
+    for i in range(1, len(c)):
+        if e50[i - 1] <= e200[i - 1] and e50[i] > e200[i]:
+            armed = 1
+        elif e50[i - 1] >= e200[i - 1] and e50[i] < e200[i]:
+            armed = -1
+        if armed == 0 or not trend_ok(i, armed):
+            continue
+        if armed == 1 and l[i] <= e50[i] and c[i] > e50[i] and c[i] > o[i]:
+            flags[i], armed = 1, 0
+        elif armed == -1 and h[i] >= e50[i] and c[i] < e50[i] and c[i] < o[i]:
+            flags[i], armed = -1, 0
+    return flags
+
+
+def daily_bias_map_from_daily(df_daily: pd.DataFrame) -> dict:
+    """date_str -> Daily 50/200 EMA bias locked to the previous completed daily close (same rule as live execution)."""
+    out = {}
+    if df_daily is None or df_daily.empty or "date_str" not in df_daily.columns:
+        return out
+    cl = df_daily["close"].astype(float)
+    e50 = cl.ewm(span=50, adjust=False).mean().tolist()
+    e200 = cl.ewm(span=200, adjust=False).mean().tolist()
+    cl, dates = cl.tolist(), df_daily["date_str"].tolist()
+    for i in range(1, len(cl)):
+        out[dates[i]] = classify_daily_ema_bias(cl[i - 1], e50[i - 1], e200[i - 1])
+    return out
+
+
+def ema_cross_gate(weekly: dict, bias: dict, days: list):
+    """trend_ok(i, side) for ema_cross_entry_flags: 7d trend must match and the Daily Bias must not oppose."""
+    def _ok(i, side):
+        d = days[i]
+        if side != {"UP": 1, "DOWN": -1}.get((weekly.get(d) or ("RANGE", 0.0))[0], 0):
+            return False
+        b = bias.get(d, "NEUTRAL")
+        return not ((b == "BEARISH" and side == 1) or (b == "BULLISH" and side == -1))
+    return _ok
+
+
+def ema_cross_trail_stop(pair: str, side: int, ema200: float) -> float:
+    tick = float(eng.get_pair_lot_spec(pair).get("tick_size", 0.0001) or 0.0001)
+    return float(ema200) - side * EMA_CROSS_TRAIL_TICKS * tick
+
+
+def live_ema200_trail_sl(pair: str, is_long: bool) -> float:
+    """Live trailing SL for open EMA Cross Trend trades: last closed 15m 200 EMA -/+ 10 ticks."""
+    try:
+        df = _closed_15m(pair, 300)
+        if df is None or df.empty:
+            return 0.0
+        return ema_cross_trail_stop(pair, 1 if is_long else -1, float(df["EMA200"].iloc[-1]))
+    except Exception:
+        return 0.0
+
+
+class EmaCrossTrendStrategy(Strategy):
+    id = "ema_cross_trend"
+    name = "EMA Cross Trend (50/200 Cross -> 50 EMA Bounce, 200 EMA Trail)"
+    short = "EMA Cross Trend"
+    timeframe = "7d Trend -> 15m 50/200 EMA Cross -> First 50 EMA Touch & Bounce"
+    description = (
+        "Trades only in the 7-day trend direction: after a 15m 50/200 EMA cross in that direction, enters on the first 15m "
+        "candle that touches the 50 EMA and closes back on the trend side. Stop Loss starts 10 ticks beyond the 15m 200 EMA "
+        "and trails with it after every 15m close (no fixed take-profit). Ranging weeks: no trades."
+    )
+    daily_warmup_days = 1000
+    tp1_name, tp2_name = "Trailing 200 EMA SL", "Trailing 200 EMA SL"
+    uses_live_price = True
+    trail_ema200 = True
+
+    def compute_levels(self, pair):
+        return Ema50200PullbackStrategy().compute_levels(pair)
+
+    def _far_targets(self, side, entry):
+        tp = entry * (1.0 + side * EMA_CROSS_FAR_TP_PCT / 100.0)
+        return tp, tp
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = False):
+        levels = levels or self.compute_levels(pair)
+        df = _closed_15m(pair, 700)
+        if df is None or len(df) < 210:
+            return None
+        trend, ret = live_weekly_trend(pair)
+        d1 = eng.fetch_coindcx_candles(pair=pair, interval="1d", limit=1000, sync_live_price=False)
+        if d1 is None or d1.empty:
+            return None
+        d1 = d1.copy()
+        d1["date_str"] = pd.to_datetime(d1["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d")
+        days = pd.to_datetime(df["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d").tolist()
+        cur = df.iloc[-1]
+        out = {
+            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"), "pair": pair, "levels": levels,
+            "candle_ts": int(cur["timestamp"]), "signal": "NEUTRAL", "signal_kind": None, "trigger_zone": None,
+            "trigger_reason": "", "entry": float(cur["close"]), "entry2_sweep": 0.0, "stop_loss": 0.0, "tp1": 0.0, "tp2": 0.0,
+            "setup": f"WAIT: 7d trend {trend} ({ret:+.1f}%) - waiting for 50/200 cross + first 50 EMA bounce",
+        }
+        flags = ema_cross_entry_flags(
+            df["EMA50"].to_numpy(), df["EMA200"].to_numpy(), df["open"].to_numpy(float), df["high"].to_numpy(float),
+            df["low"].to_numpy(float), df["close"].to_numpy(float),
+            ema_cross_gate(weekly_trend_map_from_daily(d1), daily_bias_map_from_daily(d1), days),
+        )
+        side = flags[-1]
+        if side == 0:
+            return self._stamp(out)
+        entry = float(cur["close"])
+        stop = eng.round_asset_price(ema_cross_trail_stop(pair, side, float(cur["EMA200"])), entry)
+        if side * (entry - stop) < entry * EMA_CROSS_MIN_SL_PCT / 100.0:
+            out["setup"] = f"SKIP: 200 EMA SL {abs(entry - stop) / entry * 100:.2f}% < {EMA_CROSS_MIN_SL_PCT:.2f}% minimum"
+            return self._stamp(out)
+        tp1, tp2 = (eng.round_asset_price(x, entry) for x in self._far_targets(side, entry))
+        d = "LONG" if side == 1 else "SHORT"
+        out.update({
+            "signal": d, "signal_kind": "EMA_CROSS_TREND", "trigger_zone": f"15m 50 EMA bounce ({'Bull' if side == 1 else 'Bear'} cross)",
+            "trigger_reason": (
+                f"7d trend {trend} ({ret:+.1f}%) | 15m 50/200 EMA {'cross-up' if side == 1 else 'cross-down'} -> first 50 EMA "
+                f"touch & bounce @ ${entry:,.4f} | SL ${stop:,.4f} (10 ticks beyond 200 EMA, trailing) | no fixed TP"
+            ),
+            "setup": f"{d}: EMA Cross Trend (first 50 EMA bounce, trailing 200 EMA SL)",
+            "entry": eng.round_asset_price(entry, entry), "stop_loss": stop, "tp1": tp1, "tp2": tp2, "trail_ema200": True,
+        })
+        out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+        return self._stamp(out)
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        return Ema50200PullbackStrategy().plan_setups(pair, levels, live_price, margin_inr, leverage, usd_inr)
+
+    def prepare_backtest(self, df, df_daily):
+        df_full = df.attrs.get("df_full_15m") if hasattr(df, "attrs") else None
+        src = df_full if (df_full is not None and not df_full.empty and len(df_full) >= len(df)) else df
+        n = len(df)
+        e50 = src["close"].ewm(span=50, adjust=False).mean().to_numpy()[-n:]
+        e200 = src["close"].ewm(span=200, adjust=False).mean().to_numpy()[-n:]
+        flags = ema_cross_entry_flags(
+            e50, e200, df["open"].to_numpy(float), df["high"].to_numpy(float), df["low"].to_numpy(float), df["close"].to_numpy(float),
+            ema_cross_gate(weekly_trend_map_from_daily(df_daily), daily_bias_map_from_daily(df_daily), df["date_str"].tolist()),
+        )
+        return {"flags": flags, "ema200_15m": e200.tolist(), "pair": str(df.attrs.get("pair", ""))}
+
+    def backtest_has_context(self, candle, ctx):
+        return True
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        side = ctx["flags"][idx] if idx < len(ctx["flags"]) else 0
+        if side == 0:
+            return None
+        entry = float(candle["close"])
+        stop = ema_cross_trail_stop(ctx.get("pair") or "", side, ctx["ema200_15m"][idx])
+        if side * (entry - stop) < entry * EMA_CROSS_MIN_SL_PCT / 100.0:
+            return None
+        tp1, tp2 = self._far_targets(side, entry)
+        return {"direction": "LONG" if side == 1 else "SHORT", "entry": entry, "entry2_sweep": 0.0, "stop": stop,
+                "tp1": tp1, "tp2": tp2, "tp1_label": "Trailing 200 EMA SL", "tp2_label": "Trailing 200 EMA SL",
+                "reason": "EMA Cross Trend: first 50 EMA bounce", "strategy_tag": "EMA Cross Trend", "trail_ema200": True}
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
     ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA] (Recommended)"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),
     ("box_theory", "Box Theory Sweep Only (v27)"),
     ("ema50_200", "15m 50/200 EMA Pullback Only"),
-    ("weekly_trend_ema", "Weekly Trend: 15m 50/200 EMA with 7d Trend Only (Research Best)"),
+    ("ema_cross_trend", "EMA Cross Trend: 7d Trend -> 50/200 Cross -> 50 EMA Bounce, 200 EMA Trailing SL (Best on both years)"),
+    ("weekly_trend_ema", "Weekly Trend: 15m 50/200 EMA with 7d Trend Only"),
     ("weekly_trend_router", "Weekly Trend Router: 7d Trend -> EMA 50/200 | Range -> Box Sweep + RSI"),
 ]
 DEFAULT_AUTOTRADE_MODE = "box_plus_ema50_200_regime"
@@ -3737,6 +3908,8 @@ def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
         return ["ema50_200"]
     if m == "weekly_trend_ema":
         return ["ema50_200"]
+    if m == "ema_cross_trend":
+        return ["ema_cross_trend"]
     if m == "weekly_trend_router":
         return ["box_theory", "ema50_200"]
     if m == "box_plus_ema50_200_regime":
@@ -3781,6 +3954,7 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
     "weekly_trend_ema": WeeklyTrendStrategy(
         sid="weekly_trend_ema", name="Weekly Trend: 15m 50/200 EMA with 7d Trend", short_lbl="Weekly Trend EMA", include_box=False,
     ),
+    EmaCrossTrendStrategy.id: EmaCrossTrendStrategy(),
     "box_flip": BoxFlipContinuationStrategy(sid="box_flip", name="Box Flip Continuation (Manual)"),
     "box_flip_weekly": BoxFlipContinuationStrategy(sid="box_flip_weekly", name="Box Flip Continuation + 7d Trend (Manual)", weekly_aligned=True),
     "weekly_trend_router": WeeklyTrendStrategy(

@@ -1236,11 +1236,13 @@ with st.sidebar.expander(
     _ds_c1, _ds_c2 = st.columns(2)
     _ds_tgt = _ds_c1.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_sess_cfg["target_pct"]), step=0.5, key="sb_daily_target_pct")
     _ds_loss = _ds_c2.number_input("Daily loss limit %", min_value=0.5, max_value=25.0, value=float(_sess_cfg["loss_pct"]), step=0.5, key="sb_daily_loss_pct")
-    _ds_risk_opts = {1.0: "1 SL = full daily loss limit", 0.5: "1 SL = half daily loss limit (2 attempts)"}
+    _ds_risk_opts = [1.0, 0.5, 0.2, 0.1]
     _ds_risk = st.selectbox(
-        "Risk per trade", list(_ds_risk_opts.keys()),
-        index=0 if _sess_cfg["risk_frac"] >= 0.75 else 1,
-        format_func=lambda v: _ds_risk_opts[v], key="sb_session_risk_frac",
+        "Risk per trade", _ds_risk_opts,
+        index=min(range(len(_ds_risk_opts)), key=lambda i: abs(_ds_risk_opts[i] - _sess_cfg["risk_frac"])),
+        format_func=lambda v: f"{v * float(_ds_loss):.2f}% of wallet per trade ({v:.0%} of the daily loss limit)",
+        key="sb_session_risk_frac",
+        help="EMA Cross Trend was profitable on both test years at 0.5%-1% risk per trade (e.g. 10%-20% of a 5% daily limit).",
     )
     if st.button("Save Daily Session", key="btn_save_daily_session", use_container_width=True):
         coindcx_engine.save_autotrade_config({
@@ -5078,9 +5080,11 @@ elif active_section == "🧪 Backtest":
         _bs1, _bs2, _bs3 = st.columns(3)
         bt_session_on = _bs1.checkbox("Enable Daily Session", value=bool(_bt_sess["enabled"]), key="bt_session_on")
         bt_session_target = _bs2.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_bt_sess["target_pct"]), step=0.5, key="bt_session_target")
+        _bt_risk_opts = [1.0, 0.5, 0.2, 0.1]
         bt_session_risk = _bs3.selectbox(
-            "Risk per trade", [1.0, 0.5], index=0 if _bt_sess["risk_frac"] >= 0.75 else 1,
-            format_func=lambda v: "1 SL = full loss limit" if v >= 1.0 else "1 SL = half loss limit", key="bt_session_risk",
+            "Risk per trade", _bt_risk_opts,
+            index=min(range(len(_bt_risk_opts)), key=lambda i: abs(_bt_risk_opts[i] - _bt_sess["risk_frac"])),
+            format_func=lambda v: f"{v * float(bt_sl_threshold_pct):.2f}% of wallet ({v:.0%} of loss limit)", key="bt_session_risk",
         )
 
     st.caption(

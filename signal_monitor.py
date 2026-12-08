@@ -102,6 +102,8 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str,
         return (strategy_id == "box_theory") or (strategy_id == "ema50_200" and d == "SHORT")
     if m == "box_plus_ema50_200_both":
         return strategy_id in ("box_theory", "ema50_200")
+    if m == "ema_cross_trend":
+        return strategy_id == "ema_cross_trend"
     if m in getattr(strat_registry, "WEEKLY_MODES", ()):
         return strat_registry.weekly_mode_allows(m, strategy_id, pair, d)[0] if pair else False
     if m == "box_plus_ema50_200_regime":

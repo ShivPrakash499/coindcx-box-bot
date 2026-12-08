@@ -3512,6 +3512,7 @@ def run_strategy_backtest(
     df_daily['dt_ist'] = pd.to_datetime(df_daily['timestamp'], unit='ms').dt.tz_localize('UTC').dt.tz_convert(IST)
     df_daily['date_str'] = pd.to_datetime(df_daily['timestamp'], unit='ms', utc=True).dt.strftime('%Y-%m-%d')
 
+    df.attrs["pair"] = pair
     strat_ctx = strat.prepare_backtest(df, df_daily)
 
     df_records = df.to_dict('records')
@@ -3606,6 +3607,15 @@ def run_strategy_backtest(
                     entry_p = new_avg_entry
                     tp1_p = new_tp1
                     qty = new_qty
+
+            # EMA Cross Trend: trail SL with the previous closed 15m 200 EMA (+/- 10 ticks), only in the trade's favour
+            if active_trade.get("trail_ema200") and idx - 1 > active_trade["entry_idx"] and strat_ctx.get("ema200_15m"):
+                _side_t = 1 if pos_dir == "LONG" else -1
+                _new_sl = _strategies.ema_cross_trail_stop(pair, _side_t, strat_ctx["ema200_15m"][idx - 1])
+                _prev_close_t = float(df_records[idx - 1]["close"])
+                if _side_t * (_new_sl - sl_p) > 0 and _side_t * (_prev_close_t - _new_sl) > 0:
+                    sl_p = _new_sl
+                    active_trade["stop_loss"] = sl_p
 
             exit_triggered = False
             exit_price = None
@@ -3713,7 +3723,7 @@ def run_strategy_backtest(
                         if (pos_dir == "LONG" and s5_low <= sl_p) or (pos_dir == "SHORT" and s5_high >= sl_p):
                             exit_triggered = True
                             exit_price = sl_p
-                            exit_reason = f"Catastrophe Stop Loss{scale_tag}"
+                            exit_reason = (f"Trailing 200 EMA SL{scale_tag}" if active_trade.get("trail_ema200") else f"Catastrophe Stop Loss{scale_tag}")
                             break
                         if (pos_dir == "LONG" and s5_high >= tp1_p) or (pos_dir == "SHORT" and s5_low <= tp1_p):
                             active_trade["tp1_hit"] = True
@@ -3875,6 +3885,7 @@ def run_strategy_backtest(
                     "entry_date": c_date,
                     "entry_box_day": c_box_day,
                     "entry_idx": idx,
+                    "trail_ema200": bool(entry_sig.get("trail_ema200")),
                     "entry_price": entry_p,
                     "entry2_sweep": entry2_p,
                     "entry2_filled": False,
@@ -6369,6 +6380,20 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 l_tp1 = new_tp1
                                 save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
 
+                        try:
+                            import strategies as _strat_trail
+                            if str(lock.get("strategy_id") or "") in _strat_trail.TRAIL_EMA200_STRATEGIES:
+                                _trail_sl = round_asset_price(_strat_trail.live_ema200_trail_sl(l_pair, is_long), l_entry)
+                                _tr_improves = (_trail_sl > l_sl) if is_long else (l_sl <= 0 or _trail_sl < l_sl)
+                                _tr_valid = (_trail_sl < px * 0.999) if is_long else (_trail_sl > px * 1.001)
+                                if _trail_sl > 0 and _tr_improves and _tr_valid:
+                                    lock["stop_loss"] = _trail_sl
+                                    l_sl = _trail_sl
+                                    save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
+                                    if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                        update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=_trail_sl, pair=l_pair)
+                        except Exception as _tr_e:
+                            print(f"[EMA200 Trail Notice] {l_pair}: {_tr_e}")
                         hit_tp2 = (px >= l_tp2) if (is_long and l_tp2 > 0) else ((px <= l_tp2) if (not is_long and l_tp2 > 0) else False)
                         hit_sl = (px <= l_sl) if (is_long and l_sl > 0) else ((px >= l_sl) if (not is_long and l_sl > 0) else False)
 
@@ -7103,7 +7128,9 @@ def execute_autotrade_two_entry_signal(
     auto_mode = _strat_mod.resolve_autotrade_mode(cfg.get("autotrade_strategy_mode"))
     sig_strat_id = str(sig.get("strategy_id") or "box_theory")
     allow_mode_override = bool(sig.get("manual_override", False))
-    _allowed_exec_strats = ("box_theory", "ema50_200", "ema9_vwap_15m") if allow_mode_override else ("box_theory", "ema50_200")
+    _allowed_exec_strats = (
+        ("box_theory", "ema50_200", "ema9_vwap_15m", "ema_cross_trend") if allow_mode_override else ("box_theory", "ema50_200", "ema_cross_trend")
+    )
     if sig_strat_id not in _allowed_exec_strats:
         return False, (
             f"AutoTrade Strategy Guard: AutoTrade only executes Box Theory Sweep or 15m 50/200 EMA Pullback; "
@@ -7175,6 +7202,8 @@ def execute_autotrade_two_entry_signal(
     opp_side = "SELL" if side == "BUY" else "BUY"
     live_tk_obj = fetch_live_ticker(pair)
     live_tk_px = float((live_tk_obj or {}).get("last_price", 0.0) or 0.0)
+    # EMA Cross Trend keeps its tighter 200 EMA stop (backtested min distance), other strategies keep 0.35%
+    _min_sl_gap = (float(getattr(_strat_mod, "EMA_CROSS_MIN_SL_PCT", 0.15)) / 100.0) if sig_strat_id == "ema_cross_trend" else 0.0035
     raw_sig_sl = float(sig.get("stop_loss") or 0.0)
     # Pre-Normalization SL Price-Drift Guard (< 0.35% buffer):
     # Never let `normalize_two_entry_runner_levels` silently widen SL when live market price has already
@@ -7182,7 +7211,7 @@ def execute_autotrade_two_entry_signal(
     if raw_sig_sl > 0 and live_tk_px > 0:
         _pre_bad_side = (live_tk_px <= raw_sig_sl) if norm_dir == "LONG" else (live_tk_px >= raw_sig_sl)
         _pre_gap_pct = abs(raw_sig_sl - live_tk_px) / live_tk_px
-        if _pre_bad_side or _pre_gap_pct < 0.0035:
+        if _pre_bad_side or _pre_gap_pct < _min_sl_gap:
             return False, (
                 f"Price Drift Guard: Live price ${live_tk_px} has drifted within {_pre_gap_pct * 100.0:.2f}% of "
                 f"(or beyond) Signal Stop Loss ${raw_sig_sl} (< 0.35% minimum buffer). Aborting {pair} to prevent instant stop-out."
@@ -7234,7 +7263,7 @@ def execute_autotrade_two_entry_signal(
     if sl_px > 0 and entry1_px > 0:
         _sl_bad_side = (entry1_px <= sl_px) if norm_dir == "LONG" else (entry1_px >= sl_px)
         _sl_gap_pct = abs(sl_px - entry1_px) / entry1_px
-        if _sl_bad_side or _sl_gap_pct < 0.0035:
+        if _sl_bad_side or _sl_gap_pct < _min_sl_gap:
             return False, (
                 f"Price Drift Guard: Live Maker Limit ${entry1_px} is within {_sl_gap_pct * 100.0:.2f}% of Stop Loss ${sl_px} "
                 f"(< 0.35% minimum buffer). Aborting {pair} to prevent instant stop-out."
