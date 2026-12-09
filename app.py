@@ -1285,24 +1285,23 @@ with _sb_strategy_slot.expander(
     _ds_c1, _ds_c2 = st.columns(2)
     _ds_tgt = _ds_c1.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_sess_cfg["target_pct"]), step=0.5, key="sb_daily_target_pct")
     _ds_loss = _ds_c2.number_input("Daily loss limit %", min_value=0.5, max_value=25.0, value=float(_sess_cfg["loss_pct"]), step=0.5, key="sb_daily_loss_pct")
-    _ds_risk_opts = [1.0, 0.5, 0.2, 0.1]
+    _ds_risk_opts = [0.0, 1.0, 0.5, 0.2, 0.1]
     _ds_risk = st.selectbox(
         "Risk per trade", _ds_risk_opts,
         index=min(range(len(_ds_risk_opts)), key=lambda i: abs(_ds_risk_opts[i] - _sess_cfg["risk_frac"])),
-        format_func=lambda v: f"{v * float(_ds_loss):.2f}% of wallet per trade ({v:.0%} of the daily loss limit)",
+        format_func=lambda v: "Full margin (sidebar margin @ leverage, no risk sizing)" if v <= 0 else f"{v * float(_ds_loss):.2f}% of wallet per trade ({v:.0%} of the daily loss limit)",
         key="sb_session_risk_frac",
         help="EMA Cross Trend was profitable on both test years at 0.5%-1% risk per trade (e.g. 10%-20% of a 5% daily limit).",
     )
-    _ds_one = st.checkbox(
-        "Stop for the day after the first closed trade (win or loss)",
-        value=bool(_auto_cfg.get("one_trade_per_day", False)), key="sb_one_trade_per_day",
-        help="Backtest: EMA Cross Trend @1% risk with 1 trade/day PF 2.03 / 1.42 (+406% over 2y, ~16-20% worst drop). Always on for the Weekly Auto Router.",
+    st.caption(
+        "Trading stops for the day only when the wallet is down by the loss limit or up by the target "
+        "(e.g. -3% / +6% or -5% / +10% of the day-start wallet). No limit on the number of trades."
     )
     if st.button("Save Daily Session", key="btn_save_daily_session", use_container_width=True):
         coindcx_engine.save_autotrade_config({
             "daily_session_enabled": bool(_ds_on), "daily_target_pct": float(_ds_tgt),
             "daily_loss_pct": float(_ds_loss), "session_risk_frac": float(_ds_risk),
-            "one_trade_per_day": bool(_ds_one),
+            "one_trade_per_day": False,
         })
         get_cached_signals_scan.clear()
         st.toast("Daily Session settings saved for the AutoTrade daemon.")
@@ -5216,13 +5215,12 @@ elif active_section == "🧪 Backtest":
         st.caption("Defaults to the daemon's Daily Session. The loss limit is the Daily Loss Stop above.")
         _bs1, _bs2, _bs3 = st.columns(3)
         bt_session_on = _bs1.checkbox("Enable Daily Session", value=bool(_bt_sess["enabled"]), key="bt_session_on")
-        bt_one_per_day = _bs1.checkbox("1 trade/day", value=bool(coindcx_engine.get_autotrade_config().get("one_trade_per_day", False)), key="bt_one_per_day")
         bt_session_target = _bs2.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_bt_sess["target_pct"]), step=0.5, key="bt_session_target")
-        _bt_risk_opts = [1.0, 0.5, 0.2, 0.1]
+        _bt_risk_opts = [0.0, 1.0, 0.5, 0.2, 0.1]
         bt_session_risk = _bs3.selectbox(
             "Risk per trade", _bt_risk_opts,
             index=min(range(len(_bt_risk_opts)), key=lambda i: abs(_bt_risk_opts[i] - _bt_sess["risk_frac"])),
-            format_func=lambda v: f"{v * float(bt_sl_threshold_pct):.2f}% of wallet ({v:.0%} of loss limit)", key="bt_session_risk",
+            format_func=lambda v: "Full margin (no risk sizing)" if v <= 0 else f"{v * float(bt_sl_threshold_pct):.2f}% of wallet ({v:.0%} of loss limit)", key="bt_session_risk",
         )
 
     st.caption(
@@ -5249,7 +5247,7 @@ elif active_section == "🧪 Backtest":
                 strategy_tuning=bt_strategy_tuning,
                 session_target_pct=float(bt_session_target) if bt_session_on else 0.0,
                 session_risk_frac=float(bt_session_risk) if bt_session_on else 0.0,
-                one_trade_per_day=bool(bt_one_per_day),
+                one_trade_per_day=False,
                 box_fixed_risk_pct=float(selected_box_risk_pct),
             )
             st.session_state["bt_portfolio_1slot"] = port_res

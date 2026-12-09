@@ -6410,8 +6410,10 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                     str(lock.get("strategy_id", "")) == "box_fixed_rr"
                     or str(lock.get("tp1_order_id", "")) == "FIXED_RR_FULL_TP2"
                 )
-                _day_lock_after_trade = is_fixed_rr_lock or bool(cfg.get("one_trade_per_day")) or (
-                    str(cfg.get("autotrade_strategy_mode") or "") == "weekly_auto_router"
+                # Daily Session ON: the day stops only at the -loss% / +target% wallet limits (unlimited trade count)
+                _day_lock_after_trade = (not get_daily_session_settings(cfg)["enabled"]) and (
+                    is_fixed_rr_lock or bool(cfg.get("one_trade_per_day"))
+                    or str(cfg.get("autotrade_strategy_mode") or "") == "weekly_auto_router"
                 )
 
                 matched_live_pos = None
@@ -7074,8 +7076,8 @@ def unlock_autotrade_daily_loss_stop(wallet: dict | None = None) -> dict:
 
 
 # Daily Session mode (opt-in): risk-sized entries + daily profit target / loss limit on the Box trading day
-DEFAULT_DAILY_TARGET_PCT = 5.0
-DEFAULT_DAILY_LOSS_PCT = 2.5
+DEFAULT_DAILY_TARGET_PCT = 6.0   # stop for the day at +6% of day-start wallet (1:2 with the 3% loss limit)
+DEFAULT_DAILY_LOSS_PCT = 3.0     # stop for the day at -3% of day-start wallet
 DEFAULT_SESSION_RISK_FRAC = 1.0  # 1.0 = one full SL uses the whole daily loss limit; 0.5 = two attempts
 SESSION_MAX_LEVERAGE = 5
 SESSION_ROUND_TRIP_FEE_PCT = (0.0002 + 0.0005) * 1.18  # maker entry + taker SL exit (incl. 18% GST)
@@ -7101,7 +7103,7 @@ def get_daily_session_settings(cfg: dict | None = None) -> dict:
         "enabled": bool(c.get("daily_session_enabled", False)),
         "target_pct": max(0.0, float(c.get("daily_target_pct", DEFAULT_DAILY_TARGET_PCT) or 0.0)),
         "loss_pct": max(0.1, float(c.get("daily_loss_pct", DEFAULT_DAILY_LOSS_PCT) or DEFAULT_DAILY_LOSS_PCT)),
-        "risk_frac": min(1.0, max(0.1, float(c.get("session_risk_frac", DEFAULT_SESSION_RISK_FRAC) or DEFAULT_SESSION_RISK_FRAC))),
+        "risk_frac": min(1.0, max(0.0, float(DEFAULT_SESSION_RISK_FRAC if c.get("session_risk_frac") is None else c.get("session_risk_frac")))),
     }
 
 
@@ -7150,7 +7152,9 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
     if sess_locked_day and sess_locked_day != today:
         save_autotrade_config({"daily_session_locked_day": "", "daily_session_locked_reason": ""})
         sess_locked_day = ""
-    _day_lock_mode = auto_mode in ("box_fixed_rr", getattr(_strategies, "ROUTER_MODE_ID", "weekly_auto_router")) or bool(cfg.get("one_trade_per_day"))
+    _day_lock_mode = (not session["enabled"]) and (
+        auto_mode in ("box_fixed_rr", getattr(_strategies, "ROUTER_MODE_ID", "weekly_auto_router")) or bool(cfg.get("one_trade_per_day"))
+    )
     if _day_lock_mode and sess_locked_day == today:
         lock_reason = str(cfg.get("daily_session_locked_reason") or "Daily TP/SL Trade Completed")
         is_tp_lock = ("TP" in lock_reason.upper()) or ("TARGET" in lock_reason.upper())
@@ -7631,7 +7635,7 @@ def execute_autotrade_two_entry_signal(
         _cap_note = f"{_cap_note} | {_fx_note}".strip(" |") if _cap_note else _fx_note
 
     _session = get_daily_session_settings(cfg)
-    if _session["enabled"] and not bool(sig.get("manual_override")) and not is_fixed_rr_strat:
+    if _session["enabled"] and float(_session.get("risk_frac") or 0.0) > 0 and not bool(sig.get("manual_override")) and not is_fixed_rr_strat:
         lev = min(lev, SESSION_MAX_LEVERAGE)
         _sess_m, _sess_note = compute_session_risk_margin_inr(
             entry1_px, sl_px, lev,
@@ -8201,6 +8205,7 @@ def run_portfolio_single_slot_backtest(
     blocked_target = 0
     sess_target = max(0.0, float(session_target_pct or 0.0))
     _one_per_day = bool(one_trade_per_day) or str(strategy_id) == getattr(_strategies, "ROUTER_MODE_ID", "weekly_auto_router")
+    _pct_day_stops = sess_target > 0  # Daily Session: stop at -loss% / +target% of day-start wallet, unlimited trades
     sess_risk = min(1.0, max(0.0, float(session_risk_frac or 0.0)))
 
     current_wallet_inr = float(eff_wallet_inr)
@@ -8291,7 +8296,7 @@ def run_portfolio_single_slot_backtest(
                 day_pnl[t_ent_day] = day_pnl.get(t_ent_day, 0.0) + pnl_v
             if sess_target > 0 and day_pnl.get(t_ext_day, 0.0) >= day_start_wallet[t_ext_day] * (sess_target / 100.0):
                 target_days.add(t_ext_day)
-            if is_fixed_rr_mode or bool(t.get("fixed_sl_no_trail")) or _one_per_day:
+            if (is_fixed_rr_mode or bool(t.get("fixed_sl_no_trail")) or _one_per_day) and not _pct_day_stops:
                 if pnl_v > 0 or bool(t.get("tp2_hit")):
                     target_days.add(t_ext_day)
                     target_days.add(t_ent_day)
