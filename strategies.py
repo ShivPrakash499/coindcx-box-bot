@@ -3236,8 +3236,268 @@ class BoxPlusEma50200Strategy(Strategy):
         return self.s4.backtest_entry(idx, candle, ctx["ctx4"], records)
 
 
+# ----------------------------------------------------------------------------------------------
+# Strategy #1 — Box Fixed 1:2 R:R (Main AutoTrade):
+# Daily 50/200 EMA Bias + Pure 2-Candle RH/RL Box Sweep ->
+# Fixed Structural SL (0.5% beyond Daily SH/SL & sweep candle extreme, NO breakeven trail,
+# NO TP1 50% partial book, NO 6h time-stop) + Fixed 100% 1:2 R:R Take Profit +
+# Risk-Sized Margin (3.0% default, hard capped <=5% of wallet) + Daily TP/SL Lock.
+# ----------------------------------------------------------------------------------------------
+BOX_FIXED_RR_MULT = 2.0
+BOX_FIXED_SL_BUFFER = 0.005        # 0.5% strictly beyond Daily SH/SL & sweep candle extreme
+BOX_FIXED_MIN_SL_PCT = 0.002       # skip ultra-tight SL (< 0.2%)
+BOX_FIXED_MAX_SL_PCT = 0.15        # skip blown-out SL (> 15%)
+FIXED_SL_NO_TRAIL_STRATEGIES = ("box_fixed_rr",)
+
+
+class BoxFixedRRStrategy(BoxTheorySweep):
+    id = "box_fixed_rr"
+    name = "Box Fixed 1:2 R:R (Daily 50/200 • Fixed SH/SL • No BE Trail • Daily Lock)"
+    short = "Box 1:2 Fixed"
+    timeframe = "Daily 50/200 Bias + 15m RH/RL Sweep -> Fixed SH/SL & 1:2 R:R TP"
+    description = (
+        "Pure 2-candle RH/RL Box Sweep gated by Daily 50/200 EMA bias (BULLISH -> Long, BEARISH -> Short, NEUTRAL -> Both). "
+        "Places a fixed structural Stop Loss 0.5% beyond Daily SH/SL with ZERO breakeven trailing and ZERO TP1 partial booking, "
+        "targets a fixed 100% 1:2 R:R Take Profit, sizes single-trade risk to <=5% of wallet (3.0% default), "
+        "and locks AutoTrade for the rest of the Box day once either TP or SL hits."
+    )
+    tp1_name = "Fixed 1:2 R:R TP (100%)"
+    tp2_name = "Fixed 1:2 R:R TP (100%)"
+    fixed_sl_no_trail = True
+
+    def _compute_fixed_rr_levels(
+        self, direction: str, entry: float, sh: float, sl: float,
+        prev_h: float, cur_h: float, prev_l: float, cur_l: float,
+    ) -> tuple[float, float] | None:
+        if entry <= 0:
+            return None
+        if direction == "SHORT":
+            stop_px = max(sh, prev_h, cur_h) * (1.0 + BOX_FIXED_SL_BUFFER)
+            if stop_px <= entry * 1.001:
+                return None
+            sl_dist = (stop_px - entry) / entry
+            if sl_dist < BOX_FIXED_MIN_SL_PCT or sl_dist > BOX_FIXED_MAX_SL_PCT:
+                return None
+            tp_px = entry * (1.0 - BOX_FIXED_RR_MULT * sl_dist)
+            if tp_px <= 0:
+                return None
+            return stop_px, tp_px
+        stop_px = min(sl, prev_l, cur_l) * (1.0 - BOX_FIXED_SL_BUFFER)
+        if stop_px >= entry * 0.999 or stop_px <= 0:
+            return None
+        sl_dist = (entry - stop_px) / entry
+        if sl_dist < BOX_FIXED_MIN_SL_PCT or sl_dist > BOX_FIXED_MAX_SL_PCT:
+            return None
+        tp_px = entry * (1.0 + BOX_FIXED_RR_MULT * sl_dist)
+        return stop_px, tp_px
+
+    def evaluate_signal(
+        self,
+        pair,
+        levels=None,
+        margin_inr=100000,
+        leverage=DEFAULT_LEVERAGE,
+        usd_inr=85.0,
+        allow_box_flip: bool = False,
+    ):
+        levels = levels or self.compute_levels(pair)
+        if not levels:
+            return None
+        df_15m = _closed_15m(pair, 200)
+        if df_15m.empty or len(df_15m) < 3:
+            return None
+
+        rh, rl = float(levels["RH"]), float(levels["RL"])
+        sh, sl = float(levels["SH"]), float(levels["SL"])
+        mid = float(levels["MID"])
+        if rh <= rl:
+            return None
+        daily_ema50 = float(levels.get("EMA50", rh))
+        daily_ema200 = float(levels.get("EMA200", rh))
+        daily_close = float(levels.get("daily_close", mid))
+        trend_bias = levels.get("trend_bias") or classify_daily_ema_bias(daily_close, daily_ema50, daily_ema200)
+        session = eng.get_current_session_info(datetime.now(IST))
+
+        recs_15m = df_15m.to_dict("records")
+        c15 = recs_15m[-1]
+        prev_c15 = recs_15m[-2]
+
+        c15_close = float(c15["close"])
+        c15_open = float(c15.get("open", c15_close))
+        c15_high = float(c15["high"])
+        c15_low = float(c15["low"])
+        prev_c15_high = float(prev_c15["high"])
+        prev_c15_low = float(prev_c15["low"])
+        prev_c15_close = float(prev_c15["close"])
+
+        candle_time = datetime.fromtimestamp(c15["timestamp"] / 1000, tz=IST).strftime("%H:%M IST")
+        bias_label = (
+            f"Daily Bearish (<50 EMA ${daily_ema50:,.2f} & <200 EMA ${daily_ema200:,.2f})" if trend_bias == "BEARISH"
+            else (
+                f"Daily Bullish (>50 EMA ${daily_ema50:,.2f} & >200 EMA ${daily_ema200:,.2f})" if trend_bias == "BULLISH"
+                else f"Daily Range (Between 50 EMA ${daily_ema50:,.2f} & 200 EMA ${daily_ema200:,.2f})"
+            )
+        )
+
+        out = {
+            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "candle_evaluated": f"Daily {trend_bias} Bias | 15m Fixed 1:2 R:R ({candle_time}) [{session['emoji']} {session['name']}]",
+            "session": session, "session_name": f"{session['emoji']} {session['name']}",
+            "is_prime_session": session["is_prime"], "is_us_open_candle": session["session_id"] == "NEW_YORK",
+            "pair": pair, "levels": levels, "candle_ts": int(c15["timestamp"]),
+            "signal": "NEUTRAL", "signal_kind": None, "trigger_zone": None,
+            "trigger_reason": f"{bias_label}: Watching RH ${rh:,.2f} & RL ${rl:,.2f} for 2-candle sweep -> Fixed SH/SL 1:2 R:R",
+            "setup": f"WAIT / WATCHING RH ${rh:,.2f} & RL ${rl:,.2f} ({bias_label} • Fixed SH/SL 1:2 R:R)",
+            "entry": c15_close, "entry2_sweep": 0.0, "stop_loss": 0.0, "tp1": 0.0, "tp2": 0.0,
+            "daily_trend_summary": bias_label, "fixed_sl_no_trail": True,
+        }
+        out.update(position_metrics(pair, c15_close, 0.0, 0.0, 0.0, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+
+        bear_ok = (
+            (trend_bias in ("BEARISH", "NEUTRAL"))
+            and (prev_c15_high >= rh) and (c15_close < rh)
+            and (c15_close < c15_open) and (c15_close < prev_c15_close)
+        )
+        bull_ok = (
+            (trend_bias in ("BULLISH", "NEUTRAL"))
+            and (prev_c15_low <= rl) and (c15_close > rl)
+            and (c15_close > c15_open) and (c15_close > prev_c15_close)
+        )
+
+        if bear_ok or bull_ok:
+            direction = "SHORT" if bear_ok else "LONG"
+            ref_px = rh if direction == "SHORT" else rl
+            entry = eng.round_asset_price(c15_close, ref_px)
+            lvls = self._compute_fixed_rr_levels(
+                direction, entry, sh, sl, prev_c15_high, c15_high, prev_c15_low, c15_low
+            )
+            if lvls is not None:
+                stop_raw, tp_raw = lvls
+                stop = eng.round_asset_price(stop_raw, ref_px)
+                tp = eng.round_asset_price(tp_raw, ref_px)
+                sl_pct = abs(stop - entry) / entry * 100.0
+                z_lbl = f"RH (${rh:,.2f})" if direction == "SHORT" else f"RL (${rl:,.2f})"
+                sl_anchor = f"SH (${sh:,.2f})" if direction == "SHORT" else f"SL (${sl:,.2f})"
+                reason = (
+                    f"{bias_label} | Swept {z_lbl} + 15m rejection | "
+                    f"100% Maker Limit @ ${entry:,.4f} | Fixed Structural SL ${stop:,.4f} ({sl_pct:.2f}% beyond {sl_anchor}, no BE trail) | "
+                    f"Fixed 1:2 R:R TP ${tp:,.4f} (100% Exit + Daily Lock)"
+                )
+                out.update({
+                    "signal": direction,
+                    "signal_kind": "BOX_FIXED_RR",
+                    "trigger_zone": "Sell Zone RH-SH" if direction == "SHORT" else "Buy Zone RL-SL",
+                    "trigger_reason": reason,
+                    "setup": f"{'SELL (Short)' if direction == 'SHORT' else 'BUY (Long)'}: {z_lbl} Sweep -> Fixed 1:2 R:R ({session['name']})",
+                    "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp, "tp2": tp,
+                    "candle_ts": int(c15["timestamp"]), "fixed_sl_no_trail": True,
+                })
+                out.update(position_metrics(pair, entry, stop, tp, tp, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+                return self._stamp(out)
+
+        return self._stamp(out)
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        if not levels:
+            return {"BUY": None, "SELL": None, "note": "Box levels unavailable."}
+        sig = self.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
+        rh, rl = float(levels["RH"]), float(levels["RL"])
+        sh, sl = float(levels["SH"]), float(levels["SL"])
+        trend_bias = levels.get("trend_bias") or classify_daily_ema_bias(
+            float(levels.get("daily_close", levels["MID"])),
+            float(levels.get("EMA50", levels["MID"])),
+            float(levels.get("EMA200", levels["MID"])),
+        )
+
+        def _make_plan(direction: str):
+            is_long = direction == "BUY"
+            entry = eng.round_asset_price(rl if is_long else rh, rl if is_long else rh)
+            lvls = self._compute_fixed_rr_levels(
+                "LONG" if is_long else "SHORT", entry, sh, sl, rh, rh, rl, rl
+            )
+            if lvls is None:
+                return None
+            stop = eng.round_asset_price(lvls[0], entry)
+            tp = eng.round_asset_price(lvls[1], entry)
+            d = {
+                "direction": direction,
+                "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp, "tp2": tp,
+                "fixed_sl_no_trail": True,
+                "setup": f"Planned Fixed 1:2 R:R {'BUY @ RL' if is_long else 'SELL @ RH'}",
+                "trigger_reason": (
+                    f"Planned ({trend_bias}): 100% Maker Limit @ {'RL' if is_long else 'RH'} ${entry:,.4f} | "
+                    f"Fixed SL ${stop:,.4f} (beyond {'SL' if is_long else 'SH'}, no BE trail) | "
+                    f"Fixed 1:2 R:R TP ${tp:,.4f} (Daily Lock on TP/SL)"
+                ),
+            }
+            d.update(position_metrics(pair, entry, stop, tp, tp, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+            return self._stamp(d)
+
+        b = _make_plan("BUY")
+        s = _make_plan("SELL")
+        if sig and sig.get("signal") == "LONG":
+            return {"BUY": self._stamp({**sig, "direction": "BUY"}), "SELL": s,
+                    "note": f"⚡ Live confirmed 15m LONG (Fixed 1:2 R:R): {sig.get('trigger_reason')}"}
+        if sig and sig.get("signal") == "SHORT":
+            return {"BUY": b, "SELL": self._stamp({**sig, "direction": "SELL"}),
+                    "note": f"⚡ Live confirmed 15m SHORT (Fixed 1:2 R:R): {sig.get('trigger_reason')}"}
+        return {
+            "BUY": b, "SELL": s,
+            "note": f"Daily Bias: {trend_bias} | Fixed Structural SH/SL (no BE trail) + 100% 1:2 R:R TP + Daily TP/SL Lock.",
+        }
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        if idx < 1:
+            return None
+        box = ctx["boxes"][candle["date_str"]]
+        rh, rl = float(box["RH"]), float(box["RL"])
+        if rh <= rl:
+            return None
+        sh, sl = float(box["SH"]), float(box["SL"])
+        bias = box["bias"]
+
+        prev = records[idx - 1]
+        c_open = float(candle.get("open", candle["close"]))
+        c_high = float(candle["high"])
+        c_low = float(candle["low"])
+        c_close = float(candle["close"])
+        p_high = float(prev["high"])
+        p_low = float(prev["low"])
+        p_close = float(prev["close"])
+
+        bear_ok = (bias in ("BEARISH", "NEUTRAL")) and (p_high >= rh) and (c_close < rh) and (c_close < c_open) and (c_close < p_close)
+        bull_ok = (bias in ("BULLISH", "NEUTRAL")) and (p_low <= rl) and (c_close > rl) and (c_close > c_open) and (c_close > p_close)
+        if not (bear_ok or bull_ok):
+            return None
+
+        direction = "SHORT" if bear_ok else "LONG"
+        lvls = self._compute_fixed_rr_levels(direction, c_close, sh, sl, p_high, c_high, p_low, c_low)
+        if lvls is None:
+            return None
+        stop_px, tp_px = lvls
+        tag = (
+            "Daily <50/200 EMA" if bias == "BEARISH"
+            else ("Daily >50/200 EMA" if bias == "BULLISH" else "Daily Range (Between 50/200 EMA)")
+        )
+        z_lbl = "Swept RH" if direction == "SHORT" else "Swept RL"
+        return {
+            "direction": direction,
+            "entry": c_close,
+            "entry2_sweep": 0.0,
+            "stop": stop_px,
+            "tp1": tp_px,
+            "tp2": tp_px,
+            "tp1_label": "Fixed 1:2 R:R TP (100%)",
+            "tp2_label": "Fixed 1:2 R:R TP (100%)",
+            "reason": f"{tag} + {z_lbl} (Fixed SH/SL • 1:2 R:R • No BE Trail)",
+            "strategy_tag": "Box Fixed 1:2 R:R",
+            "fixed_sl_no_trail": True,
+        }
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
-    ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA] (Recommended)"),
+    ("box_fixed_rr", "Box Fixed 1:2 R:R (Daily 50/200 • Fixed SH/SL • No BE Trail • Daily TP/SL Lock) (Recommended)"),
+    ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA]"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),
     ("box_theory", "Box Theory Sweep Only (v27)"),
@@ -3260,6 +3520,8 @@ def autotrade_mode_label(mode: str | None) -> str:
 def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
     """Ordered component strategies for live scanning under a given AutoTrade/Backtest mode."""
     m = resolve_autotrade_mode(mode)
+    if m == "box_fixed_rr":
+        return ["box_fixed_rr"]
     if m == "box_theory":
         return ["box_theory"]
     if m == "ema50_200":
@@ -3279,6 +3541,7 @@ def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
 # ----------------------------------------------------------------------------------------------
 STRATEGY_REGISTRY: dict[str, Strategy] = {
     BoxTheorySweep.id: BoxTheorySweep(),
+    BoxFixedRRStrategy.id: BoxFixedRRStrategy(),
     AtrReversal.id: AtrReversal(),
     Ema9RetestStrategy.id: Ema9RetestStrategy(),
     Ema50200PullbackStrategy.id: Ema50200PullbackStrategy(allow_bear=True, allow_bull=True),
@@ -3313,6 +3576,7 @@ def get_strategy(strategy_id: str | None) -> Strategy:
 
 def list_strategies() -> list[Strategy]:
     return [
+        STRATEGY_REGISTRY[BoxFixedRRStrategy.id],
         STRATEGY_REGISTRY[BoxTheorySweep.id],
         STRATEGY_REGISTRY[Ema50200PullbackStrategy.id],
         STRATEGY_REGISTRY[Ema9Vwap15mStrategy.id],
