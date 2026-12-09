@@ -250,6 +250,7 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                         coindcx_engine.rebalance_staging_paper_wallet_if_due()
                     else:
                         coindcx_engine.migrate_main_row2_1coin_5x_if_needed()
+                        coindcx_engine.migrate_main_box_fixed_rr_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -730,7 +731,7 @@ if is_chart_link and st.session_state.get("_url_applied") != _url_sig:
     st.session_state.active_nav_section = "📈 Chart & Levels"
     _p_ch = st.session_state.selected_pair
     _url_sid_ch = _qp.get("strategy", strategy_registry.DEFAULT_STRATEGY_ID)
-    if _url_sid_ch in ("box_theory", "ema50_200", "ema9_vwap_15m"):
+    if _url_sid_ch in ("box_fixed_rr", "box_theory", "ema50_200", "ema9_vwap_15m"):
         st.session_state[f"chart_strategy_{_p_ch}"] = _url_sid_ch
     _url_dir_ch = str(_qp.get("direction", "")).upper()
     if _url_dir_ch in ("LONG", "BUY"):
@@ -788,7 +789,7 @@ def _switch_pair_and_nav(
         st.session_state["_user_manual_pair_selected"] = True
     if strategy_name:
         st.session_state["exec_strategy_mode"] = f"{strategy_name} Only"
-    if chart_strategy_id in ("box_theory", "ema50_200", "ema9_vwap_15m"):
+    if chart_strategy_id in ("box_fixed_rr", "box_theory", "ema50_200", "ema9_vwap_15m"):
         st.session_state[f"chart_strategy_{target_pair}"] = chart_strategy_id
     if isinstance(prefill_ticket, dict) and prefill_ticket.get("entry"):
         _pf_sid = str(prefill_ticket.get("strategy_id") or strategy_registry.DEFAULT_STRATEGY_ID)
@@ -911,8 +912,8 @@ else:
     st.sidebar.html(
         ui_icons.banner_3d_html(
             "bull",
-            "MAIN LIVE — Row #2 (1-Coin • Full Wallet @ 5x)",
-            "main branch • Production CoinDCX Live Trading + 5% Daily SL Lock → Live_Trades / Closed_Trades.",
+            "MAIN LIVE — Box Fixed 1:2 R:R (1-Coin @ 5x)",
+            "main branch • Daily 50/200 Box Sweep • Fixed SH/SL (No BE Trail) • 3%/<=5% Risk • Daily TP/SL Lock.",
             tone="success",
             is_light=_sb_is_light,
             compact=True,
@@ -935,10 +936,14 @@ if _is_staging_env:
     coindcx_engine.rebalance_staging_paper_wallet_if_due()
 elif not _is_experiment_env:
     _main_migrated, _ = coindcx_engine.migrate_main_row2_1coin_5x_if_needed(wallet_data)
-    if _main_migrated:
-        st.session_state.pop("sidebar_single_trade_margin_input", None)
-        st.session_state.pop("sidebar_leverage_slider", None)
+    _box_fx_migrated, _ = coindcx_engine.migrate_main_box_fixed_rr_if_needed()
+    if _main_migrated or _box_fx_migrated:
+        if _main_migrated:
+            st.session_state.pop("sidebar_single_trade_margin_input", None)
+            st.session_state.pop("sidebar_leverage_slider", None)
         st.session_state.pop("sidebar_autotrade_strategy_mode", None)
+        st.session_state.pop("monitor_strategies", None)
+        st.session_state.pop("bt_multi_strat_mode", None)
 _auto_cfg = coindcx_engine.get_autotrade_config()
 
 # Auto-mirror Main's exact Funds, Margin-per-Trade, Leverage & Strategy Mode ONCE on fresh Experiment boot
@@ -1265,7 +1270,7 @@ selected_autotrade_mode = _sb_strategy_slot.selectbox(
     format_func=lambda k: _auto_mode_labels.get(k, k),
     key="sidebar_autotrade_strategy_mode",
     on_change=_on_sidebar_autotrade_strategy_change,
-    help="Select what 24/7 AutoTrade & the default Scanner run: Regime-Adaptive (Box Sweep in all markets + Auto Bull/Bear 15m 50/200 EMA in Strong Trends, paused in Chop), Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
+    help="Select what 24/7 AutoTrade & the default Scanner run: Box Fixed 1:2 R:R (Strategy #1 — Daily 50/200 Box Sweep + Fixed SH/SL + No BE Trail + Daily TP/SL Lock), Regime-Adaptive Combo, Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
 )
 _sess_cfg = coindcx_engine.get_daily_session_settings(_auto_cfg)
 with _sb_strategy_slot.expander(
@@ -1305,13 +1310,47 @@ with _sb_strategy_slot.expander("Strategy Filters (opt-in)", icon=":material/tun
         get_cached_signals_scan.clear()
         st.toast("Strategy filters saved for the AutoTrade daemon.")
 
+_box_risk_opts = [3.0, 5.0, 2.0]
+_box_risk_labels = {
+    3.0: "3.0% of Wallet (Recommended — Best 2-Yr Compounding)",
+    5.0: "5.0% of Wallet (Max Risk Cap)",
+    2.0: "2.0% of Wallet (Lower Drawdown)",
+}
+_saved_box_risk = float(_auto_cfg.get("box_fixed_risk_pct", coindcx_engine.DEFAULT_BOX_FIXED_RISK_PCT) or coindcx_engine.DEFAULT_BOX_FIXED_RISK_PCT)
+if _saved_box_risk not in _box_risk_opts:
+    _saved_box_risk = 3.0
+if st.session_state.get("sidebar_box_fixed_risk_pct") not in _box_risk_opts:
+    st.session_state["sidebar_box_fixed_risk_pct"] = _saved_box_risk
+
+def _on_sidebar_box_risk_change():
+    new_r = float(st.session_state.get("sidebar_box_fixed_risk_pct", 3.0) or 3.0)
+    coindcx_engine.save_autotrade_config({"box_fixed_risk_pct": new_r})
+
+if selected_autotrade_mode == "box_fixed_rr":
+    selected_box_risk_pct = _sb_strategy_slot.selectbox(
+        "Risk per Trade (Max SL Loss)",
+        options=_box_risk_opts,
+        format_func=lambda v: _box_risk_labels.get(v, f"{v:.1f}%"),
+        key="sidebar_box_fixed_risk_pct",
+        on_change=_on_sidebar_box_risk_change,
+        help="Sizes each Box Fixed 1:2 R:R trade so a full Structural SH/SL stop-out + fees loses at most this % of wallet (hard-capped <=5%).",
+    )
+else:
+    selected_box_risk_pct = _saved_box_risk
 _live_regime_info = get_cached_market_regime()
 _active_mode_strats = strategy_registry.autotrade_mode_strategy_ids(selected_autotrade_mode)
 _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
+_fx_mode_extra = (
+    f'<div style="margin-top:4px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Guard:</b> '
+    f'<code>{selected_box_risk_pct:.1f}% risk/trade</code> • <code>1:2 R:R Fixed SH/SL</code> • <code>Daily TP/SL Lock</code></div>'
+    if selected_autotrade_mode == "box_fixed_rr"
+    else ""
+)
 _sb_strategy_slot.html(
     f'<div style="font-size:0.78rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
     f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">Mode:</b> <code>{_auto_mode_labels.get(selected_autotrade_mode, selected_autotrade_mode)}</code></div>'
+    f'{_fx_mode_extra}'
     f'<div style="margin-top:4px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
     f'(<code>14d {_live_regime_info.get("median_14d_pct", 0.0):+.1f}%</code> • <code>2d {_live_regime_info.get("median_2d_pct", 0.0):+.1f}%</code>)</div>'
     f'</div>'
@@ -1374,16 +1413,29 @@ if st.session_state.get("_sb_autotrade_unlocked_msg"):
 
 _dl_blocked_sb, _dl_msg_sb, _dl_info_sb = coindcx_engine.check_live_daily_loss_stop(wallet_data)
 if _dl_blocked_sb:
-    st.sidebar.html(
-        ui_icons.banner_3d_html(
-            "shield",
-            "AutoTrade Locked (5% Stop)",
-            f"₹{float(_dl_info_sb.get('day_start_inr', 0.0)):,.0f} → ₹{float(_dl_info_sb.get('current_inr', 0.0)):,.0f}",
-            tone="danger",
-            is_light=_sb_is_light,
-            compact=True,
+    if _dl_info_sb.get("daily_session_locked"):
+        _is_tp_lk_sb = (_dl_info_sb.get("lock_type") == "TP")
+        st.sidebar.html(
+            ui_icons.banner_3d_html(
+                "bull" if _is_tp_lk_sb else "shield",
+                "Daily Target Hit (Done for Day)" if _is_tp_lk_sb else "Daily SL Lock (Done for Day)",
+                f"{_dl_info_sb.get('lock_reason', 'Trade resolved')} • Resets 05:30 IST",
+                tone="success" if _is_tp_lk_sb else "danger",
+                is_light=_sb_is_light,
+                compact=True,
+            )
         )
-    )
+    else:
+        st.sidebar.html(
+            ui_icons.banner_3d_html(
+                "shield",
+                "AutoTrade Locked (5% Stop)",
+                f"₹{float(_dl_info_sb.get('day_start_inr', 0.0)):,.0f} → ₹{float(_dl_info_sb.get('current_inr', 0.0)):,.0f}",
+                tone="danger",
+                is_light=_sb_is_light,
+                compact=True,
+            )
+        )
 if st.sidebar.button(
     "Unlock AutoTrade", icon=":material/lock_open:", key="btn_sidebar_unlock_autotrade",
     type="primary" if _dl_blocked_sb else "secondary", use_container_width=True,
@@ -3125,15 +3177,17 @@ elif active_section == "🎯 Execute":
                     strategy_registry.setup_tag(_s.id, "SIGNAL"),
                     _s
                 ))
-            if exec_strategy_mode in (_all_label, _combo_bear_lbl, _combo_both_lbl) and _s.id not in ("box_theory", "ema50_200", "ema9_vwap_15m"):
+            if exec_strategy_mode in (_all_label, _combo_bear_lbl, _combo_both_lbl) and _s.id not in ("box_fixed_rr", "box_theory", "ema50_200", "ema9_vwap_15m"):
                 continue
-            if exec_strategy_mode in (_combo_bear_lbl, _combo_both_lbl) and _s.id == "ema9_vwap_15m":
+            if exec_strategy_mode in (_combo_bear_lbl, _combo_both_lbl) and _s.id in ("box_fixed_rr", "ema9_vwap_15m"):
                 continue
             _plan = get_cached_strategy_plan(_s.id, selected_pair, float(cur_price), trade_margin_inr, trade_leverage, trade_usd_inr)
             _multi_plan_mode = exec_strategy_mode in (_all_label, _combo_bear_lbl, _combo_both_lbl)
             _plan_sfx = (
-                " [Box]" if _s.id == "box_theory"
-                else (" [50/200 EMA]" if _s.id == "ema50_200" else " [21 EMA+VWAP Manual]")
+                " [Box 1:3 Fixed]" if _s.id == "box_fixed_rr"
+                else (" [Box]" if _s.id == "box_theory"
+                      else (" [50/200 EMA]" if _s.id == "ema50_200"
+                            else (" [EMA Cross Trend]" if _s.id == "ema_cross_trend" else " [21 EMA+VWAP Manual]")))
             ) if _multi_plan_mode else ""
             for _d in ("BUY", "SELL"):
                 _st = _plan.get(_d)
@@ -3172,6 +3226,7 @@ elif active_section == "🎯 Execute":
             custom_e1_tracker_key = f"last_custom_entry_{selected_pair}_{setup_tag}"
 
             _sig_sid = str(active_trade.get("strategy_id") or active_strategy.id)
+            _is_fixed_rr_exec = (_sig_sid == "box_fixed_rr") or bool(active_trade.get("fixed_sl_no_trail"))
             _is_box_strat = (_sig_sid == "box_theory")
             _is_box_flip_trade = bool(active_trade.get("is_box_flip"))
             _eff_box_lvls = (
@@ -3181,18 +3236,27 @@ elif active_section == "🎯 Execute":
             )
             _strat_has_e2 = False  # Entry 2 removed: 100% Single-Slot Maker Limit sizing across all strategies
             _raw_e2_default = 0.0
-            _init_norm = coindcx_engine.normalize_two_entry_runner_levels(
-                pair=selected_pair,
-                direction=trade_dir,
-                entry1_px=float(active_trade["entry"]),
-                entry2_px=None,
-                tp1_px=None if (_is_box_strat and not _is_box_flip_trade) else float(active_trade["tp1"]),
-                tp2_px=float(active_trade["tp2"]),
-                sl_px=float(active_trade["stop_loss"]),
-                live_px=float(active_trade["entry"]),
-                levels=_eff_box_lvls if _is_box_strat else None,
-            )
-            _init_norm["entry2_sweep"] = 0.0
+            if _is_fixed_rr_exec:
+                _init_norm = {
+                    "entry": coindcx_engine.format_order_price(selected_pair, float(active_trade["entry"])),
+                    "entry2_sweep": 0.0,
+                    "stop_loss": coindcx_engine.format_order_price(selected_pair, float(active_trade["stop_loss"])),
+                    "tp1": coindcx_engine.format_order_price(selected_pair, float(active_trade["tp1"])),
+                    "tp2": coindcx_engine.format_order_price(selected_pair, float(active_trade.get("tp2") or active_trade["tp1"])),
+                }
+            else:
+                _init_norm = coindcx_engine.normalize_two_entry_runner_levels(
+                    pair=selected_pair,
+                    direction=trade_dir,
+                    entry1_px=float(active_trade["entry"]),
+                    entry2_px=None,
+                    tp1_px=None if (_is_box_strat and not _is_box_flip_trade) else float(active_trade["tp1"]),
+                    tp2_px=float(active_trade["tp2"]),
+                    sl_px=float(active_trade["stop_loss"]),
+                    live_px=float(active_trade["entry"]),
+                    levels=_eff_box_lvls if _is_box_strat else None,
+                )
+                _init_norm["entry2_sweep"] = 0.0
 
             if (
                 st.session_state.get(choice_tracker_key) != setup_tag
@@ -4355,13 +4419,14 @@ elif active_section == "📈 Chart & Levels":
         )
 
         _ch_strat_opts = {
+            "box_fixed_rr": "Box Fixed 1:2 R:R (Main AutoTrade)",
             "box_theory": "Box Theory Sweep (+ Shifted Flip)",
             "ema50_200": "15m 50/200 EMA Pullback",
             "ema9_vwap_15m": "15m 21 EMA + VWAP (Manual)",
         }
         _ch_strat_key = f"chart_strategy_{selected_pair}"
         if st.session_state.get(_ch_strat_key) not in _ch_strat_opts:
-            st.session_state[_ch_strat_key] = "box_theory"
+            st.session_state[_ch_strat_key] = "box_fixed_rr" if selected_autotrade_mode == "box_fixed_rr" else "box_theory"
 
         pair_col, cs_col, tf_col, overlay_col, slider_col, live_col, reload_col = st.columns([1.15, 1.6, 0.78, 1.25, 0.85, 0.85, 0.82], vertical_alignment="center")
         with pair_col:
@@ -4832,21 +4897,31 @@ elif active_section == "📈 Chart & Levels":
                 _cq_plan = dict(b_setup if _cq_is_buy else s_setup)
                 _cq_use_mkt = "Market" in _cq_fill_mode
                 _cq_entry_raw = float(live_price) if (_cq_use_mkt and live_price > 0) else float(_cq_plan["entry"])
-                _cq_norm = coindcx_engine.normalize_two_entry_runner_levels(
-                    pair=selected_pair,
-                    direction=_cq_dir,
-                    entry1_px=_cq_entry_raw,
-                    entry2_px=None,
-                    tp1_px=float(_cq_plan["tp1"]),
-                    tp2_px=float(_cq_plan["tp2"]),
-                    sl_px=float(_cq_plan["stop_loss"]),
-                    live_px=float(live_price) if live_price > 0 else _cq_entry_raw,
-                    levels=levels if chart_strat_id == "box_theory" else None,
-                )
-                _cq_e1 = float(_cq_norm["entry"])
-                _cq_tp1 = float(_cq_norm["tp1"])
-                _cq_tp2 = float(_cq_norm["tp2"])
-                _cq_sl = float(_cq_norm["stop_loss"])
+                if chart_strat_id == "box_fixed_rr":
+                    _cq_e1 = coindcx_engine.format_order_price(selected_pair, _cq_entry_raw)
+                    _cq_sl = coindcx_engine.format_order_price(selected_pair, float(_cq_plan["stop_loss"]))
+                    _cq_sl_d = abs(_cq_e1 - _cq_sl)
+                    _cq_tp2 = coindcx_engine.format_order_price(
+                        selected_pair,
+                        (_cq_e1 + 2.0 * _cq_sl_d) if _cq_is_buy else max(1e-8, _cq_e1 - 2.0 * _cq_sl_d),
+                    )
+                    _cq_tp1 = _cq_tp2
+                else:
+                    _cq_norm = coindcx_engine.normalize_two_entry_runner_levels(
+                        pair=selected_pair,
+                        direction=_cq_dir,
+                        entry1_px=_cq_entry_raw,
+                        entry2_px=None,
+                        tp1_px=float(_cq_plan["tp1"]),
+                        tp2_px=float(_cq_plan["tp2"]),
+                        sl_px=float(_cq_plan["stop_loss"]),
+                        live_px=float(live_price) if live_price > 0 else _cq_entry_raw,
+                        levels=levels if chart_strat_id == "box_theory" else None,
+                    )
+                    _cq_e1 = float(_cq_norm["entry"])
+                    _cq_tp1 = float(_cq_norm["tp1"])
+                    _cq_tp2 = float(_cq_norm["tp2"])
+                    _cq_sl = float(_cq_norm["stop_loss"])
                 _cq_qty = format_order_quantity(selected_pair, ((float(_cq_margin) * int(_cq_lev)) / float(usd_inr)) / _cq_e1) if _cq_e1 > 0 else 0.0
                 _cq_roe1 = round((abs(_cq_tp1 - _cq_e1) / _cq_e1) * int(_cq_lev) * 100.0, 1) if _cq_e1 > 0 else 0.0
                 _cq_roe2 = round((abs(_cq_tp2 - _cq_e1) / _cq_e1) * int(_cq_lev) * 100.0, 1) if _cq_e1 > 0 else 0.0
@@ -5150,7 +5225,7 @@ elif active_section == "🧪 Backtest":
 
     if st.button("Run Main-Parity Portfolio Backtest (All 12 High-Vol Movers)", icon=":material/emoji_events:", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
         days_p = int(bt_dur_label.split()[0])
-        with st.spinner(f"Simulating {_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)} across 12 High-Vol pairs ({bt_dur_label} @ {bt_lev}x, {bt_sl_threshold_pct:.1f}% SL stop)..."):
+        with st.spinner(f"Simulating {_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)} across 12 High-Vol pairs ({bt_dur_label} @ {bt_lev}x, {selected_box_risk_pct:.1f}% risk)..."):
             port_res = coindcx_engine.run_portfolio_single_slot_backtest(
                 pairs=list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE),
                 duration_days=days_p,
@@ -5165,6 +5240,7 @@ elif active_section == "🧪 Backtest":
                 strategy_tuning=bt_strategy_tuning,
                 session_target_pct=float(bt_session_target) if bt_session_on else 0.0,
                 session_risk_frac=float(bt_session_risk) if bt_session_on else 0.0,
+                box_fixed_risk_pct=float(selected_box_risk_pct),
             )
             st.session_state["bt_portfolio_1slot"] = port_res
 
@@ -5193,28 +5269,44 @@ elif active_section == "🧪 Backtest":
         pk4.metric("Win Rate", f"{_tot_wr}%", f"{_tot_w}W / {_tot_l}L")
         pk5.metric("Profit Factor", f"{_tot_pf}", f"Margin ROI {_tot_roi:+.1f}%")
 
-        # Main-Parity Guard Audit Strip (SL Threshold Locks, Slot Cap, EMA Cap, Free-Margin & 4h Lock)
+        # Main-Parity Guard Audit Strip (SL/TP Daily Locks, Risk Cap, Slot Cap, EMA Cap, Free-Margin & 4h Lock)
         if _ga:
             _lk_days = int(_ga.get("days_locked_by_sl_threshold", 0) or 0)
+            _tp_days = int(_ga.get("days_locked_by_tp_target", 0) or 0)
             _blk_sl = int(_ga.get("blocked_by_sl_threshold", 0) or 0)
+            _blk_tp = int(_ga.get("blocked_by_tp_target", 0) or 0)
             _blk_slot = int(_ga.get("blocked_by_slot_cap", 0) or 0)
             _blk_ema = int(_ga.get("blocked_by_ema_cap", 0) or 0)
             _blk_fm = int(_ga.get("blocked_by_free_margin", 0) or 0)
             _blk_z4 = int(_ga.get("blocked_by_4h_zone_lock", 0) or 0)
             _lk_dates_s = ", ".join((_ga.get("locked_dates") or [])[:8])
-            st.html(
-                ui_icons.banner_3d_html(
-                    "shield",
-                    f"Main-Parity Guards Audit ({_ga.get('daily_loss_stop_pct', 5.0):.1f}% SL Threshold)",
-                    f"{_lk_days} day(s) hit Daily Loss Stop ({_blk_sl} trades blocked{f': {_lk_dates_s}' if _lk_dates_s else ''}) • "
-                    f"Slot Cap Blocked: {_blk_slot} • Max 2 EMA Cap Blocked: {_blk_ema} • "
-                    f"&lt;90% Free-Margin Blocked: {_blk_fm}"
-                    + (f" • 4h Zone Lock Blocked: {_blk_z4}" if _blk_z4 else ""),
-                    tone="info",
-                    is_light=is_light_theme,
-                    compact=True,
+            if str(port_out.get("strategy_id") or "") == "box_fixed_rr":
+                st.html(
+                    ui_icons.banner_3d_html(
+                        "shield",
+                        f"Box Fixed 1:2 R:R Guards Audit ({float(_ga.get('box_fixed_risk_pct', 3.0)):.1f}% Risk Cap • Daily TP/SL Lock)",
+                        f"TP-Locked Days: {_tp_days} ({_blk_tp} signals skipped) • "
+                        f"SL-Locked Days: {_lk_days} ({_blk_sl} signals skipped) • "
+                        f"1-Slot Blocked: {_blk_slot} • Min-Notional Risk Floor Skipped: {int(_ga.get('blocked_by_risk_floor', 0) or 0)}",
+                        tone="info",
+                        is_light=is_light_theme,
+                        compact=True,
+                    )
                 )
-            )
+            else:
+                st.html(
+                    ui_icons.banner_3d_html(
+                        "shield",
+                        f"Main-Parity Guards Audit ({_ga.get('daily_loss_stop_pct', 5.0):.1f}% SL Threshold)",
+                        f"{_lk_days} day(s) hit Daily Loss Stop ({_blk_sl} trades blocked{f': {_lk_dates_s}' if _lk_dates_s else ''}) • "
+                        f"Slot Cap Blocked: {_blk_slot} • Max 2 EMA Cap Blocked: {_blk_ema} • "
+                        f"&lt;90% Free-Margin Blocked: {_blk_fm}"
+                        + (f" • 4h Zone Lock Blocked: {_blk_z4}" if _blk_z4 else ""),
+                        tone="info",
+                        is_light=is_light_theme,
+                        compact=True,
+                    )
+                )
 
         _eq_curve = port_out.get("equity_curve") or []
         if len(_eq_curve) >= 2:

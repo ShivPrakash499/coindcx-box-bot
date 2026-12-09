@@ -3178,6 +3178,273 @@ def test_27_futures_conversion_rate_and_400_proxy_error_handling():
     print("  -> PASS: Official Futures USDT/INR rate (106.0), 3% fee buffer, non-masked HTTP 400 & zero 30s proxy lockout verified!")
 
 
+def test_28_main_box_fixed_rr_strategy1_live_and_backtest():
+    """
+    Verifies Strategy #1 ('Box Fixed 1:2 R:R') on `main`:
+      1. Registry & AutoTrade routing (`box_fixed_rr` exclusive mode; `DEFAULT_AUTOTRADE_MODE` invariant intact).
+      2. Pure 2-candle RH/RL sweep gated by Daily 50/200 EMA bias + Fixed Structural SH/SL + Exact 1:2 R:R TP.
+      3. Fee-aware single-trade risk sizing (`3.0%` default, hard-capped `<= 5.0%`, CoinDCX `₹2,448` floor).
+      4. Live execution & sync: exact 1:2 R:R preserved after Maker nudge, zero 50% TP1 limit order, bracket TP2+SL set once.
+      5. ZERO breakeven trail, ZERO TP1 partial book, ZERO 6h time-stop (`_auto_protect_live_position_tp1_sl` & daemon loop).
+      6. Daily TP Lock & Daily SL Lock (blocks same-day second trade until 05:30 AM IST / Sidebar Unlock).
+      7. One-time Main migration (`migrate_main_box_fixed_rr_if_needed`) preserves `enabled` & open live trade locks!
+    """
+    print("\n[28/28] Testing Strategy #1 Box Fixed 1:2 R:R (Main Live Execution, Zero BE Trail, Daily TP/SL Lock & Migration)...")
+    import tempfile
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as strat
+    import signal_monitor as sm
+
+    # 1. Registry & Routing
+    assert "box_fixed_rr" in strat.STRATEGY_REGISTRY
+    assert any(s.id == "box_fixed_rr" for s in strat.list_strategies())
+    assert strat.autotrade_mode_strategy_ids("box_fixed_rr") == ["box_fixed_rr"]
+    assert sm._autotrade_signal_eligible("box_fixed_rr", "LONG", "box_fixed_rr") is True
+    assert sm._autotrade_signal_eligible("box_fixed_rr", "SHORT", "box_fixed_rr") is True
+    assert sm._autotrade_signal_eligible("box_theory", "SHORT", "box_fixed_rr") is False
+    assert sm._autotrade_signal_eligible("ema50_200", "SHORT", "box_fixed_rr") is False
+    assert strat.resolve_autotrade_mode(None) == "box_plus_ema50_200_regime"
+
+    # 2. Pure 2-Candle RH/RL Sweep + Daily 50/200 Bias + Exact Fixed SH/SL & 1:2 R:R TP
+    s_fx = strat.get_strategy("box_fixed_rr")
+    assert getattr(s_fx, "fixed_sl_no_trail", False) is True
+    base_ts = 1760000000000
+    df_short_15m = pd.DataFrame([
+        {"timestamp": base_ts - 1800000, "open": 99.0, "high": 99.8, "low": 98.5, "close": 99.2, "volume": 100.0},
+        {"timestamp": base_ts - 900000,  "open": 99.2, "high": 100.8, "low": 99.0, "close": 99.9, "volume": 120.0},  # swept RH=100
+        {"timestamp": base_ts,           "open": 99.9, "high": 100.1, "low": 99.1, "close": 99.4, "volume": 150.0},  # RED & < prev close & < RH
+    ])
+    lv_bear = {"RH": 100.0, "RL": 92.0, "MID": 96.0, "SH": 102.0, "SL": 90.0, "EMA50": 104.0, "EMA200": 108.0, "daily_close": 98.0, "trend_bias": "BEARISH"}
+    lv_bull = {**lv_bear, "EMA50": 90.0, "EMA200": 85.0, "trend_bias": "BULLISH"}
+
+    with patch.object(strat, "_closed_15m", return_value=df_short_15m):
+        sig_short = s_fx.evaluate_signal("B-SOL_USDT", levels=lv_bear, margin_inr=10000.0, leverage=5, usd_inr=106.0)
+        assert sig_short and sig_short["signal"] == "SHORT"
+        assert sig_short["fixed_sl_no_trail"] is True
+        exp_sl = eng.round_asset_price(102.0 * 1.005, 100.0)
+        exp_tp = eng.round_asset_price(99.4 * (1.0 - 2.0 * ((exp_sl - 99.4) / 99.4)), 100.0)
+        assert abs(sig_short["stop_loss"] - exp_sl) < 0.02, (sig_short["stop_loss"], exp_sl)
+        assert abs(sig_short["tp1"] - exp_tp) < 0.05 and sig_short["tp1"] == sig_short["tp2"], (sig_short["tp1"], sig_short["tp2"], exp_tp)
+        # Counter-trend SHORT MUST be blocked in Daily BULLISH bias
+        sig_blocked = s_fx.evaluate_signal("B-SOL_USDT", levels=lv_bull, margin_inr=10000.0, leverage=5, usd_inr=106.0)
+        assert sig_blocked["signal"] == "NEUTRAL", f"Expected NEUTRAL in BULLISH bias for RH sweep, got {sig_blocked['signal']}"
+
+    # 3. Fee-aware single-trade risk sizing (`3.0%` default, hard-capped `<= 5.0%`)
+    m3, note3 = eng.compute_fixed_rr_risk_margin_inr(entry_px=100.0, sl_px=103.0, leverage=5, wallet_inr=30000.0, risk_pct=3.0, max_margin_inr=29100.0)
+    rt_fee = (0.0002 + 0.0005) * 1.18
+    implied_loss3 = (m3 * 5.0) * (0.03 + rt_fee)
+    assert m3 > 0 and abs(implied_loss3 - 900.0) < 5.0, (m3, implied_loss3, note3)
+    # Passing risk_pct=15.0 MUST still hard-cap at 5.0% (₹1,500)
+    m_cap, _ = eng.compute_fixed_rr_risk_margin_inr(entry_px=100.0, sl_px=103.0, leverage=5, wallet_inr=30000.0, risk_pct=15.0, max_margin_inr=29100.0)
+    implied_loss_cap = (m_cap * 5.0) * (0.03 + rt_fee)
+    assert implied_loss_cap <= 1505.0, f"Risk MUST be hard-capped <= 5% (₹1,500), got ₹{implied_loss_cap:.2f}"
+    # Tiny wallet / huge SL that fails ₹2,448 min notional MUST return 0.0 (never bump above risk cap!)
+    m_skip, _ = eng.compute_fixed_rr_risk_margin_inr(entry_px=100.0, sl_px=114.0, leverage=5, wallet_inr=5000.0, risk_pct=2.0)
+    assert m_skip == 0.0, f"Expected skip when notional < ₹2,448, got {m_skip}"
+
+    # 4-7. Live Execution, Zero BE Trail, Daily TP/SL Lock & One-Time Migration (isolated temp config file!)
+    with tempfile.TemporaryDirectory() as tmpd:
+        tmp_cfg = os.path.join(tmpd, "autotrade_config.json")
+        orig_cfg_file = eng.AUTOTRADE_CONFIG_FILE
+        orig_cache = dict(eng._AUTOTRADE_CFG_MEM_CACHE)
+        try:
+            eng.AUTOTRADE_CONFIG_FILE = tmp_cfg
+            eng._AUTOTRADE_CFG_MEM_CACHE["mtime"] = 0.0
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+
+            # 7a. One-time Main migration preserves `enabled=True` & existing open live lock!
+            eng.save_autotrade_config({
+                "enabled": True,
+                "autotrade_strategy_mode": "box_plus_ema50_200_regime",
+                "main_row2_1coin_5x_migrated": True,
+                "main_box_fixed_rr_v1_migrated": False,
+                "active_trade_lock": {
+                    "pair": "B-ETH_USDT", "direction": "LONG", "entry": 2000.0,
+                    "stop_loss": 1950.0, "tp1": 2050.0, "tp2": 2100.0,
+                    "is_live_exchange": True, "opened_ts": time.time(),
+                },
+            }, sync_sheet=False)
+            with patch.object(eng, "is_staging_environment", return_value=False), \
+                 patch.object(eng, "is_experiment_environment", return_value=False):
+                mig_ok, mig_cfg = eng.migrate_main_box_fixed_rr_if_needed()
+                assert mig_ok is True
+                assert mig_cfg["autotrade_strategy_mode"] == "box_fixed_rr"
+                assert float(mig_cfg["box_fixed_risk_pct"]) == 3.0
+                assert mig_cfg["enabled"] is True, "Migration MUST preserve user's AutoTrade enabled=True!"
+                assert mig_cfg["active_trade_lock"] and mig_cfg["active_trade_lock"]["pair"] == "B-ETH_USDT", "Migration MUST NEVER clear open live trade locks!"
+                # Idempotent second call
+                mig_ok2, _ = eng.migrate_main_box_fixed_rr_if_needed()
+                assert mig_ok2 is False
+
+            # Staging & Experiment MUST NOT run Main migration
+            eng.save_autotrade_config({"main_box_fixed_rr_v1_migrated": False, "autotrade_strategy_mode": "box_plus_ema50_200_regime"}, sync_sheet=False)
+            with patch.object(eng, "is_staging_environment", return_value=True), \
+                 patch.object(eng, "is_experiment_environment", return_value=False):
+                mig_stg, _ = eng.migrate_main_box_fixed_rr_if_needed()
+                assert mig_stg is False
+
+            # Setup clean Main Box Fixed 1:2 R:R state for Live Exec + Zero Trail + Daily Lock checks
+            eng.save_autotrade_config({
+                "enabled": True,
+                "autotrade_strategy_mode": "box_fixed_rr",
+                "box_fixed_risk_pct": 3.0,
+                "leverage": 5,
+                "wallet_balance_inr": 30000.0,
+                "single_trade_margin_inr": 30000.0,
+                "active_trade_lock": None,
+                "active_trade_locks": {},
+                "daily_loss_stop_hit": "",
+                "daily_session_locked_day": "",
+                "daily_session_locked_reason": "",
+                "main_box_fixed_rr_v1_migrated": True,
+            }, sync_sheet=False)
+
+            w_mock = {"is_live_api": True, "total_inr": 30000.0, "available_inr": 30000.0}
+            placed_orders = []
+            tpsl_calls = []
+
+            def _fake_place(**kw):
+                placed_orders.append(dict(kw))
+                return True, "OK", {"order_id": f"ord_{len(placed_orders)}"}
+
+            def _fake_tpsl(pid, tp_price=None, sl_price=None, pair=None):
+                tpsl_calls.append({"pid": pid, "tp": tp_price, "sl": sl_price, "pair": pair})
+                return True, "OK"
+
+            sig_exec = {
+                "strategy_id": "box_fixed_rr",
+                "signal": "SHORT",
+                "entry": 100.0,
+                "stop_loss": 103.0,
+                "tp1": 94.0,
+                "tp2": 94.0,
+                "fixed_sl_no_trail": True,
+                "levels": lv_bear,
+            }
+            live_pos_filled = [{
+                "id": "pos_fx_1", "pair": "B-SOL_USDT", "direction": "SHORT",
+                "entry_price": 100.0, "mark_price": 100.0, "quantity": 10.0,
+                "leverage": 5, "stop_loss": None, "take_profit": None, "locked_margin_inr": 5800.0,
+            }]
+
+            with patch.object(eng, "is_staging_environment", return_value=False), \
+                 patch.object(eng, "is_experiment_environment", return_value=False), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_mock), \
+                 patch.object(eng, "_get_coindcx_credentials", return_value=("k", "s")), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", side_effect=[[], [], live_pos_filled]), \
+                 patch.object(eng, "get_open_entry_limit_orders", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+                 patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.95, "ask": 100.05}), \
+                 patch.object(eng, "place_coindcx_futures_order", side_effect=_fake_place), \
+                 patch.object(eng, "update_coindcx_position_tpsl", side_effect=_fake_tpsl):
+                ok_e, msg_e, det_e = eng.execute_autotrade_two_entry_signal("B-SOL_USDT", sig_exec, single_trade_margin_inr=30000.0, leverage=5, usd_inr=106.0)
+                assert ok_e is True, f"Box Fixed 1:2 R:R live exec failed: {msg_e}"
+                # Strictly 1 Entry Limit order placed — ZERO 50% TP1 limit order!
+                assert len(placed_orders) == 1, f"Expected strictly 1 Maker Entry order (no 50% TP1 limit), got {placed_orders}"
+                assert len(tpsl_calls) == 1, f"Expected 1 bracket TP2+SL attach, got {tpsl_calls}"
+                assert abs(float(tpsl_calls[0]["sl"]) - 103.0) < 0.05, tpsl_calls[0]
+                assert abs(float(tpsl_calls[0]["tp"]) - 94.0) < 0.15, tpsl_calls[0]
+                lk = det_e["lock"]
+                assert lk["tp1_order_id"] == "FIXED_RR_FULL_TP2"
+                assert lk["margin_inr"] < 6500.0, f"Expected 3% risk-sized margin (~₹5,839), got {lk['margin_inr']}"
+
+            # 5. ZERO Breakeven Trail, ZERO TP1 50% Reduce & ZERO 6h Time-Stop when price is 85% toward TP2 and 7h elapsed!
+            lk_old = dict(eng.get_autotrade_config()["active_trade_lock"])
+            lk_old["opened_ts"] = time.time() - (7 * 3600)
+            eng.save_autotrade_config({"active_trade_lock": lk_old, "box_time_stop_hours": 6.0}, sync_sheet=False)
+            live_pos_85 = [{
+                "id": "pos_fx_1", "pair": "B-SOL_USDT", "direction": "SHORT",
+                "entry_price": 100.0, "mark_price": 94.8, "quantity": 10.0,
+                "leverage": 5, "stop_loss": 103.0, "take_profit": 94.0, "locked_margin_inr": 5800.0,
+            }]
+            tpsl_calls.clear()
+            placed_orders.clear()
+            with patch.object(eng, "is_staging_environment", return_value=False), \
+                 patch.object(eng, "is_experiment_environment", return_value=False), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=live_pos_85), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_mock), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 94.8}), \
+                 patch.object(eng, "update_coindcx_position_tpsl", side_effect=_fake_tpsl), \
+                 patch.object(eng, "place_coindcx_futures_order", side_effect=_fake_place), \
+                 patch.object(eng, "exit_coindcx_position") as mock_exit:
+                eng._auto_protect_live_position_tp1_sl(live_pos_85[0])
+                st_85 = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert st_85["has_active_trade"] is True, "Trade must stay open at 85% progress (no 6h time-stop!)"
+                assert len(tpsl_calls) == 0, f"Box Fixed 1:2 R:R MUST NEVER trail SL or move to BE! Got {tpsl_calls}"
+                assert len(placed_orders) == 0, f"Box Fixed 1:2 R:R MUST NEVER place 50% TP1 reduce! Got {placed_orders}"
+                assert not mock_exit.called, "Box Fixed 1:2 R:R MUST NEVER fire 6h time-stop!"
+
+            # 6a. TP2 Hit -> Releases Lock + Sets Daily TP Lock -> Blocks same-day trade -> Cleared by Unlock!
+            with patch.object(eng, "is_staging_environment", return_value=False), \
+                 patch.object(eng, "is_experiment_environment", return_value=False), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=live_pos_85), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_mock), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 93.8}), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders"):
+                st_tp = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert st_tp["has_active_trade"] is False
+                blk_tp, msg_tp, info_tp = eng.check_live_daily_loss_stop(w_mock)
+                assert blk_tp is True and info_tp.get("daily_session_locked") is True and info_tp.get("lock_type") == "TP", (blk_tp, msg_tp, info_tp)
+                # Sidebar Unlock clears Daily TP/SL Lock immediately
+                eng.unlock_autotrade_daily_loss_stop(w_mock)
+                blk_after, _, _ = eng.check_live_daily_loss_stop(w_mock)
+                assert blk_after is False
+
+            # 6b. SL Hit -> Sets Daily SL Lock (`lock_type == "SL"`)
+            eng.set_daily_session_lock("Daily Stop Loss Hit (Fixed SH/SL)", pair="B-SOL_USDT", sync_sheet=False)
+            with patch.object(eng, "is_staging_environment", return_value=False):
+                blk_sl, _, info_sl = eng.check_live_daily_loss_stop(w_mock)
+                assert blk_sl is True and info_sl.get("daily_session_locked") is True and info_sl.get("lock_type") == "SL"
+
+            # 8. Portfolio Backtest candidate scanner (`_collect_fixed_rr_portfolio_candidates` + `run_portfolio_single_slot_backtest`)
+            t0_ms = 1760054400000  # 2025-10-10 00:00 UTC
+            daily_rows = []
+            for d_i in range(36):
+                # Gentle downtrend daily candles (incl. day t0_ms) so Daily 50/200 EMA bias is BEARISH & SH is ~5% above RH
+                base_c = 106.0 - d_i * 0.15
+                daily_rows.append({
+                    "timestamp": t0_ms - (35 - d_i) * 86400_000,
+                    "open": base_c + 0.3, "high": base_c + 1.5, "low": base_c - 1.5, "close": base_c, "volume": 1000.0,
+                })
+            df_d_syn = pd.DataFrame(daily_rows)
+            prev_d_rh = float(daily_rows[-2]["high"])
+            # 15m candles on day t0_ms: sweep above RH, confirm red below RH, then hit fixed 1:2 TP cleanly
+            rows_15m = []
+            for b_i in range(40):
+                bt = t0_ms + b_i * 900_000
+                if b_i == 5:
+                    rows_15m.append({"timestamp": bt, "open": prev_d_rh - 0.5, "high": prev_d_rh + 0.6, "low": prev_d_rh - 0.7, "close": prev_d_rh - 0.1, "volume": 100.0})
+                elif b_i == 6:
+                    rows_15m.append({"timestamp": bt, "open": prev_d_rh - 0.1, "high": prev_d_rh + 0.1, "low": prev_d_rh - 0.8, "close": prev_d_rh - 0.6, "volume": 120.0})
+                elif b_i == 12:
+                    # Drops far enough to guarantee fixed 1:2 TP hit
+                    rows_15m.append({"timestamp": bt, "open": prev_d_rh - 1.0, "high": prev_d_rh - 0.8, "low": prev_d_rh - 25.0, "close": prev_d_rh - 20.0, "volume": 200.0})
+                else:
+                    rows_15m.append({"timestamp": bt, "open": prev_d_rh - 1.0, "high": prev_d_rh - 0.5, "low": prev_d_rh - 1.5, "close": prev_d_rh - 1.0, "volume": 80.0})
+            df_15m_syn = pd.DataFrame(rows_15m)
+
+            def _syn_fetch(pair, interval="15m", **kw):
+                return df_d_syn.copy() if interval == "1d" else df_15m_syn.copy()
+
+            with patch.object(eng, "fetch_historical_candles_paginated", side_effect=_syn_fetch):
+                bt_fx = eng.run_portfolio_single_slot_backtest(
+                    pairs=["B-SOL_USDT"], duration_days=30, margin_inr=30000.0, leverage=5,
+                    usd_inr=106.0, strategy_id="box_fixed_rr", wallet_inr=30000.0,
+                    max_concurrent_trades=1, box_fixed_risk_pct=3.0,
+                )
+                assert bt_fx["total_trades"] == 1, bt_fx
+                assert bt_fx["win_count"] == 1 and bt_fx["net_profit_inr"] > 0, bt_fx
+                assert bt_fx["guards_audit"]["days_locked_by_tp_target"] >= 1, bt_fx["guards_audit"]
+        finally:
+            eng.AUTOTRADE_CONFIG_FILE = orig_cfg_file
+            eng._AUTOTRADE_CFG_MEM_CACHE.clear()
+            eng._AUTOTRADE_CFG_MEM_CACHE.update(orig_cache)
+
+    print("  -> PASS: Strategy #1 Box Fixed 1:2 R:R (Main Live Execution, 3%/<=5% Risk Cap, Zero BE Trail, Daily TP/SL Lock & Safe Migration) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -3214,6 +3481,7 @@ if __name__ == "__main__":
     test_25_ema50_200_p4_anti_tangle_ribbon_guard()
     test_26_one_time_sl_no_reinforcement_keep_profit_ratchets()
     test_27_futures_conversion_rate_and_400_proxy_error_handling()
+    test_28_main_box_fixed_rr_strategy1_live_and_backtest()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

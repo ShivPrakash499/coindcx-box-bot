@@ -94,6 +94,8 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str,
         return False
     m = strat_registry.resolve_autotrade_mode(auto_mode)
     d = str(direction or "").upper()
+    if m == "box_fixed_rr":
+        return strategy_id == "box_fixed_rr"
     if m == "box_theory":
         return strategy_id == "box_theory"
     if m == "ema50_200":
@@ -132,8 +134,15 @@ def _state_key(strategy_id: str, pair: str, sig: dict) -> str:
 def _note(strategy_id: str, sig: dict) -> str:
     e1 = sig.get("entry", 0.0)
     e2 = float(sig.get("entry2_sweep", 0.0) or 0.0)
+    sl_px = float(sig.get("stop_loss", 0.0) or 0.0)
     tp1 = sig.get("tp1", 0.0)
     tp2 = sig.get("tp2", 0.0)
+    if strategy_id in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ("box_fixed_rr",)) or sig.get("fixed_sl_no_trail"):
+        return (
+            f"Box Fixed 1:2 R:R Plan: Place 100% Maker Limit @ ${e1:,.4f} | "
+            f"Fixed Structural SL @ ${sl_px:,.4f} (beyond SH/SL, NO breakeven trail) | "
+            f"Fixed 100% 1:2 R:R Take Profit @ ${tp2:,.4f} | Daily TP/SL Lock active after exit."
+        )
     if e2 > 0:
         return (
             f"2-Entry + Runner Plan: Enter 50% (Tranche 1) at ${e1:,.2f} and place an equal 50% Limit Order (Tranche 2) "
@@ -304,10 +313,14 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                     if not _wk_ok:
                         results.append({**row, "signal": None, "message": f"paused by Weekly Trend mode ({_wk_why})"})
                         continue
-                if sid in ("box_theory", "atr_reversal"):
+                if sid in ("box_fixed_rr", "box_theory", "atr_reversal"):
                     pair_primary_triggered = True
 
-                if float(sig.get("roe_tp1", 0.0)) < 3.0:
+                _is_fixed_rr_sig = bool(
+                    sid in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ("box_fixed_rr",))
+                    or sig.get("fixed_sl_no_trail")
+                )
+                if (not _is_fixed_rr_sig) and float(sig.get("roe_tp1", 0.0)) < 3.0:
                     results.append({**row, "message": f"skipped: TP ROE ({sig.get('roe_tp1')}%) < 3% minimum"})
                     continue
 
