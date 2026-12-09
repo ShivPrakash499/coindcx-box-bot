@@ -4835,6 +4835,7 @@ _AUTOTRADE_CFG_MEM_CACHE = _PERSIST.setdefault("autotrade_cfg_cache", {"mtime": 
 # Keys that must survive a Streamlit Cloud restart (persisted per deployment to the Google Sheet)
 _DURABLE_AUTOTRADE_KEYS = (
     "enabled",
+    "one_trade_per_day",
     "daily_session_enabled",
     "daily_target_pct",
     "daily_loss_pct",
@@ -5323,6 +5324,7 @@ def get_autotrade_config() -> dict:
         "daily_session_locked_reason": "",
         "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
         "daily_session_enabled": False,
+        "one_trade_per_day": False,
         "daily_target_pct": DEFAULT_DAILY_TARGET_PCT,
         "daily_loss_pct": DEFAULT_DAILY_LOSS_PCT,
         "session_risk_frac": DEFAULT_SESSION_RISK_FRAC,
@@ -6408,6 +6410,9 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                     str(lock.get("strategy_id", "")) == "box_fixed_rr"
                     or str(lock.get("tp1_order_id", "")) == "FIXED_RR_FULL_TP2"
                 )
+                _day_lock_after_trade = is_fixed_rr_lock or bool(cfg.get("one_trade_per_day")) or (
+                    str(cfg.get("autotrade_strategy_mode") or "") == "weekly_auto_router"
+                )
 
                 matched_live_pos = None
                 if is_live_ex and live_positions is not None:
@@ -6418,7 +6423,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                     if is_live_ex:
                         if live_positions is not None and matched_live_pos is None:
                             cancel_coindcx_open_entry_orders(l_pair, cancel_all_for_pair=True)
-                            if is_fixed_rr_lock and not e1_pending:
+                            if _day_lock_after_trade and not e1_pending:
                                 _exp_px = float((fetch_live_ticker(l_pair) or {}).get("last_price", 0.0) or 0.0)
                                 _exp_win = (_exp_px >= l_entry) if (l_dir in ("LONG", "BUY") and _exp_px > 0 and l_entry > 0) else ((_exp_px <= l_entry) if (_exp_px > 0 and l_entry > 0) else False)
                                 set_daily_session_lock("Daily Target Hit (1:3 R:R TP)" if _exp_win else "Daily Stop Loss Hit (Fixed SH/SL)", pair=l_pair)
@@ -6585,7 +6590,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                         miss_cnt = int(lock.get("missing_count", 0)) + 1
                         if miss_cnt >= 2:
                             cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
-                            if is_fixed_rr_lock:
+                            if _day_lock_after_trade:
                                 _miss_px = float((fetch_live_ticker(l_pair) or {}).get("last_price", 0.0) or 0.0)
                                 _miss_win = (_miss_px >= l_entry) if (l_dir in ("LONG", "BUY") and _miss_px > 0 and l_entry > 0) else ((_miss_px <= l_entry) if (_miss_px > 0 and l_entry > 0) else False)
                                 set_daily_session_lock(
@@ -6747,9 +6752,11 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 else:
                                     _exit_r = "TP2 Target Hit" if hit_tp2 else ("Profit-Locked SL Hit" if tp1_already_hit else ("80% TP1 Breakeven SL Hit" if lock.get("tp1_80pct_be_ratcheted") else "Stop Loss Hit"))
                                 _log_paper_close(px, _exit_r)
-                            if is_fixed_rr_lock:
+                            if _day_lock_after_trade:
+                                _trade_won = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
                                 set_daily_session_lock(
-                                    "Daily Target Hit (1:3 R:R TP)" if hit_tp2 else "Daily Stop Loss Hit (Fixed SH/SL)",
+                                    ("Daily Target Hit (1:3 R:R TP)" if hit_tp2 else "Daily Stop Loss Hit (Fixed SH/SL)") if is_fixed_rr_lock
+                                    else ("Daily Win: trade closed in profit" if _trade_won else "Daily Loss: trade stopped out"),
                                     pair=l_pair,
                                     sync_sheet=True,
                                 )
@@ -7143,7 +7150,8 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
     if sess_locked_day and sess_locked_day != today:
         save_autotrade_config({"daily_session_locked_day": "", "daily_session_locked_reason": ""})
         sess_locked_day = ""
-    if auto_mode == "box_fixed_rr" and sess_locked_day == today:
+    _day_lock_mode = auto_mode in ("box_fixed_rr", getattr(_strategies, "ROUTER_MODE_ID", "weekly_auto_router")) or bool(cfg.get("one_trade_per_day"))
+    if _day_lock_mode and sess_locked_day == today:
         lock_reason = str(cfg.get("daily_session_locked_reason") or "Daily TP/SL Trade Completed")
         is_tp_lock = ("TP" in lock_reason.upper()) or ("TARGET" in lock_reason.upper())
         return True, (
@@ -7454,6 +7462,10 @@ def execute_autotrade_two_entry_signal(
                 f"AutoTrade Mode Guard: Bear-Only 15m 50/200 EMA mode skips {norm_dir} EMA entries on {pair} "
                 f"(switch to Combo: Regime-Adaptive or Bull & Bear EMA to enable Bullish EMA Longs)."
             ), {"strategy_id": sig_strat_id, "mode": auto_mode, "direction": norm_dir}
+        if auto_mode == getattr(_strat_mod, "ROUTER_MODE_ID", "weekly_auto_router"):
+            _rt_ok, _rt_why = _strat_mod.router_allows(sig_strat_id, pair)
+            if not _rt_ok:
+                return False, f"Weekly Auto Router Guard: {_rt_why}; skipping {pair}.", {"strategy_id": sig_strat_id, "mode": auto_mode}
         if auto_mode in getattr(_strat_mod, "WEEKLY_MODES", ()):
             _wk_ok, _wk_why = _strat_mod.weekly_mode_allows(auto_mode, sig_strat_id, pair, norm_dir)
             if not _wk_ok:
@@ -8043,6 +8055,7 @@ def run_portfolio_single_slot_backtest(
     strategy_tuning: dict | None = None,
     session_target_pct: float = 0.0,
     session_risk_frac: float = 0.0,
+    one_trade_per_day: bool = False,
 ) -> dict:
     """
     Simulates the exact Daemon v33 Main Live Portfolio Engine across the High-Volatility Futures Universe:
@@ -8063,6 +8076,7 @@ def run_portfolio_single_slot_backtest(
                 enforce_box_time_stop=enforce_box_time_stop, min_box_tp1_rr=min_box_tp1_rr,
                 enforce_btc_1h_trend_gate=enforce_btc_1h_trend_gate, enforce_4h_ema_zone_lock=enforce_4h_ema_zone_lock,
                 session_target_pct=session_target_pct, session_risk_frac=session_risk_frac,
+                one_trade_per_day=one_trade_per_day,
             )
     # Same opt-in BTC 1H trend gate as the live daemon (strategy_tuning["btc_1h_trend_gate"])
     enforce_btc_1h_trend_gate = bool(enforce_btc_1h_trend_gate or _strategies.get_strategy_tuning().get("btc_1h_trend_gate"))
@@ -8186,6 +8200,7 @@ def run_portfolio_single_slot_backtest(
     target_days: set = set()
     blocked_target = 0
     sess_target = max(0.0, float(session_target_pct or 0.0))
+    _one_per_day = bool(one_trade_per_day) or str(strategy_id) == getattr(_strategies, "ROUTER_MODE_ID", "weekly_auto_router")
     sess_risk = min(1.0, max(0.0, float(session_risk_frac or 0.0)))
 
     current_wallet_inr = float(eff_wallet_inr)
@@ -8276,7 +8291,7 @@ def run_portfolio_single_slot_backtest(
                 day_pnl[t_ent_day] = day_pnl.get(t_ent_day, 0.0) + pnl_v
             if sess_target > 0 and day_pnl.get(t_ext_day, 0.0) >= day_start_wallet[t_ext_day] * (sess_target / 100.0):
                 target_days.add(t_ext_day)
-            if is_fixed_rr_mode or bool(t.get("fixed_sl_no_trail")):
+            if is_fixed_rr_mode or bool(t.get("fixed_sl_no_trail")) or _one_per_day:
                 if pnl_v > 0 or bool(t.get("tp2_hit")):
                     target_days.add(t_ext_day)
                     target_days.add(t_ent_day)

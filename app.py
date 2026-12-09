@@ -1293,10 +1293,16 @@ with _sb_strategy_slot.expander(
         key="sb_session_risk_frac",
         help="EMA Cross Trend was profitable on both test years at 0.5%-1% risk per trade (e.g. 10%-20% of a 5% daily limit).",
     )
+    _ds_one = st.checkbox(
+        "Stop for the day after the first closed trade (win or loss)",
+        value=bool(_auto_cfg.get("one_trade_per_day", False)), key="sb_one_trade_per_day",
+        help="Backtest: EMA Cross Trend @1% risk with 1 trade/day PF 2.03 / 1.42 (+406% over 2y, ~16-20% worst drop). Always on for the Weekly Auto Router.",
+    )
     if st.button("Save Daily Session", key="btn_save_daily_session", use_container_width=True):
         coindcx_engine.save_autotrade_config({
             "daily_session_enabled": bool(_ds_on), "daily_target_pct": float(_ds_tgt),
             "daily_loss_pct": float(_ds_loss), "session_risk_frac": float(_ds_risk),
+            "one_trade_per_day": bool(_ds_one),
         })
         get_cached_signals_scan.clear()
         st.toast("Daily Session settings saved for the AutoTrade daemon.")
@@ -5210,6 +5216,7 @@ elif active_section == "🧪 Backtest":
         st.caption("Defaults to the daemon's Daily Session. The loss limit is the Daily Loss Stop above.")
         _bs1, _bs2, _bs3 = st.columns(3)
         bt_session_on = _bs1.checkbox("Enable Daily Session", value=bool(_bt_sess["enabled"]), key="bt_session_on")
+        bt_one_per_day = _bs1.checkbox("1 trade/day", value=bool(coindcx_engine.get_autotrade_config().get("one_trade_per_day", False)), key="bt_one_per_day")
         bt_session_target = _bs2.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_bt_sess["target_pct"]), step=0.5, key="bt_session_target")
         _bt_risk_opts = [1.0, 0.5, 0.2, 0.1]
         bt_session_risk = _bs3.selectbox(
@@ -5242,6 +5249,7 @@ elif active_section == "🧪 Backtest":
                 strategy_tuning=bt_strategy_tuning,
                 session_target_pct=float(bt_session_target) if bt_session_on else 0.0,
                 session_risk_frac=float(bt_session_risk) if bt_session_on else 0.0,
+                one_trade_per_day=bool(bt_one_per_day),
                 box_fixed_risk_pct=float(selected_box_risk_pct),
             )
             st.session_state["bt_portfolio_1slot"] = port_res

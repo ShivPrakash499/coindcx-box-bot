@@ -106,6 +106,8 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str,
         return strategy_id in ("box_theory", "ema50_200")
     if m == "ema_cross_trend":
         return strategy_id == "ema_cross_trend"
+    if m == getattr(strat_registry, "ROUTER_MODE_ID", "weekly_auto_router"):
+        return strat_registry.router_allows(strategy_id, pair)[0] if pair else False
     if m in getattr(strat_registry, "WEEKLY_MODES", ()):
         return strat_registry.weekly_mode_allows(m, strategy_id, pair, d)[0] if pair else False
     if m == "box_plus_ema50_200_regime":
@@ -308,6 +310,11 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                 if not sig or sig["signal"] == "NEUTRAL":
                     results.append({**row, "message": "no signal"})
                     continue
+                if auto_mode == getattr(strat_registry, "ROUTER_MODE_ID", "") and s.id in ("ema_cross_trend", "box_fixed_rr"):
+                    _rt_ok, _rt_why = strat_registry.router_allows(s.id, pair)
+                    if not _rt_ok:
+                        results.append({**row, "signal": None, "message": f"paused by Weekly Auto Router ({_rt_why})"})
+                        continue
                 if auto_mode in getattr(strat_registry, "WEEKLY_MODES", ()) and s.id in ("box_theory", "ema50_200"):
                     _wk_ok, _wk_why = strat_registry.weekly_mode_allows(auto_mode, s.id, pair, sig.get("signal"))
                     if not _wk_ok:

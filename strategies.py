@@ -4191,7 +4191,74 @@ class BoxFixedRRStrategy(BoxTheorySweep):
         }
 
 
+# ----------------------------------------------------------------------------------------------
+# Weekly Auto Router (AutoTrade): 7d trend UP/DOWN -> EMA Cross Trend (trailing 200 EMA SL);
+# 7d RANGE -> Box Fixed 1:3 R:R. Never both on the same day (1 resolved trade per day).
+# ----------------------------------------------------------------------------------------------
+ROUTER_MODE_ID = "weekly_auto_router"
+
+
+def router_allows(strategy_id: str, pair: str) -> tuple[bool, str]:
+    """Live routing rule shared by the scanner and execution guards."""
+    trend, ret = live_weekly_trend(pair)
+    lbl = f"7d trend {trend} ({ret:+.1f}%)"
+    if strategy_id == "ema_cross_trend":
+        return trend in ("UP", "DOWN"), f"{lbl}: EMA Cross Trend {'active' if trend != 'RANGE' else 'paused (range week)'}"
+    if strategy_id == "box_fixed_rr":
+        return trend == "RANGE", f"{lbl}: Box Fixed 1:3 {'active (range week)' if trend == 'RANGE' else 'paused (trend week)'}"
+    return False, f"{lbl}: {strategy_id} not used by the Weekly Auto Router"
+
+
+class WeeklyAutoRouterStrategy(Strategy):
+    id = ROUTER_MODE_ID
+    name = "Weekly Auto Router (Trend -> EMA Cross Trend | Range -> Box Fixed 1:3)"
+    short = "Weekly Auto Router"
+    timeframe = "7d Trend -> EMA Cross Trend | 7d Range -> Box Fixed 1:3 R:R"
+    description = (
+        "Routes by the 7-day trend: trending weeks trade EMA Cross Trend (first 50 EMA bounce after a 50/200 cross, "
+        "trailing 200 EMA SL); ranging weeks trade Box Fixed 1:3 R:R (fixed SH/SL, 100% 1:3 TP). One resolved trade per day."
+    )
+    daily_warmup_days = 1000
+    tp1_name, tp2_name = "Trend: trailing 200 EMA | Range: 1:3 TP", "Trend: trailing 200 EMA | Range: 1:3 TP"
+    uses_live_price = True
+
+    def __init__(self):
+        self.ema = EmaCrossTrendStrategy()
+        self.box = STRATEGY_REGISTRY.get("box_fixed_rr") if "STRATEGY_REGISTRY" in globals() else None
+
+    def _box(self):
+        return self.box or STRATEGY_REGISTRY["box_fixed_rr"]
+
+    def compute_levels(self, pair):
+        return self._box().compute_levels(pair)
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=100000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = False):
+        trend = live_weekly_trend(pair)[0]
+        if trend in ("UP", "DOWN"):
+            return self.ema.evaluate_signal(pair, None, margin_inr, leverage, usd_inr)
+        return self._box().evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
+
+    def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
+        return self._box().plan_setups(pair, levels, live_price, margin_inr, leverage, usd_inr)
+
+    def prepare_backtest(self, df, df_daily):
+        ema_ctx = self.ema.prepare_backtest(df, df_daily)
+        # ema200_15m at the top level: the backtest exit engine trails EMA Cross Trend stops from strat_ctx["ema200_15m"]
+        return {"ema": ema_ctx, "box": self._box().prepare_backtest(df, df_daily),
+                "weekly": weekly_trend_map_from_daily(df_daily), "ema200_15m": ema_ctx["ema200_15m"]}
+
+    def backtest_has_context(self, candle, ctx):
+        return self._box().backtest_has_context(candle, ctx["box"])
+
+    def backtest_entry(self, idx, candle, ctx, records):
+        trend = (ctx.get("weekly") or {}).get(candle["date_str"], ("RANGE", 0.0))[0]
+        if trend in ("UP", "DOWN"):
+            return self.ema.backtest_entry(idx, candle, ctx["ema"], records)
+        return self._box().backtest_entry(idx, candle, ctx["box"], records)
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
+    (ROUTER_MODE_ID, "Weekly Auto Router: Trend -> EMA Cross Trend | Range -> Box Fixed 1:3 (1 trade/day) (Recommended)"),
     ("box_fixed_rr", "Box Fixed 1:3 R:R (Daily 50/200 • Fixed SH/SL • No BE Trail • Daily TP/SL Lock) (Recommended)"),
     ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA]"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
@@ -4229,6 +4296,8 @@ def autotrade_mode_strategy_ids(mode: str | None) -> list[str]:
         return ["ema50_200"]
     if m == "ema_cross_trend":
         return ["ema_cross_trend"]
+    if m == ROUTER_MODE_ID:
+        return ["ema_cross_trend", "box_fixed_rr"]
     if m == "weekly_trend_router":
         return ["box_theory", "ema50_200"]
     if m == "box_plus_ema50_200_regime":
@@ -4283,6 +4352,8 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
 }
 DEFAULT_STRATEGY_ID = BoxTheorySweep.id
 
+
+STRATEGY_REGISTRY[ROUTER_MODE_ID] = WeeklyAutoRouterStrategy()
 
 def get_strategy(strategy_id: str | None) -> Strategy:
     return STRATEGY_REGISTRY.get(strategy_id or DEFAULT_STRATEGY_ID, STRATEGY_REGISTRY[DEFAULT_STRATEGY_ID])
