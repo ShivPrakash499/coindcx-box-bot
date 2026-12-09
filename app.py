@@ -912,7 +912,7 @@ else:
     st.sidebar.html(
         ui_icons.banner_3d_html(
             "bull",
-            "MAIN LIVE — Box Fixed 1:2 R:R (1-Coin @ 5x)",
+            "MAIN LIVE — Box Fixed 1:3 R:R (1-Coin @ 5x)",
             "main branch • Daily 50/200 Box Sweep • Fixed SH/SL (No BE Trail) • 3%/<=5% Risk • Daily TP/SL Lock.",
             tone="success",
             is_light=_sb_is_light,
@@ -1270,7 +1270,7 @@ selected_autotrade_mode = _sb_strategy_slot.selectbox(
     format_func=lambda k: _auto_mode_labels.get(k, k),
     key="sidebar_autotrade_strategy_mode",
     on_change=_on_sidebar_autotrade_strategy_change,
-    help="Select what 24/7 AutoTrade & the default Scanner run: Box Fixed 1:2 R:R (Strategy #1 — Daily 50/200 Box Sweep + Fixed SH/SL + No BE Trail + Daily TP/SL Lock), Regime-Adaptive Combo, Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
+    help="Select what 24/7 AutoTrade & the default Scanner run: Box Fixed 1:3 R:R (Strategy #1 — Daily 50/200 Box Sweep + Fixed SH/SL + No BE Trail + Daily TP/SL Lock), Regime-Adaptive Combo, Bear EMA, Bull & Bear EMA, Box Only, or EMA Only.",
 )
 _sess_cfg = coindcx_engine.get_daily_session_settings(_auto_cfg)
 with _sb_strategy_slot.expander(
@@ -1310,20 +1310,22 @@ with _sb_strategy_slot.expander("Strategy Filters (opt-in)", icon=":material/tun
         get_cached_signals_scan.clear()
         st.toast("Strategy filters saved for the AutoTrade daemon.")
 
-_box_risk_opts = [3.0, 5.0, 2.0]
+_box_risk_opts = [1.0, 0.5, 2.0, 3.0, 5.0]
 _box_risk_labels = {
-    3.0: "3.0% of Wallet (Recommended — Best 2-Yr Compounding)",
+    1.0: "1.0% of Wallet (Recommended — profitable both test years, ~20% worst drop)",
+    0.5: "0.5% of Wallet (Lowest Drawdown)",
+    3.0: "3.0% of Wallet (Aggressive — ~47-50% worst drop)",
     5.0: "5.0% of Wallet (Max Risk Cap)",
     2.0: "2.0% of Wallet (Lower Drawdown)",
 }
 _saved_box_risk = float(_auto_cfg.get("box_fixed_risk_pct", coindcx_engine.DEFAULT_BOX_FIXED_RISK_PCT) or coindcx_engine.DEFAULT_BOX_FIXED_RISK_PCT)
 if _saved_box_risk not in _box_risk_opts:
-    _saved_box_risk = 3.0
+    _saved_box_risk = 1.0
 if st.session_state.get("sidebar_box_fixed_risk_pct") not in _box_risk_opts:
     st.session_state["sidebar_box_fixed_risk_pct"] = _saved_box_risk
 
 def _on_sidebar_box_risk_change():
-    new_r = float(st.session_state.get("sidebar_box_fixed_risk_pct", 3.0) or 3.0)
+    new_r = float(st.session_state.get("sidebar_box_fixed_risk_pct", 1.0) or 1.0)
     coindcx_engine.save_autotrade_config({"box_fixed_risk_pct": new_r})
 
 if selected_autotrade_mode == "box_fixed_rr":
@@ -1333,7 +1335,7 @@ if selected_autotrade_mode == "box_fixed_rr":
         format_func=lambda v: _box_risk_labels.get(v, f"{v:.1f}%"),
         key="sidebar_box_fixed_risk_pct",
         on_change=_on_sidebar_box_risk_change,
-        help="Sizes each Box Fixed 1:2 R:R trade so a full Structural SH/SL stop-out + fees loses at most this % of wallet (hard-capped <=5%).",
+        help="Sizes each Box Fixed 1:3 R:R trade so a full Structural SH/SL stop-out + fees loses at most this % of wallet (hard-capped <=5%).",
     )
 else:
     selected_box_risk_pct = _saved_box_risk
@@ -1343,7 +1345,7 @@ _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
 _fx_mode_extra = (
     f'<div style="margin-top:4px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Guard:</b> '
-    f'<code>{selected_box_risk_pct:.1f}% risk/trade</code> • <code>1:2 R:R Fixed SH/SL</code> • <code>Daily TP/SL Lock</code></div>'
+    f'<code>{selected_box_risk_pct:.1f}% risk/trade</code> • <code>1:3 R:R Fixed SH/SL</code> • <code>Daily TP/SL Lock</code></div>'
     if selected_autotrade_mode == "box_fixed_rr"
     else ""
 )
@@ -4419,7 +4421,7 @@ elif active_section == "📈 Chart & Levels":
         )
 
         _ch_strat_opts = {
-            "box_fixed_rr": "Box Fixed 1:2 R:R (Main AutoTrade)",
+            "box_fixed_rr": "Box Fixed 1:3 R:R (Main AutoTrade)",
             "box_theory": "Box Theory Sweep (+ Shifted Flip)",
             "ema50_200": "15m 50/200 EMA Pullback",
             "ema9_vwap_15m": "15m 21 EMA + VWAP (Manual)",
@@ -5284,7 +5286,7 @@ elif active_section == "🧪 Backtest":
                 st.html(
                     ui_icons.banner_3d_html(
                         "shield",
-                        f"Box Fixed 1:2 R:R Guards Audit ({float(_ga.get('box_fixed_risk_pct', 3.0)):.1f}% Risk Cap • Daily TP/SL Lock)",
+                        f"Box Fixed 1:3 R:R Guards Audit ({float(_ga.get('box_fixed_risk_pct', 3.0)):.1f}% Risk Cap • Daily TP/SL Lock)",
                         f"TP-Locked Days: {_tp_days} ({_blk_tp} signals skipped) • "
                         f"SL-Locked Days: {_lk_days} ({_blk_sl} signals skipped) • "
                         f"1-Slot Blocked: {_blk_slot} • Min-Notional Risk Floor Skipped: {int(_ga.get('blocked_by_risk_floor', 0) or 0)}",

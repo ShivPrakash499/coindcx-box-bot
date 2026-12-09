@@ -3933,13 +3933,13 @@ class EmaCrossTrendStrategy(Strategy):
 
 
 # ----------------------------------------------------------------------------------------------
-# Strategy #1 — Box Fixed 1:2 R:R (Main AutoTrade):
+# Strategy #1 — Box Fixed 1:3 R:R (Main AutoTrade):
 # Daily 50/200 EMA Bias + Pure 2-Candle RH/RL Box Sweep ->
 # Fixed Structural SL (0.5% beyond Daily SH/SL & sweep candle extreme, NO breakeven trail,
-# NO TP1 50% partial book, NO 6h time-stop) + Fixed 100% 1:2 R:R Take Profit +
+# NO TP1 50% partial book, NO 6h time-stop) + Fixed 100% 1:3 R:R Take Profit +
 # Risk-Sized Margin (3.0% default, hard capped <=5% of wallet) + Daily TP/SL Lock.
 # ----------------------------------------------------------------------------------------------
-BOX_FIXED_RR_MULT = 2.0
+BOX_FIXED_RR_MULT = 3.0  # 1:3 R:R (backtest: PF > 1 on both years vs 1:2 losing on Dec 2024-25)
 BOX_FIXED_SL_BUFFER = 0.005        # 0.5% strictly beyond Daily SH/SL & sweep candle extreme
 BOX_FIXED_MIN_SL_PCT = 0.002       # skip ultra-tight SL (< 0.2%)
 BOX_FIXED_MAX_SL_PCT = 0.15        # skip blown-out SL (> 15%)
@@ -3948,17 +3948,17 @@ FIXED_SL_NO_TRAIL_STRATEGIES = ("box_fixed_rr",)
 
 class BoxFixedRRStrategy(BoxTheorySweep):
     id = "box_fixed_rr"
-    name = "Box Fixed 1:2 R:R (Daily 50/200 • Fixed SH/SL • No BE Trail • Daily Lock)"
-    short = "Box 1:2 Fixed"
-    timeframe = "Daily 50/200 Bias + 15m RH/RL Sweep -> Fixed SH/SL & 1:2 R:R TP"
+    name = "Box Fixed 1:3 R:R (Daily 50/200 • Fixed SH/SL • No BE Trail • Daily Lock)"
+    short = "Box 1:3 Fixed"
+    timeframe = "Daily 50/200 Bias + 15m RH/RL Sweep -> Fixed SH/SL & 1:3 R:R TP"
     description = (
         "Pure 2-candle RH/RL Box Sweep gated by Daily 50/200 EMA bias (BULLISH -> Long, BEARISH -> Short, NEUTRAL -> Both). "
         "Places a fixed structural Stop Loss 0.5% beyond Daily SH/SL with ZERO breakeven trailing and ZERO TP1 partial booking, "
-        "targets a fixed 100% 1:2 R:R Take Profit, sizes single-trade risk to <=5% of wallet (3.0% default), "
+        "targets a fixed 100% 1:3 R:R Take Profit, sizes single-trade risk to <=5% of wallet (3.0% default), "
         "and locks AutoTrade for the rest of the Box day once either TP or SL hits."
     )
-    tp1_name = "Fixed 1:2 R:R TP (100%)"
-    tp2_name = "Fixed 1:2 R:R TP (100%)"
+    tp1_name = "Fixed 1:3 R:R TP (100%)"
+    tp2_name = "Fixed 1:3 R:R TP (100%)"
     fixed_sl_no_trail = True
 
     def _compute_fixed_rr_levels(
@@ -4037,13 +4037,13 @@ class BoxFixedRRStrategy(BoxTheorySweep):
 
         out = {
             "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
-            "candle_evaluated": f"Daily {trend_bias} Bias | 15m Fixed 1:2 R:R ({candle_time}) [{session['emoji']} {session['name']}]",
+            "candle_evaluated": f"Daily {trend_bias} Bias | 15m Fixed 1:3 R:R ({candle_time}) [{session['emoji']} {session['name']}]",
             "session": session, "session_name": f"{session['emoji']} {session['name']}",
             "is_prime_session": session["is_prime"], "is_us_open_candle": session["session_id"] == "NEW_YORK",
             "pair": pair, "levels": levels, "candle_ts": int(c15["timestamp"]),
             "signal": "NEUTRAL", "signal_kind": None, "trigger_zone": None,
-            "trigger_reason": f"{bias_label}: Watching RH ${rh:,.2f} & RL ${rl:,.2f} for 2-candle sweep -> Fixed SH/SL 1:2 R:R",
-            "setup": f"WAIT / WATCHING RH ${rh:,.2f} & RL ${rl:,.2f} ({bias_label} • Fixed SH/SL 1:2 R:R)",
+            "trigger_reason": f"{bias_label}: Watching RH ${rh:,.2f} & RL ${rl:,.2f} for 2-candle sweep -> Fixed SH/SL 1:3 R:R",
+            "setup": f"WAIT / WATCHING RH ${rh:,.2f} & RL ${rl:,.2f} ({bias_label} • Fixed SH/SL 1:3 R:R)",
             "entry": c15_close, "entry2_sweep": 0.0, "stop_loss": 0.0, "tp1": 0.0, "tp2": 0.0,
             "daily_trend_summary": bias_label, "fixed_sl_no_trail": True,
         }
@@ -4077,14 +4077,14 @@ class BoxFixedRRStrategy(BoxTheorySweep):
                 reason = (
                     f"{bias_label} | Swept {z_lbl} + 15m rejection | "
                     f"100% Maker Limit @ ${entry:,.4f} | Fixed Structural SL ${stop:,.4f} ({sl_pct:.2f}% beyond {sl_anchor}, no BE trail) | "
-                    f"Fixed 1:2 R:R TP ${tp:,.4f} (100% Exit + Daily Lock)"
+                    f"Fixed 1:3 R:R TP ${tp:,.4f} (100% Exit + Daily Lock)"
                 )
                 out.update({
                     "signal": direction,
                     "signal_kind": "BOX_FIXED_RR",
                     "trigger_zone": "Sell Zone RH-SH" if direction == "SHORT" else "Buy Zone RL-SL",
                     "trigger_reason": reason,
-                    "setup": f"{'SELL (Short)' if direction == 'SHORT' else 'BUY (Long)'}: {z_lbl} Sweep -> Fixed 1:2 R:R ({session['name']})",
+                    "setup": f"{'SELL (Short)' if direction == 'SHORT' else 'BUY (Long)'}: {z_lbl} Sweep -> Fixed 1:3 R:R ({session['name']})",
                     "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp, "tp2": tp,
                     "candle_ts": int(c15["timestamp"]), "fixed_sl_no_trail": True,
                 })
@@ -4119,11 +4119,11 @@ class BoxFixedRRStrategy(BoxTheorySweep):
                 "direction": direction,
                 "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp, "tp2": tp,
                 "fixed_sl_no_trail": True,
-                "setup": f"Planned Fixed 1:2 R:R {'BUY @ RL' if is_long else 'SELL @ RH'}",
+                "setup": f"Planned Fixed 1:3 R:R {'BUY @ RL' if is_long else 'SELL @ RH'}",
                 "trigger_reason": (
                     f"Planned ({trend_bias}): 100% Maker Limit @ {'RL' if is_long else 'RH'} ${entry:,.4f} | "
                     f"Fixed SL ${stop:,.4f} (beyond {'SL' if is_long else 'SH'}, no BE trail) | "
-                    f"Fixed 1:2 R:R TP ${tp:,.4f} (Daily Lock on TP/SL)"
+                    f"Fixed 1:3 R:R TP ${tp:,.4f} (Daily Lock on TP/SL)"
                 ),
             }
             d.update(position_metrics(pair, entry, stop, tp, tp, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
@@ -4133,13 +4133,13 @@ class BoxFixedRRStrategy(BoxTheorySweep):
         s = _make_plan("SELL")
         if sig and sig.get("signal") == "LONG":
             return {"BUY": self._stamp({**sig, "direction": "BUY"}), "SELL": s,
-                    "note": f"⚡ Live confirmed 15m LONG (Fixed 1:2 R:R): {sig.get('trigger_reason')}"}
+                    "note": f"⚡ Live confirmed 15m LONG (Fixed 1:3 R:R): {sig.get('trigger_reason')}"}
         if sig and sig.get("signal") == "SHORT":
             return {"BUY": b, "SELL": self._stamp({**sig, "direction": "SELL"}),
-                    "note": f"⚡ Live confirmed 15m SHORT (Fixed 1:2 R:R): {sig.get('trigger_reason')}"}
+                    "note": f"⚡ Live confirmed 15m SHORT (Fixed 1:3 R:R): {sig.get('trigger_reason')}"}
         return {
             "BUY": b, "SELL": s,
-            "note": f"Daily Bias: {trend_bias} | Fixed Structural SH/SL (no BE trail) + 100% 1:2 R:R TP + Daily TP/SL Lock.",
+            "note": f"Daily Bias: {trend_bias} | Fixed Structural SH/SL (no BE trail) + 100% 1:3 R:R TP + Daily TP/SL Lock.",
         }
 
     def backtest_entry(self, idx, candle, ctx, records):
@@ -4183,16 +4183,16 @@ class BoxFixedRRStrategy(BoxTheorySweep):
             "stop": stop_px,
             "tp1": tp_px,
             "tp2": tp_px,
-            "tp1_label": "Fixed 1:2 R:R TP (100%)",
-            "tp2_label": "Fixed 1:2 R:R TP (100%)",
-            "reason": f"{tag} + {z_lbl} (Fixed SH/SL • 1:2 R:R • No BE Trail)",
-            "strategy_tag": "Box Fixed 1:2 R:R",
+            "tp1_label": "Fixed 1:3 R:R TP (100%)",
+            "tp2_label": "Fixed 1:3 R:R TP (100%)",
+            "reason": f"{tag} + {z_lbl} (Fixed SH/SL • 1:3 R:R • No BE Trail)",
+            "strategy_tag": "Box Fixed 1:3 R:R",
             "fixed_sl_no_trail": True,
         }
 
 
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
-    ("box_fixed_rr", "Box Fixed 1:2 R:R (Daily 50/200 • Fixed SH/SL • No BE Trail • Daily TP/SL Lock) (Recommended)"),
+    ("box_fixed_rr", "Box Fixed 1:3 R:R (Daily 50/200 • Fixed SH/SL • No BE Trail • Daily TP/SL Lock) (Recommended)"),
     ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA]"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),

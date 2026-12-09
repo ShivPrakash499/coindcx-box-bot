@@ -139,9 +139,9 @@ def _note(strategy_id: str, sig: dict) -> str:
     tp2 = sig.get("tp2", 0.0)
     if strategy_id in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ("box_fixed_rr",)) or sig.get("fixed_sl_no_trail"):
         return (
-            f"Box Fixed 1:2 R:R Plan: Place 100% Maker Limit @ ${e1:,.4f} | "
+            f"Box Fixed 1:3 R:R Plan: Place 100% Maker Limit @ ${e1:,.4f} | "
             f"Fixed Structural SL @ ${sl_px:,.4f} (beyond SH/SL, NO breakeven trail) | "
-            f"Fixed 100% 1:2 R:R Take Profit @ ${tp2:,.4f} | Daily TP/SL Lock active after exit."
+            f"Fixed 100% 1:3 R:R Take Profit @ ${tp2:,.4f} | Daily TP/SL Lock active after exit."
         )
     if e2 > 0:
         return (

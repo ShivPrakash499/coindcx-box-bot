@@ -3727,8 +3727,8 @@ def run_strategy_backtest(
                 )
                 use_full_s3_runner = (not is_fixed_rr_trade) and ((exit_mode == "strategy3_full") or (exit_mode == "smart_hybrid" and is_s3_trade))
                 if is_fixed_rr_trade:
-                    # Strategy #1 (Box Fixed 1:2 R:R): Strict fixed structural SL (SL-first tie-break)
-                    # and fixed 100% 1:2 R:R TP — ZERO breakeven trail, ZERO TP1 partial book!
+                    # Strategy #1 (Box Fixed 1:3 R:R): Strict fixed structural SL (SL-first tie-break)
+                    # and fixed 100% 1:3 R:R TP — ZERO breakeven trail, ZERO TP1 partial book!
                     if (pos_dir == "LONG" and s5_low <= sl_p) or (pos_dir == "SHORT" and s5_high >= sl_p):
                         exit_triggered = True
                         exit_price = sl_p
@@ -3738,7 +3738,7 @@ def run_strategy_backtest(
                         exit_triggered = True
                         exit_price = tp2_p
                         active_trade["tp2_hit"] = True
-                        exit_reason = f"Fixed 1:2 R:R Target Hit (100%){scale_tag}"
+                        exit_reason = f"Fixed 1:3 R:R Target Hit (100%){scale_tag}"
                         break
                 elif use_full_s3_runner:
                     # Variant 1: 100% of trade managed by Trailing 15m SL + Strategy 3 (20% ATR 30% Pullback / Confirmed 9 EMA Cross)
@@ -4271,7 +4271,7 @@ def compute_risk_based_margin_inr(
     return round(raw_margin, 2), note
 
 
-DEFAULT_BOX_FIXED_RISK_PCT = 3.0   # Strategy #1 recommended single-trade risk (3.0% of wallet; best 2-yr compounding & 40.5% DD)
+DEFAULT_BOX_FIXED_RISK_PCT = 1.0   # Strategy #1 single-trade risk (1.0% of wallet; 1:3 R:R backtest ~18-20% worst drawdown)
 BOX_FIXED_MAX_RISK_PCT = 5.0       # Hard single-trade SL risk ceiling (<= 5.0% of wallet, incl. fees)
 
 
@@ -4285,7 +4285,7 @@ def compute_fixed_rr_risk_margin_inr(
     min_notional_inr: float = 2448.0,
 ) -> tuple[float, str]:
     """
-    Strategy #1 (Box Fixed 1:2 R:R) Fee-Aware Risk Sizing (Hard-Capped <= 5.0% of Wallet):
+    Strategy #1 (Box Fixed 1:3 R:R) Fee-Aware Risk Sizing (Hard-Capped <= 5.0% of Wallet):
       risk_amt  = wallet_inr * min(5.0, max(0.5, risk_pct)) / 100
       rt_fee    = (0.0002 + 0.0005) * 1.18  (Maker entry + Taker SL exit + 18% GST)
       notional  = risk_amt / (sl_dist_pct + rt_fee)
@@ -4293,10 +4293,10 @@ def compute_fixed_rr_risk_margin_inr(
     NEVER bumps above the risk budget; returns 0.0 if resulting notional < CoinDCX ₹2,448 minimum.
     """
     if wallet_inr <= 0 or entry_px <= 0 or sl_px <= 0:
-        return 0.0, "Invalid wallet, entry, or stop-loss price for Box Fixed 1:2 R:R risk sizing."
+        return 0.0, "Invalid wallet, entry, or stop-loss price for Box Fixed 1:3 R:R risk sizing."
     sl_dist_pct = abs(float(entry_px) - float(sl_px)) / float(entry_px)
     if sl_dist_pct <= 0:
-        return 0.0, "Zero stop-loss distance for Box Fixed 1:2 R:R risk sizing."
+        return 0.0, "Zero stop-loss distance for Box Fixed 1:3 R:R risk sizing."
     lev = max(1, int(leverage or DEFAULT_LEVERAGE))
     eff_risk_pct = min(BOX_FIXED_MAX_RISK_PCT, max(0.5, float(risk_pct or DEFAULT_BOX_FIXED_RISK_PCT)))
     risk_amt = float(wallet_inr) * (eff_risk_pct / 100.0)
@@ -5080,9 +5080,9 @@ def migrate_main_row2_1coin_5x_if_needed(live_wallet: dict | None = None) -> tup
 
 def migrate_main_box_fixed_rr_if_needed() -> tuple[bool, dict]:
     """
-    One-time LIVE Main migration to Strategy #1 ('Box Fixed 1:2 R:R'):
+    One-time LIVE Main migration to Strategy #1 ('Box Fixed 1:3 R:R'):
       - Switches AutoTrade strategy mode on `main` to `box_fixed_rr` (Daily 50/200 EMA Bias +
-        Pure 2-Candle RH/RL Box Sweep + Fixed Structural SH/SL + Zero BE Trail + Fixed 100% 1:2 R:R TP +
+        Pure 2-Candle RH/RL Box Sweep + Fixed Structural SH/SL + Zero BE Trail + Fixed 100% 1:3 R:R TP +
         3.0% Default / <=5% Max Risk Sizing + Daily TP/SL Lock).
       - Strictly PRESERVES the user's current `enabled` (AutoTrade ON/OFF) switch, custom margin,
         and NEVER clears or modifies any currently open live CoinDCX positions or locks!
@@ -5635,7 +5635,9 @@ def sync_full_2entry_runner_to_position(
         if _valid_sl:
             sl_val = format_order_price(pair, _raw_sl)
             _sl_d = abs(pos_entry - sl_val)
-            _tp_raw = (pos_entry + 2.0 * _sl_d) if is_long else max(1e-8, pos_entry - 2.0 * _sl_d)
+            import strategies as _strat_rr
+            _rr_live = float(getattr(_strat_rr, "BOX_FIXED_RR_MULT", 3.0) or 3.0)
+            _tp_raw = (pos_entry + _rr_live * _sl_d) if is_long else max(1e-8, pos_entry - _rr_live * _sl_d)
             tp2_val = format_order_price(pair, _tp_raw)
             tp1_val = tp2_val
         else:
@@ -5690,7 +5692,7 @@ def sync_full_2entry_runner_to_position(
             elif o_side == opp_side and not existing_opp_side_limit:
                 existing_opp_side_limit = o
 
-    # 2. Place TP1 (50% Partial Book) opposite-side Limit Order if not already open (Strategy 3 & Box Fixed 1:2 R:R keep 100% Full Exit)
+    # 2. Place TP1 (50% Partial Book) opposite-side Limit Order if not already open (Strategy 3 & Box Fixed 1:3 R:R keep 100% Full Exit)
     tp1_order_id = ""
     tp1_qty = format_order_quantity(pair, pos_qty * 0.5) if (not use_full_s3_runner and not is_fixed_rr) else 0.0
     if (not use_full_s3_runner and not is_fixed_rr) and (tp1_qty * tp1_val * u_inr) < 2448.0 and (pos_qty * tp1_val * u_inr) >= 2448.0:
@@ -5698,7 +5700,7 @@ def sync_full_2entry_runner_to_position(
 
     if is_fixed_rr:
         tp1_order_id = "FIXED_RR_FULL_TP2"
-        status_parts.append(f"Fixed 1:2 R:R 100% Bracket TP @ ${tp2_val} (No TP1 Partial • Fixed SL @ ${sl_val}, No BE Trail)")
+        status_parts.append(f"Fixed 1:3 R:R 100% Bracket TP @ ${tp2_val} (No TP1 Partial • Fixed SL @ ${sl_val}, No BE Trail)")
     elif use_full_s3_runner:
         tp1_order_id = "STRATEGY3_FULL_RUNNER_SL_RATCHET"
         status_parts.append(f"TP1 SL-Ratchet Armed @ ${tp1_val} (100% S3 Runner)")
@@ -6179,7 +6181,7 @@ def _auto_protect_live_position_tp1_sl(pos: dict) -> None:
         # CRITICAL GUARD 1: Manual CoinDCX Trade -> NEVER touch, attach, or reinforce user's TP or SL!
         if app_rec is None:
             return
-        # CRITICAL GUARD 1B: Box Fixed 1:2 R:R -> NEVER trail SL to breakeven or ratchet TP1/halfway!
+        # CRITICAL GUARD 1B: Box Fixed 1:3 R:R -> NEVER trail SL to breakeven or ratchet TP1/halfway!
         if str(app_rec.get("strategy_id") or "") == "box_fixed_rr":
             return
 
@@ -6419,7 +6421,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             if is_fixed_rr_lock and not e1_pending:
                                 _exp_px = float((fetch_live_ticker(l_pair) or {}).get("last_price", 0.0) or 0.0)
                                 _exp_win = (_exp_px >= l_entry) if (l_dir in ("LONG", "BUY") and _exp_px > 0 and l_entry > 0) else ((_exp_px <= l_entry) if (_exp_px > 0 and l_entry > 0) else False)
-                                set_daily_session_lock("Daily Target Hit (1:2 R:R TP)" if _exp_win else "Daily Stop Loss Hit (Fixed SH/SL)", pair=l_pair)
+                                set_daily_session_lock("Daily Target Hit (1:3 R:R TP)" if _exp_win else "Daily Stop Loss Hit (Fixed SH/SL)", pair=l_pair)
                             clear_autotrade_active_lock(l_pair)
                             closed_notes.append(f"{l_pair} expired (>8h, no live pos)")
                             continue
@@ -6491,7 +6493,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             save_autotrade_config({"active_trade_lock": lock})
 
                         # Auto-heal too-near TP1 (<0.59% from Entry 1) OR attach resting TP1 limit order once a Limit Entry 1 fills
-                        # (NEVER runs for Box Fixed 1:2 R:R, which uses 100% Bracket TP2 + fixed structural SL!)
+                        # (NEVER runs for Box Fixed 1:3 R:R, which uses 100% Bracket TP2 + fixed structural SL!)
                         _cur_tp1_oid = str(lock.get("tp1_order_id", "") or "")
                         _needs_tp1_limit_attach = (_cur_tp1_oid in ("", "DAEMON_50PCT_REDUCE_AT_TP1")) and (str(lock.get("strategy_id", "box_theory")) != "ema9_retest") and (not is_fixed_rr_lock)
                         _tp1_too_near = (not is_fixed_rr_lock) and (l_entry > 0 and abs(l_tp1 - l_entry) / l_entry < 0.0059)
@@ -6587,7 +6589,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 _miss_px = float((fetch_live_ticker(l_pair) or {}).get("last_price", 0.0) or 0.0)
                                 _miss_win = (_miss_px >= l_entry) if (l_dir in ("LONG", "BUY") and _miss_px > 0 and l_entry > 0) else ((_miss_px <= l_entry) if (_miss_px > 0 and l_entry > 0) else False)
                                 set_daily_session_lock(
-                                    "Daily Target Hit (1:2 R:R TP)" if _miss_win else "Daily Stop Loss Hit (Fixed SH/SL)",
+                                    "Daily Target Hit (1:3 R:R TP)" if _miss_win else "Daily Stop Loss Hit (Fixed SH/SL)",
                                     pair=l_pair,
                                 )
                             clear_autotrade_active_lock(l_pair)
@@ -6692,7 +6694,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             sign_s = "+" if net_inr >= 0 else "-"
                             status_cell = f"{outcome_lbl} ({'+' if roe_v >= 0 else ''}{roe_v:.2f}% ROE | {sign_s}Rs.{abs(net_inr):,.0f} @ ${exit_p})"
                             _strat_names_p = {
-                                "box_fixed_rr": "Box Fixed 1:2 R:R (AutoTrade)",
+                                "box_fixed_rr": "Box Fixed 1:3 R:R (AutoTrade)",
                                 "box_theory": "Strategy 1: Box Theory Sweep (Staging Paper AutoTrade)",
                                 "ema50_200": "Strategy 4: 15m 50/200 EMA Pullback (Staging Paper AutoTrade)",
                                 "ema9_retest": "Strategy 3: 9 EMA Touch & Confirm (Staging Paper AutoTrade)",
@@ -6741,13 +6743,13 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
                             else:
                                 if is_fixed_rr_lock:
-                                    _exit_r = "Fixed 1:2 R:R Target Hit (100%)" if hit_tp2 else "Fixed Structural Stop Loss Hit"
+                                    _exit_r = "Fixed 1:3 R:R Target Hit (100%)" if hit_tp2 else "Fixed Structural Stop Loss Hit"
                                 else:
                                     _exit_r = "TP2 Target Hit" if hit_tp2 else ("Profit-Locked SL Hit" if tp1_already_hit else ("80% TP1 Breakeven SL Hit" if lock.get("tp1_80pct_be_ratcheted") else "Stop Loss Hit"))
                                 _log_paper_close(px, _exit_r)
                             if is_fixed_rr_lock:
                                 set_daily_session_lock(
-                                    "Daily Target Hit (1:2 R:R TP)" if hit_tp2 else "Daily Stop Loss Hit (Fixed SH/SL)",
+                                    "Daily Target Hit (1:3 R:R TP)" if hit_tp2 else "Daily Stop Loss Hit (Fixed SH/SL)",
                                     pair=l_pair,
                                     sync_sheet=True,
                                 )
@@ -6755,7 +6757,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
                             continue
 
-                        # Box Fixed 1:2 R:R: STRICTLY NO TP1 50% partial book, NO breakeven trail,
+                        # Box Fixed 1:3 R:R: STRICTLY NO TP1 50% partial book, NO breakeven trail,
                         # NO runner SL ratchet, and NO 6h time-stop — hold untouched until fixed TP2 or fixed SL!
                         if is_fixed_rr_lock:
                             managed_locks[l_pair] = lock
@@ -7145,7 +7147,7 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
         lock_reason = str(cfg.get("daily_session_locked_reason") or "Daily TP/SL Trade Completed")
         is_tp_lock = ("TP" in lock_reason.upper()) or ("TARGET" in lock_reason.upper())
         return True, (
-            f"Box Fixed 1:2 R:R Daily Lock ({lock_reason}): 1 resolved trade completed for {today}. "
+            f"Box Fixed 1:3 R:R Daily Lock ({lock_reason}): 1 resolved trade completed for {today}. "
             f"AutoTrade is locked until 05:30 AM IST Box refresh (00:00 UTC) (or click 'Unlock AutoTrade' in sidebar)."
         ), {
             "date": today,
@@ -7431,13 +7433,13 @@ def execute_autotrade_two_entry_signal(
     )
     if sig_strat_id not in _allowed_exec_strats:
         return False, (
-            f"AutoTrade Strategy Guard: AutoTrade only executes Box Fixed 1:2 R:R, Box Theory Sweep, or 15m 50/200 EMA Pullback; "
+            f"AutoTrade Strategy Guard: AutoTrade only executes Box Fixed 1:3 R:R, Box Theory Sweep, or 15m 50/200 EMA Pullback; "
             f"skipping {sig_strat_id} on {pair}."
         ), {"strategy_id": sig_strat_id}
     if not allow_mode_override:
         if auto_mode == "box_fixed_rr" and sig_strat_id != "box_fixed_rr":
             return False, (
-                f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is Box Fixed 1:2 R:R Only; skipping {sig_strat_id} on {pair}."
+                f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is Box Fixed 1:3 R:R Only; skipping {sig_strat_id} on {pair}."
             ), {"strategy_id": sig_strat_id, "mode": auto_mode}
         if auto_mode == "box_theory" and sig_strat_id != "box_theory":
             return False, (
@@ -7564,9 +7566,9 @@ def execute_autotrade_two_entry_signal(
     if maker_e1_px > 0:
         entry1_px = maker_e1_px
 
-    # Recompute exact 1:2 R:R TP from actual Maker Limit entry and fixed structural SH/SL stop loss
+    # Recompute exact 1:3 R:R TP from actual Maker Limit entry and fixed structural SH/SL stop loss
     if is_fixed_rr_strat and entry1_px > 0 and sl_px > 0:
-        _rr_m = float(getattr(_strat_mod, "BOX_FIXED_RR_MULT", 2.0) or 2.0)
+        _rr_m = float(getattr(_strat_mod, "BOX_FIXED_RR_MULT", 3.0) or 3.0)
         _sl_d_fx = abs(sl_px - entry1_px)
         _tp_fx = format_order_price(
             pair,
@@ -7594,7 +7596,7 @@ def execute_autotrade_two_entry_signal(
                 f"(< {_min_sl_gap * 100.0:.2f}% minimum buffer). Aborting {pair} to prevent instant stop-out."
             ), {"entry1_px": entry1_px, "sl_px": sl_px}
 
-    # Strategy #1 (Box Fixed 1:2 R:R) Risk Sizing: strictly cap single-trade SL loss at box_fixed_risk_pct
+    # Strategy #1 (Box Fixed 1:3 R:R) Risk Sizing: strictly cap single-trade SL loss at box_fixed_risk_pct
     # (3.0% default, hard capped <= 5.0% of wallet, fee-inclusive) and never exceed wallet-capped usable margin!
     _wallet_total_for_risk = float((_wallet_now or {}).get("total_inr", 0.0) or 0.0) if isinstance(_wallet_now, dict) else 0.0
     if _wallet_total_for_risk <= 0:
@@ -7708,7 +7710,7 @@ def execute_autotrade_two_entry_signal(
                     ), {"entry1_px": retry_e1_px, "sl_px": sl_px}
                 entry1_px = retry_e1_px
                 if is_fixed_rr_strat and sl_px > 0:
-                    _rr_m2 = float(getattr(_strat_mod, "BOX_FIXED_RR_MULT", 2.0) or 2.0)
+                    _rr_m2 = float(getattr(_strat_mod, "BOX_FIXED_RR_MULT", 3.0) or 3.0)
                     _sl_d_fx2 = abs(sl_px - entry1_px)
                     _tp_fx2 = format_order_price(
                         pair,
@@ -7814,7 +7816,7 @@ def execute_autotrade_two_entry_signal(
                     entry1_pending=True,
                 )
                 sync_msg = (
-                    f"Entry 1 Maker Limit Resting -> Auto-Attaches Fixed 1:2 R:R TP (${tp2_px}) & Fixed SL (${sl_px}) on Fill"
+                    f"Entry 1 Maker Limit Resting -> Auto-Attaches Fixed 1:3 R:R TP (${tp2_px}) & Fixed SL (${sl_px}) on Fill"
                     if is_fixed_rr_strat
                     else f"Entry 1 Maker Limit Resting{e2_note} -> Auto-Attaches TP1/TP2/SL on Fill"
                 )
@@ -7839,8 +7841,8 @@ def execute_autotrade_two_entry_signal(
         )
         if is_fixed_rr_strat:
             return True, (
-                f"AutoTrade Armed (Simulated): {direction} {pair} | Box Fixed 1:2 R:R "
-                f"Entry Limit: ${entry1_px} ({qty1}) | Fixed SL: ${sl_px} | Fixed 1:2 TP: ${tp2_px} @ {lev}x"
+                f"AutoTrade Armed (Simulated): {direction} {pair} | Box Fixed 1:3 R:R "
+                f"Entry Limit: ${entry1_px} ({qty1}) | Fixed SL: ${sl_px} | Fixed 1:3 TP: ${tp2_px} @ {lev}x"
             ), {"lock": lock_info}
         return True, (
             f"AutoTrade Armed (Simulated): {direction} {pair} | "
@@ -7944,7 +7946,7 @@ def _collect_fixed_rr_portfolio_candidates(
             exit_idx = idx + 1 + tp_off
             exit_p = tp_p
             tp2_hit = True
-            exit_reason = "Fixed 1:2 R:R Target Hit (100%) [Single Entry]"
+            exit_reason = "Fixed 1:3 R:R Target Hit (100%) [Single Entry]"
 
         raw_qty = (notional_inr / u_inr) / entry_p if (entry_p > 0 and u_inr > 0) else 0.0
         qty = format_order_quantity(pair, raw_qty)
