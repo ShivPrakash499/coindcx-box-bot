@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 35
+_REQUIRED_DAEMON_VERSION = 36
 ENTRY1_LIMIT_EXPIRY_SEC = 45 * 60  # Auto-cancel unfilled AutoTrade Entry 1 limit orders after 45 mins (3 x 15m candles)
 MAX_EMA_CONCURRENT_TRADES = 2      # Cap 15m 50/200 EMA to max 2 of 3 slots so >=1 slot stays open for Box Theory Sweep
 
@@ -4835,6 +4835,7 @@ _AUTOTRADE_CFG_MEM_CACHE = _PERSIST.setdefault("autotrade_cfg_cache", {"mtime": 
 # Keys that must survive a Streamlit Cloud restart (persisted per deployment to the Google Sheet)
 _DURABLE_AUTOTRADE_KEYS = (
     "enabled",
+    "recommended_autotrade_v3_migrated",
     "one_trade_per_day",
     "daily_session_enabled",
     "daily_target_pct",
@@ -5077,6 +5078,30 @@ def migrate_main_row2_1coin_5x_if_needed(live_wallet: dict | None = None) -> tup
     }
     saved = save_autotrade_config(updates, sync_sheet=True)
     return True, saved
+
+
+def migrate_recommended_autotrade_v3_if_needed() -> tuple[bool, dict]:
+    """
+    One-time switch (Main LIVE & Staging Paper) to the backtest-recommended AutoTrade setup:
+      EMA Cross Trend (7d trend + 50/200 cross -> first 50 EMA bounce, trailing 200 EMA SL) with Daily Session ON:
+      stop for the day at -3% / +6% of the day-start wallet (unlimited trades) and 1% wallet risk per trade
+      (1/3 of the 3% daily loss limit). Preserves `enabled`, margin, leverage and any open trade locks.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("recommended_autotrade_v3_migrated"):
+        return False, cfg
+    updates = {
+        "autotrade_strategy_mode": "ema_cross_trend",
+        "daily_session_enabled": True,
+        "daily_loss_pct": 3.0,
+        "daily_target_pct": 6.0,
+        "session_risk_frac": round(1.0 / 3.0, 6),
+        "one_trade_per_day": False,
+        "recommended_autotrade_v3_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=not is_staging_environment())
 
 
 def migrate_main_box_fixed_rr_if_needed() -> tuple[bool, dict]:

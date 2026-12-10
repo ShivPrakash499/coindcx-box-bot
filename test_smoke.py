@@ -1814,17 +1814,17 @@ def test_16_three_tier_main_staging_experiment_parity():
 
 
 def test_17_paper_trading_journal_fixes():
-    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v35 Tag)...")
+    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v36 Tag)...")
     import tempfile
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 35, f"Expected v35, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 36, f"Expected v36, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
         list(sl.STAGING_TRADES_HEADERS),
-        ["2026-11-26 06:01:07 IST", "B-APT_USDT", "SHORT", "0.376", "0.3883", "0.3679", "0.3484", "200", "802.47", "10x", "", "", "PAPER_AUTOTRADE_OPEN", "Strategy 1", "[v35] open", "", "", "", "", "18499.48", ""],
+        ["2026-11-26 06:01:07 IST", "B-APT_USDT", "SHORT", "0.376", "0.3883", "0.3679", "0.3484", "200", "802.47", "10x", "", "", "PAPER_AUTOTRADE_OPEN", "Strategy 1", "[v36] open", "", "", "", "", "18499.48", ""],
     ]
     updated_cells = []
     appended_rows = []
@@ -1859,7 +1859,7 @@ def test_17_paper_trading_journal_fixes():
             "net_pnl_inr": 1382.04,
             "roe_pct": 38.39,
             "is_staging_paper": True,
-            "exit_reason": "[STAGING PAPER | v35] Test",
+            "exit_reason": "[STAGING PAPER | v36] Test",
         }, return_details=True)
         assert ok_mism and len(updated_cells) == 0 and len(appended_rows) == 1, (updated_cells, appended_rows)
 
@@ -1874,11 +1874,11 @@ def test_17_paper_trading_journal_fixes():
             "net_pnl_inr": 200.0,
             "roe_pct": 24.9,
             "is_staging_paper": True,
-            "exit_reason": "[STAGING PAPER | v35] TP2 Target Hit",
+            "exit_reason": "[STAGING PAPER | v36] TP2 Target Hit",
         }, return_details=True)
         assert ok_match and len(updated_cells) == 2 and updated_cells[0][0] == 2, updated_cells
 
-    # 2. Multi-slot paper monitor + No 8h silent eviction for filled paper trades + v35 tagging (all sheet calls mocked)
+    # 2. Multi-slot paper monitor + No 8h silent eviction for filled paper trades + v36 tagging (all sheet calls mocked)
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
         closed_payloads = []
@@ -1897,7 +1897,7 @@ def test_17_paper_trading_journal_fixes():
                 "active_trade_lock": None,
             })
 
-            # Open 2 paper trades via register_app_trade_lock -> verify [v35] tag stamped
+            # Open 2 paper trades via register_app_trade_lock -> verify [v36] tag stamped
             eng.register_app_trade_lock(
                 pair="B-ETH_USDT", direction="SHORT", entry=1700.0, tp1=1680.0, tp2=1650.0, stop_loss=1750.0,
                 margin_inr=5000.0, leverage=10, qty1=0.3, mode="Staging Paper AutoTrade (Live Market)",
@@ -1908,7 +1908,7 @@ def test_17_paper_trading_journal_fixes():
                 margin_inr=5000.0, leverage=10, qty1=160.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="ema50_200",
             )
-            assert len(opened_payloads) == 2 and all("[v35]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
+            assert len(opened_payloads) == 2 and all("[v36]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
 
             # Age BOTH filled paper locks to 10 hours old (> 8h) -> MUST NOT be silently evicted!
             cfg_now = eng.get_autotrade_config()
@@ -1935,14 +1935,14 @@ def test_17_paper_trading_journal_fixes():
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
             assert len(closed_payloads) == 2, closed_payloads
-            assert all("[STAGING PAPER | v35]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
+            assert all("[STAGING PAPER | v36]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
             # Verify paper_wallet_inr settled BOTH trades accurately!
             expected_net = round(sum(float(cp["net_pnl_inr"]) for cp in closed_payloads), 2)
             cfg_end = eng.get_autotrade_config()
             assert abs(float(cfg_end["paper_realized_pnl_inr"]) - expected_net) < 0.05, (cfg_end["paper_realized_pnl_inr"], expected_net)
             assert abs(float(cfg_end["paper_wallet_inr"]) - round(20000.0 + expected_net, 2)) < 0.05, cfg_end["paper_wallet_inr"]
 
-    print("  -> PASS: Paper Trading Journal Fixes verified (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v35 Tag)!")
+    print("  -> PASS: Paper Trading Journal Fixes verified (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v36 Tag)!")
 
 
 def test_18_broken_box_acceptance_guard_and_shifted_flip():
@@ -3178,6 +3178,34 @@ def test_27_futures_conversion_rate_and_400_proxy_error_handling():
     print("  -> PASS: Official Futures USDT/INR rate (106.0), 3% fee buffer, non-masked HTTP 400 & zero 30s proxy lockout verified!")
 
 
+def test_29_recommended_autotrade_v3_migration():
+    print("\n[29/29] Testing one-time Recommended AutoTrade v3 migration (EMA Cross Trend + Daily Session -3%/+6%, 1% risk)...")
+    from unittest.mock import patch
+    import coindcx_engine as eng
+    for stg in (False, True):
+        store = {
+            "enabled": True, "single_trade_margin_inr": 12345.0, "leverage": 5,
+            "autotrade_strategy_mode": "box_fixed_rr", "recommended_autotrade_v3_migrated": False,
+            "active_trade_lock": {"pair": "B-SOL_USDT", "direction": "LONG", "entry": 100.0},
+        }
+        def _get():
+            return dict(store)
+        def _save(d, **kw):
+            store.update(d)
+            return dict(store)
+        with patch.object(eng, "is_staging_environment", return_value=stg),              patch.object(eng, "is_experiment_environment", return_value=False),              patch.object(eng, "get_autotrade_config", side_effect=_get),              patch.object(eng, "save_autotrade_config", side_effect=_save):
+            ok, cfg = eng.migrate_recommended_autotrade_v3_if_needed()
+            assert ok and cfg["autotrade_strategy_mode"] == "ema_cross_trend", cfg
+            assert cfg["daily_session_enabled"] is True and cfg["daily_loss_pct"] == 3.0 and cfg["daily_target_pct"] == 6.0, cfg
+            assert abs(cfg["session_risk_frac"] * cfg["daily_loss_pct"] - 1.0) < 1e-3, cfg
+            assert cfg["enabled"] is True and cfg["single_trade_margin_inr"] == 12345.0 and cfg["active_trade_lock"]["pair"] == "B-SOL_USDT"
+            ok2, _ = eng.migrate_recommended_autotrade_v3_if_needed()
+            assert ok2 is False, "v3 migration must run only once"
+            sess = eng.get_daily_session_settings(cfg)
+            assert sess["enabled"] and abs(sess["risk_frac"] - 1.0 / 3.0) < 1e-3, sess
+    print("  -> PASS: Recommended AutoTrade v3 migration (once, preserves enabled/margin/open locks) verified!")
+
+
 def test_28_main_box_fixed_rr_strategy1_live_and_backtest():
     """
     Verifies Strategy #1 ('Box Fixed 1:3 R:R') on `main`:
@@ -3482,6 +3510,7 @@ if __name__ == "__main__":
     test_26_one_time_sl_no_reinforcement_keep_profit_ratchets()
     test_27_futures_conversion_rate_and_400_proxy_error_handling()
     test_28_main_box_fixed_rr_strategy1_live_and_backtest()
+    test_29_recommended_autotrade_v3_migration()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

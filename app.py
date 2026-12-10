@@ -220,7 +220,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 35
+_DAEMON_VERSION = 36
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 @st.cache_resource
@@ -251,6 +251,7 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                     else:
                         coindcx_engine.migrate_main_row2_1coin_5x_if_needed()
                         coindcx_engine.migrate_main_box_fixed_rr_if_needed()
+                    coindcx_engine.migrate_recommended_autotrade_v3_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -929,6 +930,10 @@ _sb_strategy_slot.html(
 wallet_data = dict(get_cached_balance() or {})
 if _is_staging_env:
     _stg_migrated, _ = coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
+    _stg_rec_migrated, _ = coindcx_engine.migrate_recommended_autotrade_v3_if_needed()
+    if _stg_rec_migrated:
+        st.session_state.pop("sidebar_autotrade_strategy_mode", None)
+        st.session_state.pop("monitor_strategies", None)
     if _stg_migrated:
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_leverage_slider", None)
@@ -937,7 +942,8 @@ if _is_staging_env:
 elif not _is_experiment_env:
     _main_migrated, _ = coindcx_engine.migrate_main_row2_1coin_5x_if_needed(wallet_data)
     _box_fx_migrated, _ = coindcx_engine.migrate_main_box_fixed_rr_if_needed()
-    if _main_migrated or _box_fx_migrated:
+    _rec_migrated, _ = coindcx_engine.migrate_recommended_autotrade_v3_if_needed()
+    if _main_migrated or _box_fx_migrated or _rec_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
@@ -1285,7 +1291,7 @@ with _sb_strategy_slot.expander(
     _ds_c1, _ds_c2 = st.columns(2)
     _ds_tgt = _ds_c1.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_sess_cfg["target_pct"]), step=0.5, key="sb_daily_target_pct")
     _ds_loss = _ds_c2.number_input("Daily loss limit %", min_value=0.5, max_value=25.0, value=float(_sess_cfg["loss_pct"]), step=0.5, key="sb_daily_loss_pct")
-    _ds_risk_opts = [0.0, 1.0, 0.5, 0.2, 0.1]
+    _ds_risk_opts = [round(1.0 / 3.0, 6), 0.0, 1.0, 0.5, 0.2, 0.1]
     _ds_risk = st.selectbox(
         "Risk per trade", _ds_risk_opts,
         index=min(range(len(_ds_risk_opts)), key=lambda i: abs(_ds_risk_opts[i] - _sess_cfg["risk_frac"])),
@@ -5216,7 +5222,7 @@ elif active_section == "🧪 Backtest":
         _bs1, _bs2, _bs3 = st.columns(3)
         bt_session_on = _bs1.checkbox("Enable Daily Session", value=bool(_bt_sess["enabled"]), key="bt_session_on")
         bt_session_target = _bs2.number_input("Daily target %", min_value=0.5, max_value=50.0, value=float(_bt_sess["target_pct"]), step=0.5, key="bt_session_target")
-        _bt_risk_opts = [0.0, 1.0, 0.5, 0.2, 0.1]
+        _bt_risk_opts = [round(1.0 / 3.0, 6), 0.0, 1.0, 0.5, 0.2, 0.1]
         bt_session_risk = _bs3.selectbox(
             "Risk per trade", _bt_risk_opts,
             index=min(range(len(_bt_risk_opts)), key=lambda i: abs(_bt_risk_opts[i] - _bt_sess["risk_frac"])),
