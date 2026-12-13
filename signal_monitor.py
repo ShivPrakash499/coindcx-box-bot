@@ -102,6 +102,8 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str,
         return (strategy_id == "box_theory") or (strategy_id == "ema50_200" and d == "SHORT")
     if m == "box_plus_ema50_200_both":
         return strategy_id in ("box_theory", "ema50_200")
+    if m == "mtf_ema50_1d_4h_1h":
+        return strategy_id == "mtf_ema50_1d_4h_1h"
     if m == "ema_cross_fixed_rr":
         return strategy_id == "ema_cross_fixed_rr"
     if m == "ema_cross_trend":
@@ -136,6 +138,12 @@ def _note(strategy_id: str, sig: dict) -> str:
     e2 = float(sig.get("entry2_sweep", 0.0) or 0.0)
     tp1 = sig.get("tp1", 0.0)
     tp2 = sig.get("tp2", 0.0)
+    if strategy_id in getattr(strat_registry, "MTF_EMA50_STRATEGIES", ()):
+        return (
+            f"MTF 50 EMA Trend Plan (1D Bias + 4H Pullback + 1H Sniper): Enter at ${e1:,.4f} with tight 4H swing SL. "
+            f"Split Trailing Exit: close 50% when 2 consecutive 4H candles close across the 4H 50 EMA (+ move SL to breakeven), "
+            f"and trail the remaining 50% Runner until a completed 1D candle closes across the 1D 50 EMA."
+        )
     if strategy_id in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ()):
         return (
             f"EMA Cross Fixed R:R Plan (No Trend Bias): Place 100% Maker Limit Order at ${e1:,.4f}. "
@@ -315,7 +323,11 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                 if sid in ("box_theory", "atr_reversal"):
                     pair_primary_triggered = True
 
-                if float(sig.get("roe_tp1", 0.0)) < 3.0 and s.id not in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ()):
+                if (
+                    float(sig.get("roe_tp1", 0.0)) < 3.0
+                    and s.id not in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ())
+                    and s.id not in getattr(strat_registry, "MTF_EMA50_STRATEGIES", ())
+                ):
                     results.append({**row, "message": f"skipped: TP ROE ({sig.get('roe_tp1')}%) < 3% minimum"})
                     continue
 
