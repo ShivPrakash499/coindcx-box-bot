@@ -19,6 +19,7 @@ import email_notifier
 import strategies as strat_registry
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "alert_state.json")
+MTF_POSITION_STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "mtf_position_state.json")
 DEFAULT_WATCHLIST = list(eng.HIGH_VOL_FUTURES_UNIVERSE)
 COOLDOWN_MIN = 60          # per strategy + pair + direction, plus pair-level anti-spam guard
 SAME_SETUP_LOCK_MIN = 240  # 4h deduplication lock for the same setup / price zone in the same direction
@@ -67,8 +68,93 @@ def _save(state: dict) -> None:
     _MEM_STATE.update(state)
     try:
         os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-        with open(STATE_FILE, "w", encoding="utf-8") as f:
+        tmp_path = f"{STATE_FILE}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(state, f)
+        os.replace(tmp_path, STATE_FILE)
+    except Exception:
+        pass
+
+
+def load_all_mtf_position_states() -> dict:
+    """Reads all persisted MTF_SPLIT_4H_1D open position states directly from disk JSON (restart-safe)."""
+    try:
+        if os.path.exists(MTF_POSITION_STATE_FILE):
+            with open(MTF_POSITION_STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+    except Exception:
+        pass
+    return {}
+
+
+def get_mtf_position_state(pair: str) -> dict | None:
+    """Returns persisted MTF_SPLIT_4H_1D state for `pair` across app restarts, or None."""
+    if not pair:
+        return None
+    all_st = load_all_mtf_position_states()
+    rec = all_st.get(str(pair))
+    return dict(rec) if isinstance(rec, dict) else None
+
+
+def save_mtf_position_state(
+    pair: str,
+    *,
+    scaled_out: bool,
+    runner_be_price: float,
+    initial_sl: float,
+    leverage_used: int,
+    entry_ts: float,
+    direction: str = "",
+    entry_price: float = 0.0,
+    scale_out_px: float = 0.0,
+) -> dict:
+    """
+    Atomically persists open `MTF_SPLIT_4H_1D` position state to JSON so an app restart
+    never double-scales out or loses runner trailing / breakeven / initial SL / leverage state.
+    """
+    all_st = load_all_mtf_position_states()
+    prev = all_st.get(str(pair)) if isinstance(all_st.get(str(pair)), dict) else {}
+    rec = {
+        "pair": str(pair),
+        "strategy_id": "mtf_ema50_1d_4h_1h",
+        "tp1_order_id": "MTF_SPLIT_4H_1D",
+        "direction": str(direction or prev.get("direction", "")).upper(),
+        "entry_price": float(entry_price or prev.get("entry_price", 0.0) or 0.0),
+        "scaled_out": bool(scaled_out),
+        "runner_be_price": float(runner_be_price or 0.0),
+        "initial_sl": float(initial_sl or prev.get("initial_sl", 0.0) or 0.0),
+        "leverage_used": int(leverage_used or prev.get("leverage_used", 5) or 5),
+        "entry_ts": float(entry_ts or prev.get("entry_ts", 0.0) or time.time()),
+        "scale_out_px": float(scale_out_px or prev.get("scale_out_px", 0.0) or 0.0),
+        "updated_at": time.time(),
+    }
+    all_st[str(pair)] = rec
+    try:
+        os.makedirs(os.path.dirname(MTF_POSITION_STATE_FILE), exist_ok=True)
+        tmp_path = f"{MTF_POSITION_STATE_FILE}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(all_st, f, indent=2)
+        os.replace(tmp_path, MTF_POSITION_STATE_FILE)
+    except Exception:
+        pass
+    return rec
+
+
+def clear_mtf_position_state(pair: str = None) -> None:
+    """Removes closed `MTF_SPLIT_4H_1D` position state from persistent JSON store."""
+    all_st = load_all_mtf_position_states()
+    if pair is None:
+        all_st = {}
+    else:
+        all_st.pop(str(pair), None)
+    try:
+        os.makedirs(os.path.dirname(MTF_POSITION_STATE_FILE), exist_ok=True)
+        tmp_path = f"{MTF_POSITION_STATE_FILE}.tmp.{os.getpid()}"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(all_st, f, indent=2)
+        os.replace(tmp_path, MTF_POSITION_STATE_FILE)
     except Exception:
         pass
 
@@ -452,13 +538,25 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                     and not already_autotraded_setup
                     and autotrade_daily_count < MAX_DAILY_PORTFOLIO_TRADES
                 ):
-                    ok_auto, auto_msg, _ = eng.execute_autotrade_two_entry_signal(
+                    ok_auto, auto_msg, auto_meta = eng.execute_autotrade_two_entry_signal(
                         pair=pair, sig=sig, single_trade_margin_inr=margin_inr, leverage=leverage, usd_inr=usd_inr
                     )
                     autotraded = ok_auto
                     msg = f"{msg} | 🤖 {auto_msg}"
                     now_exec = time.time()
                     if ok_auto:
+                        if s.id in getattr(strat_registry, "MTF_EMA50_STRATEGIES", ()):
+                            _lk_m = (auto_meta or {}).get("lock") or {}
+                            save_mtf_position_state(
+                                pair,
+                                scaled_out=bool(_lk_m.get("scaled_out", _lk_m.get("tp1_hit", False))),
+                                runner_be_price=float(_lk_m.get("runner_be_price", 0.0) or 0.0),
+                                initial_sl=float(_lk_m.get("initial_sl", _lk_m.get("stop_loss", sig.get("stop_loss", 0.0))) or 0.0),
+                                leverage_used=int(_lk_m.get("leverage_used", _lk_m.get("leverage", sig.get("leverage_used", leverage))) or leverage),
+                                entry_ts=float(_lk_m.get("entry_ts", _lk_m.get("opened_ts", now_exec)) or now_exec),
+                                direction=str(sig.get("signal", "")),
+                                entry_price=float(_lk_m.get("entry", cur_entry) or cur_entry),
+                            )
                         open_live_pairs.add(pair)
                         open_live_bases.add(pair_base)
                         if len(open_live_bases) >= max_slots_now:

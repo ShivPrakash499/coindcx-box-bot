@@ -192,15 +192,27 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "ema_cross_fixed_rr_mult": 3.0,          # Fixed R:R multiple (>=1.0x SL) for EMA Cross Fixed R:R (No Bias)
     "ema_cross_fixed_min_sl_pct": 0.5,       # Minimum 200 EMA SL distance % for EMA Cross Fixed R:R (avoids 0.15% fee drag)
     "mtf_adx_min": 18.0,                     # MTF 1D/4H/1H: minimum 1D ADX(14) chop filter (0 = slope + whipsaw only)
-    "mtf_exit_mode": "split_4h_1d_be",       # MTF exit: "split_4h_1d_be" (50% 4H+BE / 50% 1D), "pure_1d", or "split_4h_1d"
-    "mtf_scale_out_profit_only": True,       # MTF 4H 50% scale-out only when in profit (avoids cutting losses early)
+    "mtf_exit_mode": "split_4h_1d_be",       # MTF exit: "split_4h_1d_be" (50% 4H+BE / 50% 1D), "pure_1d", "split_4h_1d", "pure_4h"
+    "mtf_scale_out_profit_only": False,      # MTF v2 default: Exact Spec (Any 4H 2-close scale-out); toggle True for profit-only
     "mtf_risk_pct": 3.0,                     # MTF single-trade SL risk % of wallet (capped <=5.0%)
+    "mtf_cost_mode": "realism",              # MTF backtest cost/funding model: "baseline", "realism", or "severe"
+    "mtf_sl_atr_buf": 0.25,                  # MTF 4H swing SL buffer (x 4H ATR14; sweepable 0.25 / 0.50 / 0.75)
 }
 MTF_EXIT_MODE_CHOICES: dict = {
     "split_4h_1d_be": "Split 4H+1D + BE Lock (50% on 2x4H Cross + 50% on 1D Cross)",
     "pure_1d": "Pure 1D 50 EMA Trail (100% Runner to 1D Cross)",
     "split_4h_1d": "Split 4H+1D (No BE Lock)",
     "pure_4h": "Pure 4H 50 EMA Exit (100% on 2x4H Cross)",
+}
+MTF_COST_MODE_CHOICES: dict = {
+    "baseline": "Baseline (Maker 0.0236% / Taker 0.059%, 0% slip, 0% funding)",
+    "realism": "Realism (Taker 0.059% x2 + 0.05%/side slip + 0.01%/8h funding)",
+    "severe": "Severe (Taker 0.059% x2 + 0.05%/side slip + 0.015%/8h funding)",
+}
+MTF_COST_MODE_PARAMS: dict[str, dict[str, float]] = {
+    "baseline": {"entry_fee": 0.0002 * 1.18, "exit_fee": 0.0005 * 1.18, "slip_per_side": 0.0, "funding_8h": 0.0},
+    "realism": {"entry_fee": 0.0005 * 1.18, "exit_fee": 0.0005 * 1.18, "slip_per_side": 0.0005, "funding_8h": 0.0001},
+    "severe": {"entry_fee": 0.0005 * 1.18, "exit_fee": 0.0005 * 1.18, "slip_per_side": 0.0005, "funding_8h": 0.00015},
 }
 TRADE_WINDOW_CHOICES: dict = {
     "": "24h (no window)",
@@ -224,6 +236,8 @@ STRATEGY_TUNING_LABELS: dict = {
     "mtf_exit_mode": "MTF 1D/4H/1H: Trailing Exit Mode",
     "mtf_scale_out_profit_only": "MTF 1D/4H/1H: 4H 50% scale-out in profit only",
     "mtf_risk_pct": "MTF 1D/4H/1H: risk per trade (% of wallet, <=5%)",
+    "mtf_cost_mode": "MTF 1D/4H/1H: Backtest Cost & Funding Model",
+    "mtf_sl_atr_buf": "MTF 1D/4H/1H: 4H swing SL buffer (x 4H ATR14)",
 }
 _TUNING_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("strategy_tuning_override", default=None)
 
@@ -247,12 +261,17 @@ def _clean_tuning(raw: dict | None) -> dict:
                     val = min(5.0, max(0.5, val))
                 elif k == "mtf_adx_min":
                     val = min(50.0, max(0.0, val))
+                elif k == "mtf_sl_atr_buf":
+                    val = min(2.0, max(0.0, val))
                 out[k] = val
             elif k == "trade_window_utc":
                 out[k] = str(v or "").strip() if str(v or "").strip() in TRADE_WINDOW_CHOICES else ""
             elif k == "mtf_exit_mode":
                 sv = str(v or "").strip()
                 out[k] = sv if sv in MTF_EXIT_MODE_CHOICES else "split_4h_1d_be"
+            elif k == "mtf_cost_mode":
+                sv = str(v or "").strip().lower()
+                out[k] = sv if sv in MTF_COST_MODE_CHOICES else "realism"
             else:
                 out[k] = "D" if str(v).strip().upper().startswith("D") else "W"
         except (TypeError, ValueError):
@@ -4101,13 +4120,51 @@ MTF_SL_ATR_BUF = 0.25
 MTF_MIN_SL_PCT = 0.50
 MTF_MAX_SL_PCT = 12.0
 MTF_FAR_TP_PCT = 35.0
+MTF_MAINT_MARGIN_BUF = 0.006  # 0.60% isolated maintenance margin buffer for CoinDCX/Binance futures
+MTF_MIN_BE_OFFSET_FRAC = 0.0025  # +0.25% minimum Runner BE offset (covers fees + funding)
+
+
+def mtf_dynamic_leverage(sl_dist_pct: float, max_leverage: int = 5) -> tuple[int, float]:
+    """
+    v2 Dynamic Leverage Cap (Liquidation Protection) based on structural 4H SL distance:
+      - sl_dist <= 7.0%        -> 5x
+      - 7.0% < sl_dist <= 10%  -> 3x
+      - 10% < sl_dist <= 12%   -> 2x
+      - Rejects (returns 0) if sl_dist > 12.0%, sl_dist < MTF_MIN_SL_PCT, or sl_dist > 0.50 * est_liq_dist.
+    Returns `(leverage_used, est_liq_dist_pct)`.
+    """
+    sl_p = float(sl_dist_pct or 0.0)
+    if sl_p < MTF_MIN_SL_PCT or sl_p > MTF_MAX_SL_PCT:
+        return 0, 0.0
+    if sl_p <= 7.0:
+        tier_lev = 5
+    elif sl_p <= 10.0:
+        tier_lev = 3
+    else:
+        tier_lev = 2
+    cap_lev = max(1, int(max_leverage or 5))
+    lev = min(tier_lev, cap_lev)
+    est_liq_dist_pct = max(0.0, ((1.0 / lev) - MTF_MAINT_MARGIN_BUF) * 100.0)
+    if sl_p > 0.50 * est_liq_dist_pct:
+        return 0, round(est_liq_dist_pct, 3)
+    return lev, round(est_liq_dist_pct, 3)
+
+
+def mtf_runner_be_offset_frac(rt_cost_frac: float = 0.00218, accrued_funding_frac: float = 0.0) -> float:
+    """
+    v2 Runner Breakeven offset: max(+0.25%, round_trip_cost + accrued_funding + 0.05%)
+    so multi-week runners never close at a net loss after funding and slippage.
+    """
+    return max(MTF_MIN_BE_OFFSET_FRAC, float(rt_cost_frac or 0.0) + max(0.0, float(accrued_funding_frac or 0.0)) + 0.0005)
 
 
 def mtf_resample_ohlcv(df_src: pd.DataFrame, bucket_ms: int) -> pd.DataFrame:
-    """Resamples lower-timeframe OHLCV (e.g. 15m) into exact UTC-aligned 1H or 4H candles."""
+    """Resamples lower-timeframe OHLCV (e.g. 15m or 1h) into exact UTC-aligned closed 1H or 4H candles."""
     if df_src is None or df_src.empty:
         return pd.DataFrame()
-    d = df_src.copy()
+    d = df_src.sort_values("timestamp").reset_index(drop=True).copy()
+    ts_arr = d["timestamp"].astype("int64").to_numpy()
+    src_step = int(np.median(np.diff(ts_arr))) if len(ts_arr) >= 2 else 0
     d["b_ts"] = (d["timestamp"].astype("int64") // int(bucket_ms)) * int(bucket_ms)
     g = (
         d.groupby("b_ts", as_index=False)
@@ -4118,11 +4175,17 @@ def mtf_resample_ohlcv(df_src: pd.DataFrame, bucket_ms: int) -> pd.DataFrame:
             low=("low", "min"),
             close=("close", "last"),
             volume=("volume", "sum"),
+            _n=("close", "count"),
         )
         .sort_values("timestamp")
         .reset_index(drop=True)
     )
-    return g
+    # Drop trailing partial bucket if source step is strictly smaller than target bucket (prevents developing-bar peek)
+    if src_step > 0 and int(bucket_ms) > src_step and len(g) >= 2:
+        expected_n = max(1, int(round(int(bucket_ms) / src_step)))
+        if int(g["_n"].iloc[-1]) < expected_n:
+            g = g.iloc[:-1].reset_index(drop=True)
+    return g.drop(columns=["_n"])
 
 
 def mtf_calc_atr(df: pd.DataFrame, period: int = 14) -> np.ndarray:
@@ -4200,15 +4263,18 @@ def mtf_daily_bias_series(
 
 
 def _closed_tf_candles(pair: str, interval: str, limit: int) -> pd.DataFrame:
-    """Fetches completed candles for 1h / 4h / 1d (drops the currently-forming last bar)."""
+    """Fetches strictly COMPLETED candles for 1h / 4h / 1d (drops any still-open developing candle)."""
     df = eng.fetch_coindcx_candles(pair=pair, interval=interval, limit=limit, sync_live_price=False)
     if df is None or df.empty:
         return pd.DataFrame()
     d = df.sort_values("timestamp").reset_index(drop=True)
-    # Drop still-forming candle based on wall-clock UTC time
+    # Strictly drop any still-forming candle whose UTC close timestamp > wall-clock UTC now
     iv_ms = {"1h": 3600_000, "4h": 14400_000, "1d": 86400_000}.get(interval, 3600_000)
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    if len(d) >= 2 and (int(d["timestamp"].iloc[-1]) + iv_ms) > now_ms:
+    closed_d = d[(d["timestamp"].astype("int64") + iv_ms) <= now_ms].reset_index(drop=True)
+    if len(closed_d) >= 2:
+        d = closed_d
+    elif len(d) >= 2:
         d = d.iloc[:-1].reset_index(drop=True)
     d["EMA50"] = d["close"].astype(float).ewm(span=50, adjust=False).mean()
     d["ATR14"] = mtf_calc_atr(d, 14)
@@ -4225,17 +4291,18 @@ def live_mtf_ema50_exit_check(
     """
     Live/Paper Step 4 exit evaluator for `mtf_ema50_1d_4h_1h`:
       - scale_out_50: True when 2 consecutive completed 4H candles closed across 4H 50 EMA against trade
-                      (honoring `mtf_scale_out_profit_only` and `mtf_exit_mode`).
+                      (honoring `mtf_scale_out_profit_only`, default False = Exact Spec / Any 4H).
       - full_exit_1d: True when latest completed 1D candle closed across 1D 50 EMA against trade.
-      - be_sl: Suggested breakeven SL (+0.12% fee cover) for remaining 50% runner after 4H scale-out.
+      - be_sl: Dynamic breakeven SL (>= +0.25% or rt_cost + accrued_funding + 0.05%) for remaining 50% runner.
     """
     res = {"scale_out_50": False, "full_exit_1d": False, "be_sl": 0.0, "reason": ""}
     try:
         tuning = get_strategy_tuning()
         exit_mode = str(tuning.get("mtf_exit_mode") or "split_4h_1d_be")
-        profit_only = bool(tuning.get("mtf_scale_out_profit_only", True))
+        profit_only = bool(tuning.get("mtf_scale_out_profit_only", False))
         side = 1 if is_long else -1
-        opened_ms = int(float(opened_ts or 0.0) * 1000)
+        opened_s = float(opened_ts or 0.0)
+        opened_ms = int(opened_s * 1000)
 
         # 1. Check 1D 50 EMA Runner Exit (completed Daily candle)
         df1d = _closed_tf_candles(pair, "1d", 120)
@@ -4250,7 +4317,7 @@ def live_mtf_ema50_exit_check(
                     return res
 
         # 2. Check 4H 2-Consecutive-Close 50% Scale-Out
-        if (not already_scaled_out) and exit_mode in ("split_4h_1d", "split_4h_1d_be"):
+        if (not already_scaled_out) and exit_mode in ("split_4h_1d", "split_4h_1d_be", "pure_4h"):
             df4h = _closed_tf_candles(pair, "4h", 120)
             if df4h is not None and len(df4h) >= 55:
                 c_prev = df4h.iloc[-2]
@@ -4264,9 +4331,17 @@ def live_mtf_ema50_exit_check(
                     cur_px = float(c_last["close"])
                     in_prof = (side * (cur_px - float(entry_px or 0.0)) > 0) if entry_px > 0 else False
                     if two_against and (not profit_only or in_prof):
+                        if exit_mode == "pure_4h":
+                            res["full_exit_1d"] = True
+                            res["reason"] = f"Pure 4H Exit: 2 consecutive 4H closes crossed 4H 50 EMA (${float(c_last['EMA50']):,.4f})"
+                            return res
                         res["scale_out_50"] = True
                         if exit_mode == "split_4h_1d_be" and entry_px > 0 and in_prof:
-                            res["be_sl"] = eng.round_asset_price(entry_px * (1.0 + side * 0.0012), entry_px)
+                            held_hrs = max(0.0, (time.time() - opened_s) / 3600.0) if opened_s > 0 else 0.0
+                            accrued_fund = int(held_hrs // 8.0) * 0.0001
+                            rt_cost = (0.0005 + 0.0005) * 1.18 + 0.0010
+                            be_off = mtf_runner_be_offset_frac(rt_cost_frac=rt_cost, accrued_funding_frac=accrued_fund)
+                            res["be_sl"] = eng.round_asset_price(entry_px * (1.0 + side * be_off), entry_px)
                         res["reason"] = f"2 consecutive 4H closes crossed 4H 50 EMA (${float(c_last['EMA50']):,.4f})"
     except Exception:
         pass
@@ -4431,16 +4506,21 @@ class MtfEma50TrendStrategy(Strategy):
             out["trigger_reason"] = out["setup"]
             return self._stamp(out)
 
-        # Step 2B: Tight Structural SL behind nearest 4H swing high/low + 0.25x 4H ATR14
+        # Step 2B: Tight Structural SL behind nearest 4H swing high/low + configurable 4H ATR14 buffer
+        sl_atr_buf = float(get_strategy_tuning().get("mtf_sl_atr_buf", MTF_SL_ATR_BUF))
         if b_side == 1:
-            raw_sl = min(float(lv["SWING_4H_LOW"]), float(df1h["low"].iloc[-4:].min())) - MTF_SL_ATR_BUF * atr_4h
+            raw_sl = min(float(lv["SWING_4H_LOW"]), float(df1h["low"].iloc[-4:].min())) - sl_atr_buf * atr_4h
             sl_dist_pct = (entry_raw - raw_sl) / entry_raw * 100.0
         else:
-            raw_sl = max(float(lv["SWING_4H_HIGH"]), float(df1h["high"].iloc[-4:].max())) + MTF_SL_ATR_BUF * atr_4h
+            raw_sl = max(float(lv["SWING_4H_HIGH"]), float(df1h["high"].iloc[-4:].max())) + sl_atr_buf * atr_4h
             sl_dist_pct = (raw_sl - entry_raw) / entry_raw * 100.0
 
-        if raw_sl <= 0 or sl_dist_pct < MTF_MIN_SL_PCT or sl_dist_pct > MTF_MAX_SL_PCT:
-            out["setup"] = f"SKIP: 4H Swing SL {sl_dist_pct:.2f}% outside [{MTF_MIN_SL_PCT:.1f}%, {MTF_MAX_SL_PCT:.1f}%]"
+        dyn_lev, est_liq_dist_pct = mtf_dynamic_leverage(sl_dist_pct, max_leverage=min(5, int(leverage or 5)))
+        if raw_sl <= 0 or dyn_lev <= 0:
+            out["setup"] = (
+                f"SKIP: 4H Swing SL {sl_dist_pct:.2f}% rejected by v2 Dynamic Leverage / Liquidation Guard "
+                f"(allowed [{MTF_MIN_SL_PCT:.1f}%, {MTF_MAX_SL_PCT:.1f}%], <= 50% est. liq dist)"
+            )
             out["trigger_reason"] = out["setup"]
             return self._stamp(out)
 
@@ -4453,7 +4533,8 @@ class MtfEma50TrendStrategy(Strategy):
         reason = (
             f"1D {bias_str} (50 EMA ${e50_1d:,.2f}, ADX {lv['ADX14_1D']}) | "
             f"4H Pullback @ 4H 50 EMA (${e50_4h:,.2f}) | 1H Sniper Close {'above' if b_side == 1 else 'below'} 1H 50 EMA (${e50_1h:,.2f}) | "
-            f"4H Swing SL ${stop:,.4f} ({sl_dist_pct:.2f}%) | Split Exit: 50% on 2x4H Cross + BE -> 50% on 1D 50 EMA"
+            f"4H Swing SL ${stop:,.4f} ({sl_dist_pct:.2f}% @ {dyn_lev}x dyn lev, est liq {est_liq_dist_pct:.1f}%) | "
+            f"Split Exit: 50% on 2x4H Cross + BE -> 50% on 1D 50 EMA"
         )
         out.update({
             "signal": d, "signal_kind": "MTF_EMA50_SNIPER",
@@ -4462,8 +4543,10 @@ class MtfEma50TrendStrategy(Strategy):
             "setup": f"{'BUY (Long)' if d == 'LONG' else 'SELL (Short)'}: MTF 1D/4H/1H 50 EMA Sniper ({session['name']})",
             "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1_ref, "tp2": tp2_far,
             "mtf_split_exit": True,
+            "leverage_used": dyn_lev,
+            "est_liq_dist_pct": est_liq_dist_pct,
         })
-        out.update(position_metrics(pair, entry, stop, tp1_ref, tp2_far, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+        out.update(position_metrics(pair, entry, stop, tp1_ref, tp2_far, margin_inr, dyn_lev, usd_inr, entry2_sweep=0.0))
         return self._stamp(out)
 
     def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):

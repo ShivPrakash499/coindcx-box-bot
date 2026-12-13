@@ -1135,6 +1135,8 @@ def _render_strategy_tuning_inputs(prefix: str, base: dict) -> dict:
                 _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=50.0, value=float(_cur), step=1.0, key=f"{prefix}_{_k}"))
             elif _k == "mtf_risk_pct":
                 _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.5, max_value=5.0, value=min(5.0, max(0.5, float(_cur))), step=0.5, key=f"{prefix}_{_k}"))
+            elif _k == "mtf_sl_atr_buf":
+                _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=2.0, value=min(2.0, max(0.0, float(_cur))), step=0.25, key=f"{prefix}_{_k}"))
             else:
                 _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=10.0, value=float(_cur), step=0.25, key=f"{prefix}_{_k}"))
         elif _k == "mtf_exit_mode":
@@ -1142,6 +1144,12 @@ def _render_strategy_tuning_inputs(prefix: str, base: dict) -> dict:
             _out[_k] = _col.selectbox(
                 _lbls.get(_k, _k), _mopts, index=_mopts.index(_cur) if _cur in _mopts else 0,
                 format_func=lambda v: getattr(strategy_registry, "MTF_EXIT_MODE_CHOICES", {}).get(v, v), key=f"{prefix}_{_k}",
+            )
+        elif _k == "mtf_cost_mode":
+            _copts = list(getattr(strategy_registry, "MTF_COST_MODE_CHOICES", {}).keys()) or ["realism", "baseline", "severe"]
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _copts, index=_copts.index(_cur) if _cur in _copts else 0,
+                format_func=lambda v: getattr(strategy_registry, "MTF_COST_MODE_CHOICES", {}).get(v, v), key=f"{prefix}_{_k}",
             )
         elif _k == "trade_window_utc":
             _wopts = list(strategy_registry.TRADE_WINDOW_CHOICES.keys())
@@ -5180,6 +5188,7 @@ elif active_section == "🧪 Backtest":
     _bt_scope_opts = [
         "All 12 High-Vol Movers",
         "Top-5 High-Volume Majors (BTC, ETH, SOL, XRP, DOGE)",
+        "Top-4 High-Beta (ETH, SOL, DOGE, XRP)",
         "Single Coin (Independent Test)",
     ]
     bt_coin_scope = _sc1.selectbox(
@@ -5187,10 +5196,11 @@ elif active_section == "🧪 Backtest":
         _bt_scope_opts,
         index=0,
         key="bt_coin_scope",
-        help="Run across all 12 High-Vol Movers, the Top-5 High-Volume Majors (best for MTF 1D/4H/1H), or a single coin independently (e.g. ETH).",
+        help="Run across all 12 High-Vol Movers, Top-5 Majors, Top-4 High-Beta (ETH/SOL/DOGE/XRP), or a single coin independently (e.g. ETH).",
     )
     _single_pool = list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE)
     _eth_idx = _single_pool.index("B-ETH_USDT") if "B-ETH_USDT" in _single_pool else 0
+    _bt_same_dir_cap = None
     if bt_coin_scope == "Single Coin (Independent Test)":
         bt_single_coin = _sc2.selectbox(
             "Single Coin to Backtest",
@@ -5201,12 +5211,24 @@ elif active_section == "🧪 Backtest":
         )
         _bt_pairs = [bt_single_coin]
         _bt_scope_lbl = f"{clean_sym(bt_single_coin)} Solo"
-    elif bt_coin_scope.startswith("Top-5"):
-        _bt_pairs = list(getattr(coindcx_engine, "MTF_TOP5_MAJORS", ["B-BTC_USDT", "B-ETH_USDT", "B-SOL_USDT", "B-XRP_USDT", "B-DOGE_USDT"]))
-        _bt_scope_lbl = "Top-5 High-Vol Majors"
     else:
-        _bt_pairs = list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE)
-        _bt_scope_lbl = "All 12 High-Vol Movers"
+        _sd_choice = _sc2.selectbox(
+            "Max Same-Direction Slots (Correlated Cap)",
+            [None, 2, 1],
+            index=0,
+            format_func=lambda v: "No Cap" if v is None else f"Max {v} Same-Direction",
+            key="bt_max_same_dir_slots",
+        )
+        _bt_same_dir_cap = _sd_choice
+        if bt_coin_scope.startswith("Top-5"):
+            _bt_pairs = list(getattr(coindcx_engine, "MTF_TOP5_MAJORS", ["B-BTC_USDT", "B-ETH_USDT", "B-SOL_USDT", "B-XRP_USDT", "B-DOGE_USDT"]))
+            _bt_scope_lbl = "Top-5 High-Vol Majors"
+        elif bt_coin_scope.startswith("Top-4"):
+            _bt_pairs = list(getattr(coindcx_engine, "MTF_TOP4_HIGHBETA", ["B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT"]))
+            _bt_scope_lbl = "Top-4 High-Beta"
+        else:
+            _bt_pairs = list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE)
+            _bt_scope_lbl = "All 12 High-Vol Movers"
 
     st.caption(
         f"**Selected Mode:** `{_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)}` • "
@@ -5233,6 +5255,7 @@ elif active_section == "🧪 Backtest":
                 strategy_tuning=bt_strategy_tuning,
                 session_target_pct=float(bt_session_target) if bt_session_on else 0.0,
                 session_risk_frac=float(bt_session_risk) if bt_session_on else 0.0,
+                max_same_dir_slots=_bt_same_dir_cap,
             )
             st.session_state["bt_portfolio_1slot"] = port_res
 
