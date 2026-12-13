@@ -194,9 +194,16 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "mtf_adx_min": 18.0,                     # MTF 1D/4H/1H: minimum 1D ADX(14) chop filter (0 = slope + whipsaw only)
     "mtf_exit_mode": "split_4h_1d_be",       # MTF exit: "split_4h_1d_be" (50% 4H+BE / 50% 1D), "pure_1d", "split_4h_1d", "pure_4h"
     "mtf_scale_out_profit_only": False,      # MTF v2 default: Exact Spec (Any 4H 2-close scale-out); toggle True for profit-only
-    "mtf_risk_pct": 3.0,                     # MTF single-trade SL risk % of wallet (capped <=5.0%)
+    "mtf_risk_pct": 2.0,                     # MTF v2 approved default: 2.0% wallet risk per trade (capped <=5.0%)
     "mtf_cost_mode": "realism",              # MTF backtest cost/funding model: "baseline", "realism", or "severe"
-    "mtf_sl_atr_buf": 0.25,                  # MTF 4H swing SL buffer (x 4H ATR14; sweepable 0.25 / 0.50 / 0.75)
+    "mtf_sl_atr_buf": 0.50,                  # MTF v2 approved default: 0.50x 4H ATR14 swing SL buffer (Realism PF 3.62, 5.0% DD on ETH)
+    "mtf_autotrade_universe": "eth_solo",    # MTF v2 AutoTrade scope: "eth_solo" (B-ETH_USDT only), "top4_highbeta", "top5_majors", or "all_12"
+}
+MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
+    "eth_solo": "ETH Solo (B-ETH_USDT only — Recommended)",
+    "top4_highbeta": "Top-4 High-Beta (ETH, SOL, DOGE, XRP)",
+    "top5_majors": "Top-5 High-Vol Majors (BTC, ETH, SOL, XRP, DOGE)",
+    "all_12": "All 12 High-Vol Watchlist Coins",
 }
 MTF_EXIT_MODE_CHOICES: dict = {
     "split_4h_1d_be": "Split 4H+1D + BE Lock (50% on 2x4H Cross + 50% on 1D Cross)",
@@ -238,6 +245,7 @@ STRATEGY_TUNING_LABELS: dict = {
     "mtf_risk_pct": "MTF 1D/4H/1H: risk per trade (% of wallet, <=5%)",
     "mtf_cost_mode": "MTF 1D/4H/1H: Backtest Cost & Funding Model",
     "mtf_sl_atr_buf": "MTF 1D/4H/1H: 4H swing SL buffer (x 4H ATR14)",
+    "mtf_autotrade_universe": "MTF 1D/4H/1H: AutoTrade Coin Scope",
 }
 _TUNING_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("strategy_tuning_override", default=None)
 
@@ -272,6 +280,9 @@ def _clean_tuning(raw: dict | None) -> dict:
             elif k == "mtf_cost_mode":
                 sv = str(v or "").strip().lower()
                 out[k] = sv if sv in MTF_COST_MODE_CHOICES else "realism"
+            elif k == "mtf_autotrade_universe":
+                sv = str(v or "").strip().lower()
+                out[k] = sv if sv in MTF_AUTOTRADE_UNIVERSE_CHOICES else "eth_solo"
             else:
                 out[k] = "D" if str(v).strip().upper().startswith("D") else "W"
         except (TypeError, ValueError):
@@ -4116,12 +4127,24 @@ MTF_ZONE_ATR_MULT = 0.50
 MTF_ZONE_LOOKBACK_4H = 3
 MTF_MAX_EXT_ATR_4H = 2.0
 MTF_SL_SWING_4H = 4
-MTF_SL_ATR_BUF = 0.25
+MTF_SL_ATR_BUF = 0.50
 MTF_MIN_SL_PCT = 0.50
 MTF_MAX_SL_PCT = 12.0
 MTF_FAR_TP_PCT = 35.0
 MTF_MAINT_MARGIN_BUF = 0.006  # 0.60% isolated maintenance margin buffer for CoinDCX/Binance futures
 MTF_MIN_BE_OFFSET_FRAC = 0.0025  # +0.25% minimum Runner BE offset (covers fees + funding)
+
+
+def mtf_allowed_autotrade_pairs(universe_key: str | None = None) -> tuple[str, ...]:
+    """Returns allowed AutoTrade pairs for `mtf_ema50_1d_4h_1h` (v2 default: ETH Solo = B-ETH_USDT only)."""
+    uk = str(universe_key or get_strategy_tuning().get("mtf_autotrade_universe") or "eth_solo").strip().lower()
+    if uk == "top4_highbeta":
+        return ("B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT")
+    if uk == "top5_majors":
+        return ("B-BTC_USDT", "B-ETH_USDT", "B-SOL_USDT", "B-XRP_USDT", "B-DOGE_USDT")
+    if uk == "all_12":
+        return tuple(getattr(eng, "HIGH_VOL_FUTURES_UNIVERSE", ("B-ETH_USDT",)))
+    return ("B-ETH_USDT",)
 
 
 def mtf_dynamic_leverage(sl_dist_pct: float, max_leverage: int = 5) -> tuple[int, float]:

@@ -189,7 +189,12 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str,
     if m == "box_plus_ema50_200_both":
         return strategy_id in ("box_theory", "ema50_200")
     if m == "mtf_ema50_1d_4h_1h":
-        return strategy_id == "mtf_ema50_1d_4h_1h"
+        if strategy_id != "mtf_ema50_1d_4h_1h":
+            return False
+        if pair:
+            allowed_bases = {_canon_pair(x) for x in strat_registry.mtf_allowed_autotrade_pairs()}
+            return _canon_pair(pair) in allowed_bases
+        return True
     if m == "ema_cross_fixed_rr":
         return strategy_id == "ema_cross_fixed_rr"
     if m == "ema_cross_trend":
@@ -280,7 +285,10 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
     send = bool(send) and email_cfg_enabled
 
     if not pairs:
-        pairs = eng.get_high_volatility_watchlist(top_n=12)
+        if auto_mode == "mtf_ema50_1d_4h_1h":
+            pairs = list(strat_registry.mtf_allowed_autotrade_pairs())
+        else:
+            pairs = eng.get_high_volatility_watchlist(top_n=12)
     else:
         # Rank user-supplied pairs by live 24h volatility so highest-volatility movers get first priority
         vol_order = {m["pair"]: idx for idx, m in enumerate(eng.fetch_top_volatility_movers(pairs, top_n=len(pairs)))}

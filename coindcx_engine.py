@@ -4819,6 +4819,8 @@ _DURABLE_AUTOTRADE_KEYS = (
     "paper_pending_morning_reset",
     "staging_row2_30k_5x_migrated",
     "main_row2_1coin_5x_migrated",
+    "mtf_ema50_v2_eth_solo_migrated",
+    "strategy_tuning",
     "synced_from_main_at",
     "active_trade_lock",
     "active_trade_locks",
@@ -5027,6 +5029,42 @@ def migrate_main_row2_1coin_5x_if_needed(live_wallet: dict | None = None) -> tup
         "autotrade_strategy_mode": "box_plus_ema50_200_regime",
         "regime_mode_migrated_v33": True,
         "main_row2_1coin_5x_migrated": True,
+    }
+    saved = save_autotrade_config(updates, sync_sheet=True)
+    return True, saved
+
+
+def migrate_mtf_ema50_v2_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent migration for `staging` (Paper AutoTrade) and `main` (Live AutoTrade)
+    activating the validated MTF 50 EMA v2 ETH Solo setup:
+      - Strategy Mode: `mtf_ema50_1d_4h_1h` (1D Bias + Chop • 4H Pullback & 50% Exit • 1H Sniper)
+      - AutoTrade Coin Scope: `eth_solo` (`B-ETH_USDT` only, 1-Slot)
+      - Risk Sizing: `2.0%` wallet risk per trade + Dynamic Leverage (`5x/3x/2x`)
+      - 4H Swing SL Buffer: `0.50x 4H ATR14`, Exact Spec Any-4H scale-out (`mtf_scale_out_profit_only=False`)
+      - Strictly PRESERVES user's `enabled` / `paper_autotrade_enabled` switch, custom margin,
+        and NEVER clears or modifies any currently open live/paper positions or locks!
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("mtf_ema50_v2_eth_solo_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning.update({
+        "mtf_adx_min": 18.0,
+        "mtf_exit_mode": "split_4h_1d_be",
+        "mtf_scale_out_profit_only": False,
+        "mtf_risk_pct": 2.0,
+        "mtf_cost_mode": "realism",
+        "mtf_sl_atr_buf": 0.50,
+        "mtf_autotrade_universe": "eth_solo",
+    })
+    updates = {
+        "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+        "leverage": DEFAULT_LEVERAGE,
+        "strategy_tuning": cur_tuning,
+        "mtf_ema50_v2_eth_solo_migrated": True,
     }
     saved = save_autotrade_config(updates, sync_sheet=True)
     return True, saved
@@ -7537,6 +7575,13 @@ def execute_autotrade_two_entry_signal(
             return False, (
                 f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is MTF 50 EMA (1D/4H/1H); skipping {sig_strat_id} on {pair}."
             ), {"strategy_id": sig_strat_id, "mode": auto_mode}
+        if sig_strat_id == "mtf_ema50_1d_4h_1h":
+            _mtf_allowed = _strat_mod.mtf_allowed_autotrade_pairs()
+            if pair not in _mtf_allowed:
+                return False, (
+                    f"MTF AutoTrade Universe Guard ({_strat_mod.get_strategy_tuning().get('mtf_autotrade_universe', 'eth_solo')}): "
+                    f"MTF AutoTrade is scoped to {', '.join(_mtf_allowed)}; skipping {pair}."
+                ), {"strategy_id": sig_strat_id, "pair": pair, "allowed_pairs": list(_mtf_allowed)}
         if auto_mode == "ema_cross_fixed_rr" and sig_strat_id != "ema_cross_fixed_rr":
             return False, (
                 f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is EMA Cross Fixed R:R; skipping {sig_strat_id} on {pair}."
@@ -10057,6 +10102,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "reset_staging_paper_wallet_fresh": reset_staging_paper_wallet_fresh,
             "migrate_staging_row2_fresh_start_if_needed": migrate_staging_row2_fresh_start_if_needed,
             "migrate_main_row2_1coin_5x_if_needed": migrate_main_row2_1coin_5x_if_needed,
+            "migrate_mtf_ema50_v2_if_needed": migrate_mtf_ema50_v2_if_needed,
             "rebalance_staging_paper_wallet_if_due": rebalance_staging_paper_wallet_if_due,
             "sync_setup_from_main": sync_setup_from_main,
             "check_live_daily_loss_stop": check_live_daily_loss_stop,

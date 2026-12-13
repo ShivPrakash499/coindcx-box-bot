@@ -247,9 +247,11 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                 if signal_monitor and not _is_exp_worker:
                     if _is_stg_worker:
                         coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
+                        coindcx_engine.migrate_mtf_ema50_v2_if_needed()
                         coindcx_engine.rebalance_staging_paper_wallet_if_due()
                     else:
                         coindcx_engine.migrate_main_row2_1coin_5x_if_needed()
+                        coindcx_engine.migrate_mtf_ema50_v2_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -257,14 +259,18 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                     m_inr = float(auto_cfg.get("single_trade_margin_inr") or rot.get("margin_inr", _fallback_m_w))
                     lev = int(auto_cfg.get("leverage") or _def_lev_w)
                     u_inr = float(coindcx_engine.get_coindcx_live_usdt_inr_rate())
-                    watch_pairs = coindcx_engine.get_high_volatility_watchlist(top_n=12)
+                    _auto_mode_w = strategy_registry.resolve_autotrade_mode(auto_cfg.get("autotrade_strategy_mode"))
+                    watch_pairs = (
+                        list(strategy_registry.mtf_allowed_autotrade_pairs())
+                        if _auto_mode_w == "mtf_ema50_1d_4h_1h"
+                        else coindcx_engine.get_high_volatility_watchlist(top_n=12)
+                    )
                     _auto_flag = (
                         bool(auto_cfg.get("paper_autotrade_enabled", True))
                         if _is_stg_worker
                         else bool(auto_cfg.get("enabled", False))
                     )
                     _send_flag = bool(auto_cfg.get("email_alerts_enabled", False if _is_stg_worker else True))
-                    _auto_mode_w = strategy_registry.resolve_autotrade_mode(auto_cfg.get("autotrade_strategy_mode"))
                     _safe_scan_and_alert(
                         pairs=watch_pairs,
                         margin_inr=m_inr,
@@ -928,14 +934,16 @@ _sb_strategy_slot.html(
 wallet_data = dict(get_cached_balance() or {})
 if _is_staging_env:
     _stg_migrated, _ = coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
-    if _stg_migrated:
+    _mtf_migrated, _ = coindcx_engine.migrate_mtf_ema50_v2_if_needed()
+    if _stg_migrated or _mtf_migrated:
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_leverage_slider", None)
         st.session_state.pop("sidebar_autotrade_strategy_mode", None)
     coindcx_engine.rebalance_staging_paper_wallet_if_due()
 elif not _is_experiment_env:
     _main_migrated, _ = coindcx_engine.migrate_main_row2_1coin_5x_if_needed(wallet_data)
-    if _main_migrated:
+    _mtf_migrated, _ = coindcx_engine.migrate_mtf_ema50_v2_if_needed()
+    if _main_migrated or _mtf_migrated:
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_leverage_slider", None)
         st.session_state.pop("sidebar_autotrade_strategy_mode", None)
@@ -1150,6 +1158,12 @@ def _render_strategy_tuning_inputs(prefix: str, base: dict) -> dict:
             _out[_k] = _col.selectbox(
                 _lbls.get(_k, _k), _copts, index=_copts.index(_cur) if _cur in _copts else 0,
                 format_func=lambda v: getattr(strategy_registry, "MTF_COST_MODE_CHOICES", {}).get(v, v), key=f"{prefix}_{_k}",
+            )
+        elif _k == "mtf_autotrade_universe":
+            _uopts = list(getattr(strategy_registry, "MTF_AUTOTRADE_UNIVERSE_CHOICES", {}).keys()) or ["eth_solo", "top4_highbeta", "top5_majors", "all_12"]
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _uopts, index=_uopts.index(_cur) if _cur in _uopts else 0,
+                format_func=lambda v: getattr(strategy_registry, "MTF_AUTOTRADE_UNIVERSE_CHOICES", {}).get(v, v), key=f"{prefix}_{_k}",
             )
         elif _k == "trade_window_utc":
             _wopts = list(strategy_registry.TRADE_WINDOW_CHOICES.keys())

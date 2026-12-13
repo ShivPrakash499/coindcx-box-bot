@@ -3302,7 +3302,12 @@ def test_29_mtf_ema50_1d_4h_1h_strategy():
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_adx_min"] == 18.0
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_exit_mode"] == "split_4h_1d_be"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_profit_only"] is False
-    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"] == 3.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"] == 2.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_sl_atr_buf"] == 0.50
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_autotrade_universe"] == "eth_solo"
+    assert st_mod.mtf_allowed_autotrade_pairs() == ("B-ETH_USDT",)
+    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-ETH_USDT") is True
+    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-SOL_USDT") is False
     assert eng.MTF_TOP4_HIGHBETA == ["B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT"]
 
     # 1B. v2 Dynamic Leverage Step-Down (5x / 3x / 2x + >12% / >50% liq dist rejection) & Dynamic BE Offset
@@ -3435,6 +3440,15 @@ def test_29_mtf_ema50_1d_4h_1h_strategy():
                 assert ok_w and int(meta_w["lock"]["leverage_used"]) == 3, (ok_w, msg_w, meta_w)
             eng.clear_autotrade_active_lock("B-ETH_USDT")
 
+            # Non-ETH pair MUST be blocked by ETH Solo AutoTrade Universe Guard even when portfolio slot is free!
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.99, "ask": 100.01}):
+                ok_non_eth, msg_non_eth, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-SOL_USDT",
+                    sig={"signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h", "mtf_split_exit": True, "entry": 100.0, "stop_loss": 104.0, "tp1": 92.0, "tp2": 65.0, "levels": {"MTF_BIAS": "BEARISH"}},
+                    single_trade_margin_inr=30000.0, leverage=5,
+                )
+                assert ok_non_eth is False and "MTF AutoTrade Universe Guard" in msg_non_eth, (ok_non_eth, msg_non_eth)
+
             # Normal SL (4.0%) -> 5x dynamic leverage + persistent JSON state check
             sig_mtf = {
                 "signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h",
@@ -3450,7 +3464,18 @@ def test_29_mtf_ema50_1d_4h_1h_strategy():
                 lk_m = meta_e["lock"]
                 assert lk_m["tp1_order_id"] == "MTF_SPLIT_4H_1D" and abs(float(lk_m["stop_loss"]) - 1664.0) < 0.2, lk_m
                 assert int(lk_m["leverage_used"]) == 5 and abs(float(lk_m["initial_sl"]) - 1664.0) < 0.2, lk_m
-                assert 3500.0 <= float(lk_m["margin_inr"]) <= 5200.0, lk_m
+                # 2% risk of 30,000 = 600 INR / (4% SL + 0.218% realism cost) / 5x ~= 2,845 INR margin
+                assert 2200.0 <= float(lk_m["margin_inr"]) <= 3600.0, lk_m
+
+            # One-time idempotent migration helper sets MTF v2 ETH Solo 2% / 0.50x ATR and preserves active lock!
+            mig_ok1, mig_cfg = eng.migrate_mtf_ema50_v2_if_needed()
+            assert mig_ok1 is True and mig_cfg["autotrade_strategy_mode"] == "mtf_ema50_1d_4h_1h"
+            assert float(mig_cfg["strategy_tuning"]["mtf_risk_pct"]) == 2.0
+            assert float(mig_cfg["strategy_tuning"]["mtf_sl_atr_buf"]) == 0.50
+            assert mig_cfg["strategy_tuning"]["mtf_autotrade_universe"] == "eth_solo"
+            assert "B-ETH_USDT" in eng._get_active_locks_map()  # never clears open locks!
+            mig_ok2, _ = eng.migrate_mtf_ema50_v2_if_needed()
+            assert mig_ok2 is False  # idempotent!
 
             lk_m = dict(eng._get_active_locks_map()["B-ETH_USDT"])
             lk_m["opened_ts"] = time.time() - 7200
