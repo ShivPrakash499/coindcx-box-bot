@@ -9319,6 +9319,1332 @@ def run_mtf_ema50_portfolio_backtest(
     }
 
 
+# ==============================================================================================
+# Experimental MTF Daytrade A/B Engines (Option A: 4H/1H/15m Short-Swing | Option B: 1H/15m/5m Intraday)
+# Isolated on `experiment-mtf-daytrade-ab`; does NOT alter proven `mtf_ema50_1d_4h_1h`.
+# ==============================================================================================
+
+def _mtf_daytrade_summary_metrics(
+    trades: list[dict],
+    wallet_start: float,
+    ending_wallet: float,
+    max_dd_pct: float,
+    window_days: float,
+) -> dict:
+    """Computes unified Realism telemetry for Option A, Option B, and 1D/4H/1H benchmark comparisons."""
+    tot = len(trades)
+    wins = [t for t in trades if t["is_win"]]
+    losses = [t for t in trades if not t["is_win"]]
+    gp_net = sum(float(t["net_pnl_inr"]) for t in wins)
+    gl_net = abs(sum(float(t["net_pnl_inr"]) for t in losses))
+    pf = round(gp_net / gl_net, 2) if gl_net > 0 else (99.0 if gp_net > 0 else 0.0)
+    wr = round(len(wins) / tot * 100.0, 1) if tot else 0.0
+    net_profit = round(sum(float(t["net_pnl_inr"]) for t in trades), 2)
+    wallet_roi = round(((ending_wallet - wallet_start) / wallet_start) * 100.0, 2) if wallet_start > 0 else 0.0
+    total_exch_fees = round(sum(float(t.get("exchange_fees_inr", 0.0) or 0.0) for t in trades), 2)
+    total_slip = round(sum(float(t.get("slippage_inr", 0.0) or 0.0) for t in trades), 2)
+    total_fees = round(sum(float(t.get("fees_inr", 0.0) or 0.0) for t in trades), 2)
+    total_funding = round(sum(float(t.get("funding_inr", 0.0) or 0.0) for t in trades), 2)
+    total_friction = round(total_fees + total_funding, 2)
+    pre_cost_gross_pnl = round(sum(float(t.get("gross_pnl_inr", 0.0) or 0.0) for t in trades), 2)
+    # Friction as % of positive Pre-Cost Gross Profit (if pre-cost gross <= 0, friction ate >100% -> None / inf flag)
+    friction_pct_gross = (
+        round((total_friction / pre_cost_gross_pnl) * 100.0, 1)
+        if pre_cost_gross_pnl > 0.0
+        else None
+    )
+    avg_hold_hours = round(
+        sum(float(t.get("hold_hours", float(t.get("hold_days", 0.0)) * 24.0)) for t in trades) / tot, 2
+    ) if tot else 0.0
+    avg_hold_days = round(avg_hold_hours / 24.0, 2)
+    avg_sl_pct = round(sum(float(t.get("sl_dist_pct", 0.0) or 0.0) for t in trades) / tot, 2) if tot else 0.0
+    lev_5x_pct = round(sum(1 for t in trades if int(t.get("leverage_used", 0)) >= 5) / tot * 100.0, 1) if tot else 0.0
+    lev_3x_pct = round(sum(1 for t in trades if int(t.get("leverage_used", 0)) == 3) / tot * 100.0, 1) if tot else 0.0
+    lev_2x_pct = round(sum(1 for t in trades if int(t.get("leverage_used", 0)) <= 2) / tot * 100.0, 1) if tot else 0.0
+    years = max(1.0 / 365.0, float(window_days or 365.0) / 365.0)
+    mult = max(0.0, 1.0 + (wallet_roi / 100.0))
+    ann_roi_pct = round(((mult ** (1.0 / years)) - 1.0) * 100.0, 2) if mult > 0 else -100.0
+    calmar = round(ann_roi_pct / max_dd_pct, 2) if max_dd_pct > 0 else (99.0 if ann_roi_pct > 0 else 0.0)
+    exit_counts: dict[str, int] = {}
+    for t in trades:
+        r = str(t.get("exit_reason") or "Unknown")
+        exit_counts[r] = exit_counts.get(r, 0) + 1
+    return {
+        "total_trades": tot,
+        "win_count": len(wins),
+        "loss_count": len(losses),
+        "win_rate_pct": wr,
+        "profit_factor": pf,
+        "net_profit_inr": net_profit,
+        "starting_wallet_inr": round(wallet_start, 2),
+        "ending_wallet_inr": round(ending_wallet, 2),
+        "wallet_roi_pct": wallet_roi,
+        "annualized_roi_pct": ann_roi_pct,
+        "max_drawdown_pct": round(max_dd_pct, 2),
+        "calmar_ratio": calmar,
+        "total_gross_profit": round(gp_net, 2),
+        "total_gross_loss": round(gl_net, 2),
+        "pre_cost_gross_pnl_inr": pre_cost_gross_pnl,
+        "total_exchange_fees_inr": total_exch_fees,
+        "total_slippage_inr": total_slip,
+        "total_fees_paid_inr": total_fees,
+        "total_funding_paid_inr": total_funding,
+        "total_friction_inr": total_friction,
+        "friction_pct_of_gross": friction_pct_gross,
+        "avg_hold_hours": avg_hold_hours,
+        "avg_hold_days": avg_hold_days,
+        "avg_sl_dist_pct": avg_sl_pct,
+        "lev_5x_pct": lev_5x_pct,
+        "lev_3x_pct": lev_3x_pct,
+        "lev_2x_pct": lev_2x_pct,
+        "exit_reason_counts": exit_counts,
+    }
+
+
+def _load_mtf_opt_a_coin_frames(
+    pair: str,
+    duration_days: int = 730,
+    adx_min: float | None = None,
+    df15m_override: pd.DataFrame | None = None,
+    progress_callback=None,
+) -> dict | None:
+    """
+    Strictly closed-candle 4H / 1H / 15m causal frame loader for Option A (`mtf_ema50_4h_1h_15m`).
+    Resamples 1H and 4H directly from 15m (dropping partial trailing buckets) and aligns pointers
+    via `np.searchsorted(close_ts_htf, close_ts_15m, side="right") - 1` so 15m bars NEVER peek at
+    developing 1H or 4H candles.
+    """
+    import numpy as np
+    import strategies as _strategies
+
+    if df15m_override is not None and not df15m_override.empty:
+        df15 = df15m_override.copy()
+    else:
+        df15 = fetch_historical_candles_paginated(
+            pair=pair, interval="15m", duration_days=int(duration_days) + 25, progress_callback=progress_callback,
+        )
+    if df15 is None or df15.empty or len(df15) < 1000:
+        return None
+    df15 = df15.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+    df1h = _strategies.mtf_resample_ohlcv(df15, 3600_000)
+    df4h = _strategies.mtf_resample_ohlcv(df15, 14400_000)
+    if df1h.empty or len(df1h) < 60 or df4h.empty or len(df4h) < 60:
+        return None
+
+    eff_adx = float(_strategies.MTF_OPTA_ADX_MIN if adx_min is None else adx_min)
+    bias_4h, e50_4h, adx_4h, _ = _strategies.mtf_htf_bias_series(
+        df4h,
+        adx_min=eff_adx,
+        slope_bars=_strategies.MTF_OPTA_SLOPE_BARS,
+        slope_min_pct=_strategies.MTF_OPTA_SLOPE_MIN_PCT,
+        max_whipsaws=_strategies.MTF_OPTA_MAX_WHIPSAWS,
+        whipsaw_lookback=_strategies.MTF_OPTA_WHIPSAW_LOOKBACK,
+    )
+    e50_1h = df1h["close"].astype(float).ewm(span=50, adjust=False).mean().to_numpy(float)
+    atr_1h = _strategies.mtf_calc_atr(df1h, 14)
+    e50_15m = df15["close"].astype(float).ewm(span=50, adjust=False).mean().to_numpy(float)
+
+    ts_4h = df4h["timestamp"].to_numpy(np.int64)
+    ts_1h = df1h["timestamp"].to_numpy(np.int64)
+    ts_15m = df15["timestamp"].to_numpy(np.int64)
+    close_ts_4h = ts_4h + 14400_000
+    close_ts_1h = ts_1h + 3600_000
+    close_ts_15m = ts_15m + 900_000
+
+    h4_ptr = np.searchsorted(close_ts_4h, close_ts_15m, side="right") - 1
+    h1_ptr = np.searchsorted(close_ts_1h, close_ts_15m, side="right") - 1
+
+    hi_1h = df1h["high"].to_numpy(float)
+    lo_1h = df1h["low"].to_numpy(float)
+    cl_1h = df1h["close"].to_numpy(float)
+    op_15m = df15["open"].to_numpy(float)
+    hi_15m = df15["high"].to_numpy(float)
+    lo_15m = df15["low"].to_numpy(float)
+    cl_15m = df15["close"].to_numpy(float)
+
+    # Strictly causal precomputed boolean masks & rolling swings (never look past bar index)
+    z_atr = float(_strategies.MTF_OPTA_ZONE_ATR_MULT)
+    z_lb = int(_strategies.MTF_OPTA_ZONE_LOOKBACK_1H)
+    sl_sw = int(_strategies.MTF_OPTA_SL_SWING_1H)
+    t_long_1h = (lo_1h <= e50_1h + z_atr * atr_1h) & (hi_1h >= e50_1h - 1.5 * atr_1h)
+    t_short_1h = (hi_1h >= e50_1h - z_atr * atr_1h) & (lo_1h <= e50_1h + 1.5 * atr_1h)
+    zone_long_1h = pd.Series(t_long_1h.astype(np.int8)).rolling(z_lb, min_periods=1).max().to_numpy(dtype=bool)
+    zone_short_1h = pd.Series(t_short_1h.astype(np.int8)).rolling(z_lb, min_periods=1).max().to_numpy(dtype=bool)
+    sw_lo_1h = pd.Series(lo_1h).rolling(sl_sw, min_periods=1).min().to_numpy(float)
+    sw_hi_1h = pd.Series(hi_1h).rolling(sl_sw, min_periods=1).max().to_numpy(float)
+    rec_lo_15m = pd.Series(lo_15m).rolling(4, min_periods=1).min().to_numpy(float)
+    rec_hi_15m = pd.Series(hi_15m).rolling(4, min_periods=1).max().to_numpy(float)
+
+    prev_c15 = np.roll(cl_15m, 1); prev_c15[0] = cl_15m[0]
+    prev_e15 = np.roll(e50_15m, 1); prev_e15[0] = e50_15m[0]
+    ok_15m_long = ((prev_c15 <= prev_e15) | (lo_15m <= e50_15m)) & (cl_15m > e50_15m) & (cl_15m > op_15m)
+    ok_15m_short = ((prev_c15 >= prev_e15) | (hi_15m >= e50_15m)) & (cl_15m < e50_15m) & (cl_15m < op_15m)
+    ok_15m_long[0] = False
+    ok_15m_short[0] = False
+
+    idx_by_close_ts = {int(ct): idx for idx, ct in enumerate(close_ts_15m)}
+    return {
+        "pair": pair,
+        "ts_4h": ts_4h, "close_ts_4h": close_ts_4h, "cl_4h": df4h["close"].to_numpy(float),
+        "e50_4h": e50_4h, "adx_4h": adx_4h, "bias_4h": bias_4h,
+        "ts_1h": ts_1h, "close_ts_1h": close_ts_1h, "hi_1h": hi_1h, "lo_1h": lo_1h,
+        "cl_1h": cl_1h, "e50_1h": e50_1h, "atr_1h": atr_1h,
+        "zone_long_1h": zone_long_1h, "zone_short_1h": zone_short_1h,
+        "sw_lo_1h": sw_lo_1h, "sw_hi_1h": sw_hi_1h,
+        "ts_15m": ts_15m, "close_ts_15m": close_ts_15m,
+        "op_15m": op_15m, "hi_15m": hi_15m, "lo_15m": lo_15m, "cl_15m": cl_15m, "e50_15m": e50_15m,
+        "rec_lo_15m": rec_lo_15m, "rec_hi_15m": rec_hi_15m,
+        "ok_15m_long": ok_15m_long, "ok_15m_short": ok_15m_short,
+        "h4_ptr": h4_ptr, "h1_ptr": h1_ptr,
+        "idx_by_close_ts": idx_by_close_ts,
+    }
+
+
+def _simulate_mtf_opt_a_sync_portfolio(
+    loaded_frames: dict[str, dict],
+    universe: list[str],
+    duration_days: int = 730,
+    wallet_start: float = 30000.0,
+    leverage: int = 5,
+    usd_inr: float = 85.0,
+    max_slots: int = 3,
+    risk_pct: float = 1.5,
+    cost_mode: str = "realism",
+    sl_atr_buf: float | None = None,
+    scale_out_profit_only: bool = False,
+    option_a_windfall_rr: float | None = None,
+    use_dynamic_leverage: bool = True,
+    window_start_ts: int | None = None,
+    window_end_ts: int | None = None,
+) -> dict:
+    """
+    Synchronous 15m-by-15m multi-coin simulator for Option A (`mtf_ema50_4h_1h_15m` Short-Swing):
+      - Strict closed-candle 4H and 1H pointers (zero lookahead).
+      - Pessimistic intra-bar order: Funding -> Isolated Liquidation (MMR=0.015) -> Initial/BE SL ->
+        Optional Windfall +4.0R Cap -> 1H 2-Close 50% Scale-Out + Dynamic BE -> 4H 50 EMA Runner Exit.
+      - Dynamic Leverage (<=7% -> 5x, <=10% -> 3x, <=12% -> 2x) with SL hard bounds [1.20%, 8.00%].
+    """
+    import numpy as np
+    import strategies as _strategies
+
+    cm_key = str(cost_mode or "realism").strip().lower()
+    cost_map = getattr(_strategies, "MTF_COST_MODE_PARAMS", {})
+    cm_cfg = cost_map.get(cm_key, cost_map["realism"])
+    entry_fee = float(cm_cfg["entry_fee"])
+    exit_fee = float(cm_cfg["exit_fee"])
+    slip_per_side = float(cm_cfg["slip_per_side"])
+    funding_8h = float(cm_cfg["funding_8h"])
+    exch_rt_fee = entry_fee + exit_fee
+    rt_slip = 2.0 * slip_per_side
+    rt_exec_cost = exch_rt_fee + rt_slip
+    maint_buf = float(getattr(_strategies, "MTF_DAYTRADE_MMR", 0.015))
+
+    max_ext = float(_strategies.MTF_OPTA_MAX_EXT_ATR_1H)
+    eff_sl_buf = float(_strategies.MTF_OPTA_SL_ATR_BUF if sl_atr_buf is None else sl_atr_buf)
+    min_sl_pct = float(_strategies.MTF_OPTA_MIN_SL_PCT)
+    max_sl_pct = float(_strategies.MTF_OPTA_MAX_SL_PCT)
+    min_sl_frac = min_sl_pct / 100.0
+    max_sl_frac = max_sl_pct / 100.0
+    wf_rr = float(option_a_windfall_rr) if (option_a_windfall_rr is not None and float(option_a_windfall_rr) > 0) else None
+
+    valid_pairs = [p for p in universe if p in loaded_frames]
+    if not valid_pairs:
+        return {"trades": [], "ending_wallet_inr": round(wallet_start, 2), "max_drawdown_pct": 0.0, "liquidations": 0}
+
+    global_end_ts = int(window_end_ts) if window_end_ts is not None else max(int(loaded_frames[p]["close_ts_15m"][-1]) for p in valid_pairs)
+    w_start = int(window_start_ts) if window_start_ts is not None else (global_end_ts - int(duration_days) * 86400_000)
+
+    all_ts_set = set()
+    for p in valid_pairs:
+        f = loaded_frames[p]
+        s_idx = max(60, int(np.searchsorted(f["close_ts_15m"], w_start, side="left")))
+        e_idx = int(np.searchsorted(f["close_ts_15m"], global_end_ts, side="right"))
+        if s_idx < e_idx:
+            all_ts_set.update(int(x) for x in f["close_ts_15m"][s_idx:e_idx])
+    timeline = sorted(all_ts_set)
+    actual_days = max(1.0, (timeline[-1] - timeline[0]) / 86400_000.0) if len(timeline) >= 2 else float(duration_days)
+
+    eq = float(wallet_start)
+    peak = float(wallet_start)
+    max_dd = 0.0
+    open_pos: dict[str, dict] = {}
+    last_exit_i: dict[str, int] = {}
+    trades: list[dict] = []
+    blocked_slot = 0
+    blocked_margin = 0
+    blocked_sl_bounds = 0
+    liquidations = 0
+    max_lev_cap = max(1, int(leverage or 5))
+    eff_risk_pct = min(5.0, max(0.5, float(risk_pct or 1.5)))
+    u_inr = float(usd_inr or 85.0)
+
+    def _finalize(p_sym: str, pos: dict) -> None:
+        nonlocal eq, peak, max_dd
+        notional = pos["notional_inr"]
+        exch_fee_inr = round(notional * exch_rt_fee, 2)
+        slip_inr = round(notional * rt_slip, 2)
+        fees_inr = round(exch_fee_inr + slip_inr, 2)
+        funding_inr = round(notional * pos["funding_ret"], 2)
+        gross_pnl = round(notional * pos["gross_ret"], 2)
+        if pos.get("liquidated"):
+            net_ret = pos["realized_ret"]
+        else:
+            net_ret = pos["realized_ret"] - pos["funding_ret"]
+        net_pnl = round(notional * net_ret, 2)
+        eq = max(0.0, eq + net_pnl)
+        if eq > peak:
+            peak = eq
+        if peak > 0:
+            dd = (peak - eq) / peak * 100.0
+            if dd > max_dd:
+                max_dd = dd
+        hold_hrs = round(max(0.25, (pos["exit_ts"] - pos["entry_ts"]) / 3600_000.0), 2)
+        trades.append({
+            "pair": p_sym,
+            "direction": "LONG" if pos["side"] == 1 else "SHORT",
+            "entry_ts": pos["entry_ts"],
+            "exit_ts": pos["exit_ts"],
+            "entry_price": round(pos["entry"], 6),
+            "stop_loss": round(pos["init_sl"], 6),
+            "exit_price": round(pos["exit_px_w"], 6),
+            "sl_dist_pct": round(pos["sl_dist"] * 100.0, 2),
+            "leverage_used": int(pos["leverage_used"]),
+            "est_liq_dist_pct": round(pos["est_liq_dist_pct"], 2),
+            "liquidated": bool(pos.get("liquidated", False)),
+            "margin_inr": round(pos["margin_inr"], 2),
+            "notional_inr": round(notional, 2),
+            "gross_pnl_inr": gross_pnl,
+            "exchange_fees_inr": exch_fee_inr,
+            "slippage_inr": slip_inr,
+            "fees_inr": fees_inr,
+            "funding_inr": funding_inr,
+            "net_pnl_inr": net_pnl,
+            "r_mult": round(net_pnl / max(pos["risk_amt_inr"], 1e-9), 2),
+            "is_win": net_pnl > 0,
+            "scaled_out": bool(pos["scaled_out"]),
+            "exit_reason": pos["exit_reason"],
+            "hold_hours": hold_hrs,
+            "hold_days": round(hold_hrs / 24.0, 3),
+            "strategy": "MTF Option A (4H/1H/15m)",
+        })
+
+    for ct in timeline:
+        # 1. Manage open positions FIRST
+        for p in list(open_pos.keys()):
+            f = loaded_frames[p]
+            i = f["idx_by_close_ts"].get(ct)
+            if i is None:
+                continue
+            h4i = int(f["h4_ptr"][i])
+            h1i = int(f["h1_ptr"][i])
+            if h4i < 55 or h1i < 55:
+                continue
+            new_1h = (i > 0) and (h1i > int(f["h1_ptr"][i - 1]))
+            new_4h = (i > 0) and (h4i > int(f["h4_ptr"][i - 1]))
+
+            pos = open_pos[p]
+            side = pos["side"]
+            sl = pos["sl"]
+            rem_frac = pos["rem_frac"]
+
+            # 1A. Deduct accrued 8-hour funding
+            if funding_8h > 0.0:
+                n_ticks = int(max(0, ct - pos["entry_ts"]) // (8 * 3600_000))
+                if n_ticks > pos["funding_ticks"]:
+                    d_ticks = n_ticks - pos["funding_ticks"]
+                    pos["funding_ticks"] = n_ticks
+                    pos["funding_ret"] += rem_frac * d_ticks * funding_8h
+                    pos["accrued_fund_per_unit"] += d_ticks * funding_8h
+
+            # 1B. Isolated Liquidation (MMR = 0.015 + accrued funding)
+            eff_liq_dist = max(0.001, (1.0 / pos["leverage_used"]) - maint_buf - pos["accrued_fund_per_unit"])
+            liq_px = pos["entry"] * (1.0 - eff_liq_dist) if side == 1 else pos["entry"] * (1.0 + eff_liq_dist)
+            op_px = float(f["op_15m"][i])
+            lo_px = float(f["lo_15m"][i])
+            hi_px = float(f["hi_15m"][i])
+            cl_px = float(f["cl_15m"][i])
+
+            gap_liq = (op_px <= liq_px) if side == 1 else (op_px >= liq_px)
+            intrabar_liq = ((lo_px <= liq_px) and (liq_px >= sl)) if side == 1 else ((hi_px >= liq_px) and (liq_px <= sl))
+            hit_sl = (lo_px <= sl) if side == 1 else (hi_px >= sl)
+
+            if gap_liq or intrabar_liq:
+                leg_gross = side * (liq_px - pos["entry"]) / pos["entry"]
+                pos["gross_ret"] += rem_frac * leg_gross
+                pos["realized_ret"] -= rem_frac * (1.0 / pos["leverage_used"])
+                pos["exit_px_w"] += rem_frac * liq_px
+                pos["liquidated"] = True
+                pos["exit_reason"] = "Isolated Liquidation"
+                pos["exit_ts"] = ct
+                pos["rem_frac"] = 0.0
+                liquidations += 1
+            elif hit_sl:
+                # 1C. Pessimistic SL-First (gap-aware)
+                exit_px = min(sl, op_px) if side == 1 else max(sl, op_px)
+                if (exit_px <= liq_px) if side == 1 else (exit_px >= liq_px):
+                    leg_gross = side * (liq_px - pos["entry"]) / pos["entry"]
+                    pos["gross_ret"] += rem_frac * leg_gross
+                    pos["realized_ret"] -= rem_frac * (1.0 / pos["leverage_used"])
+                    pos["exit_px_w"] += rem_frac * liq_px
+                    pos["liquidated"] = True
+                    pos["exit_reason"] = "Isolated Liquidation"
+                    pos["exit_ts"] = ct
+                    pos["rem_frac"] = 0.0
+                    liquidations += 1
+                else:
+                    leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                    pos["gross_ret"] += rem_frac * leg_gross
+                    pos["realized_ret"] += rem_frac * (leg_gross - rt_exec_cost)
+                    pos["exit_px_w"] += rem_frac * exit_px
+                    pos["exit_reason"] = (
+                        "Runner BE SL Hit" if pos.get("be_locked") else ("Split 1H + Initial SL Hit" if pos["scaled_out"] else "Initial 1H Swing SL")
+                    )
+                    pos["exit_ts"] = ct
+                    pos["rem_frac"] = 0.0
+            else:
+                # 1D. Optional Windfall Cap (+4.0R on remaining position)
+                wf_hit = False
+                if wf_rr is not None:
+                    wf_px = pos["entry"] + side * wf_rr * abs(pos["entry"] - pos["init_sl"])
+                    if (side == 1 and hi_px >= wf_px) or (side == -1 and lo_px <= wf_px):
+                        exit_px = max(wf_px, op_px) if side == 1 else min(wf_px, op_px)
+                        leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                        pos["gross_ret"] += rem_frac * leg_gross
+                        pos["realized_ret"] += rem_frac * (leg_gross - rt_exec_cost)
+                        pos["exit_px_w"] += rem_frac * exit_px
+                        pos["rem_frac"] = 0.0
+                        pos["exit_reason"] = f"Split 1H + Windfall +{wf_rr:g}R" if pos["scaled_out"] else f"Windfall +{wf_rr:g}R (100%)"
+                        pos["exit_ts"] = ct
+                        wf_hit = True
+
+                # 1E. 50% Scale-Out on 2 consecutive closed 1H candles across 1H 50 EMA + Dynamic BE
+                if (not wf_hit) and new_1h and (not pos["scaled_out"]):
+                    if h1i >= 1 and int(f["ts_1h"][h1i - 1]) >= pos["entry_ts"] - 3600_000:
+                        two_against = (
+                            (f["cl_1h"][h1i] < f["e50_1h"][h1i] and f["cl_1h"][h1i - 1] < f["e50_1h"][h1i - 1])
+                            if side == 1
+                            else (f["cl_1h"][h1i] > f["e50_1h"][h1i] and f["cl_1h"][h1i - 1] > f["e50_1h"][h1i - 1])
+                        )
+                        in_prof = (side * (cl_px - pos["entry"]) > 0)
+                        if two_against and (not scale_out_profit_only or in_prof):
+                            exit_px = cl_px
+                            leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                            pos["gross_ret"] += 0.5 * leg_gross
+                            pos["realized_ret"] += 0.5 * (leg_gross - rt_exec_cost)
+                            pos["exit_px_w"] += 0.5 * exit_px
+                            pos["rem_frac"] -= 0.5
+                            pos["scaled_out"] = True
+                            be_off = _strategies.mtf_runner_be_offset_frac(
+                                rt_cost_frac=rt_exec_cost, accrued_funding_frac=pos["accrued_fund_per_unit"],
+                            )
+                            be_sl = pos["entry"] * (1.0 + side * be_off)
+                            if (side == 1 and be_sl > pos["sl"] and be_sl < exit_px) or (
+                                side == -1 and be_sl < pos["sl"] and be_sl > exit_px
+                            ):
+                                pos["sl"] = be_sl
+                                pos["be_locked"] = True
+
+                # 1F. 4H 50 EMA Runner Exit (closed 4H candle)
+                if (not wf_hit) and pos["rem_frac"] > 1e-9 and new_4h:
+                    c4_cross = (f["cl_4h"][h4i] < f["e50_4h"][h4i]) if side == 1 else (f["cl_4h"][h4i] > f["e50_4h"][h4i])
+                    if c4_cross:
+                        exit_px = cl_px
+                        leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                        pos["gross_ret"] += pos["rem_frac"] * leg_gross
+                        pos["realized_ret"] += pos["rem_frac"] * (leg_gross - rt_exec_cost)
+                        pos["exit_px_w"] += pos["rem_frac"] * exit_px
+                        pos["rem_frac"] = 0.0
+                        pos["exit_reason"] = (
+                            "Split: 50% 1H + 50% 4H 50 EMA Exit" if pos["scaled_out"] else "4H 50 EMA Close Exit (100%)"
+                        )
+                        pos["exit_ts"] = ct
+
+            if pos["rem_frac"] <= 1e-9:
+                _finalize(p, pos)
+                last_exit_i[p] = i
+                del open_pos[p]
+
+        if eq < 600.0:
+            break
+
+        # 2. Evaluate new Step 1 (4H) -> Step 2 (1H) -> Step 3 (15m) entries
+        for p in valid_pairs:
+            if p in open_pos:
+                continue
+            f = loaded_frames[p]
+            i = f["idx_by_close_ts"].get(ct)
+            if i is None or i < 60:
+                continue
+            if i - last_exit_i.get(p, -10) < 2:
+                continue
+            h4i = int(f["h4_ptr"][i])
+            h1i = int(f["h1_ptr"][i])
+            if h4i < 55 or h1i < 55:
+                continue
+
+            side = int(f["bias_4h"][h4i])
+            if side == 0:
+                continue
+            if side == 1:
+                if not f["ok_15m_long"][i] or not f["zone_long_1h"][h1i]:
+                    continue
+            else:
+                if not f["ok_15m_short"][i] or not f["zone_short_1h"][h1i]:
+                    continue
+
+            e50_1 = float(f["e50_1h"][h1i])
+            atr_1 = float(f["atr_1h"][h1i])
+            if atr_1 <= 0 or e50_1 <= 0:
+                continue
+            entry_px = float(f["cl_15m"][i])
+            ext_atr = side * (entry_px - e50_1) / atr_1
+            if ext_atr > max_ext or ext_atr < -1.5:
+                continue
+
+            if side == 1:
+                init_sl = min(float(f["sw_lo_1h"][h1i]), float(f["rec_lo_15m"][i])) - eff_sl_buf * atr_1
+                sl_dist = (entry_px - init_sl) / entry_px
+            else:
+                init_sl = max(float(f["sw_hi_1h"][h1i]), float(f["rec_hi_15m"][i])) + eff_sl_buf * atr_1
+                sl_dist = (init_sl - entry_px) / entry_px
+            if init_sl <= 0 or sl_dist < min_sl_frac or sl_dist > max_sl_frac:
+                blocked_sl_bounds += 1
+                continue
+
+            if use_dynamic_leverage:
+                trade_lev, est_liq_pct = _strategies.mtf_dynamic_leverage(
+                    sl_dist * 100.0, max_leverage=min(5, max_lev_cap),
+                    maint_margin_buf=maint_buf, min_sl_pct=min_sl_pct, max_sl_pct=max_sl_pct,
+                )
+            else:
+                trade_lev = max_lev_cap
+                est_liq_pct = max(0.0, ((1.0 / trade_lev) - maint_buf) * 100.0)
+                if (sl_dist * 100.0) > 0.50 * est_liq_pct:
+                    trade_lev = 0
+            if trade_lev <= 0:
+                blocked_sl_bounds += 1
+                continue
+
+            if len(open_pos) >= max_slots:
+                blocked_slot += 1
+                continue
+
+            locked_m = sum(x["margin_inr"] for x in open_pos.values())
+            avail_m = max(0.0, eq - locked_m)
+            risk_amt = eq * (eff_risk_pct / 100.0)
+            notional = risk_amt / (sl_dist + rt_exec_cost)
+            margin_v = min(notional / trade_lev, avail_m * 0.98)
+            notional = margin_v * trade_lev
+            if notional < 2448.0:
+                blocked_margin += 1
+                continue
+
+            open_pos[p] = {
+                "side": side, "entry": entry_px, "entry_ts": ct,
+                "sl": init_sl, "init_sl": init_sl, "sl_dist": sl_dist,
+                "leverage_used": trade_lev, "est_liq_dist_pct": est_liq_pct,
+                "margin_inr": margin_v, "notional_inr": notional, "risk_amt_inr": risk_amt,
+                "rem_frac": 1.0, "scaled_out": False, "liquidated": False,
+                "funding_ticks": 0, "funding_ret": 0.0, "accrued_fund_per_unit": 0.0,
+                "gross_ret": 0.0, "realized_ret": 0.0, "exit_px_w": 0.0,
+                "exit_reason": "", "exit_ts": 0,
+            }
+
+    # Mark-to-market open positions at end of window
+    for p in list(open_pos.keys()):
+        f = loaded_frames[p]
+        pos = open_pos[p]
+        last_ct = timeline[-1]
+        last_i = f["idx_by_close_ts"].get(last_ct, len(f["cl_15m"]) - 1)
+        exit_px = float(f["cl_15m"][last_i])
+        exit_ts = int(f["close_ts_15m"][last_i])
+        rem_frac = pos["rem_frac"]
+        if funding_8h > 0.0:
+            n_ticks = int(max(0, exit_ts - pos["entry_ts"]) // (8 * 3600_000))
+            if n_ticks > pos["funding_ticks"]:
+                d_ticks = n_ticks - pos["funding_ticks"]
+                pos["funding_ticks"] = n_ticks
+                pos["funding_ret"] += rem_frac * d_ticks * funding_8h
+        leg_gross = pos["side"] * (exit_px - pos["entry"]) / pos["entry"]
+        pos["gross_ret"] += rem_frac * leg_gross
+        pos["realized_ret"] += rem_frac * (leg_gross - rt_exec_cost)
+        pos["exit_px_w"] += rem_frac * exit_px
+        pos["exit_reason"] = "End of Window (MTM)"
+        pos["exit_ts"] = exit_ts
+        pos["rem_frac"] = 0.0
+        _finalize(p, pos)
+
+    summary = _mtf_daytrade_summary_metrics(trades, wallet_start, eq, max_dd, actual_days)
+    return {
+        **summary,
+        "trades": trades,
+        "trades_df": pd.DataFrame(trades) if trades else pd.DataFrame(),
+        "liquidations": liquidations,
+        "cost_mode": cm_key,
+        "option_a_windfall_rr": wf_rr,
+        "window_start_ts": timeline[0] if timeline else w_start,
+        "window_end_ts": timeline[-1] if timeline else global_end_ts,
+        "blocked_slot": blocked_slot,
+        "blocked_margin": blocked_margin,
+        "blocked_sl_bounds": blocked_sl_bounds,
+    }
+
+
+def _load_mtf_opt_b_coin_frames(
+    pair: str,
+    duration_days: int = 730,
+    adx_min: float | None = None,
+    df5m_override: pd.DataFrame | None = None,
+    progress_callback=None,
+) -> dict | None:
+    """
+    Strictly closed-candle 1H / 15m / 5m causal frame loader for Option B (`mtf_ema50_1h_15m_5m_intraday`).
+    Resamples 15m and 1H directly from 5m (dropping partial trailing buckets) and aligns pointers
+    via `np.searchsorted(close_ts_htf, close_ts_5m, side="right") - 1` so 5m bars NEVER peek at
+    developing 15m or 1H candles.
+    """
+    import numpy as np
+    import strategies as _strategies
+
+    if df5m_override is not None and not df5m_override.empty:
+        df5 = df5m_override.copy()
+    else:
+        df5 = fetch_historical_candles_paginated(
+            pair=pair, interval="5m", duration_days=int(duration_days) + 15, progress_callback=progress_callback,
+        )
+    if df5 is None or df5.empty or len(df5) < 1000:
+        return None
+    df5 = df5.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+    df15 = _strategies.mtf_resample_ohlcv(df5, 900_000)
+    df1h = _strategies.mtf_resample_ohlcv(df5, 3600_000)
+    if df15.empty or len(df15) < 60 or df1h.empty or len(df1h) < 60:
+        return None
+
+    eff_adx = float(_strategies.MTF_OPTB_ADX_MIN if adx_min is None else adx_min)
+    bias_1h, e50_1h, adx_1h, _ = _strategies.mtf_htf_bias_series(
+        df1h,
+        adx_min=eff_adx,
+        slope_bars=_strategies.MTF_OPTB_SLOPE_BARS,
+        slope_min_pct=_strategies.MTF_OPTB_SLOPE_MIN_PCT,
+        max_whipsaws=_strategies.MTF_OPTB_MAX_WHIPSAWS,
+        whipsaw_lookback=_strategies.MTF_OPTB_WHIPSAW_LOOKBACK,
+    )
+    e50_15m = df15["close"].astype(float).ewm(span=50, adjust=False).mean().to_numpy(float)
+    atr_15m = _strategies.mtf_calc_atr(df15, 14)
+    atr_15m_sma20 = _strategies.mtf_calc_sma(atr_15m, _strategies.MTF_OPTB_ATR_SMA_LEN)
+    vol_exp_15m = (~np.isnan(atr_15m_sma20)) & (atr_15m > atr_15m_sma20)
+    e50_5m = df5["close"].astype(float).ewm(span=50, adjust=False).mean().to_numpy(float)
+
+    ts_1h = df1h["timestamp"].to_numpy(np.int64)
+    ts_15m = df15["timestamp"].to_numpy(np.int64)
+    ts_5m = df5["timestamp"].to_numpy(np.int64)
+    close_ts_1h = ts_1h + 3600_000
+    close_ts_15m = ts_15m + 900_000
+    close_ts_5m = ts_5m + 300_000
+
+    h1_ptr = np.searchsorted(close_ts_1h, close_ts_5m, side="right") - 1
+    m15_ptr = np.searchsorted(close_ts_15m, close_ts_5m, side="right") - 1
+
+    hi_15m = df15["high"].to_numpy(float)
+    lo_15m = df15["low"].to_numpy(float)
+    cl_15m = df15["close"].to_numpy(float)
+    op_5m = df5["open"].to_numpy(float)
+    hi_5m = df5["high"].to_numpy(float)
+    lo_5m = df5["low"].to_numpy(float)
+    cl_5m = df5["close"].to_numpy(float)
+
+    z_atr = float(_strategies.MTF_OPTB_ZONE_ATR_MULT)
+    z_lb = int(_strategies.MTF_OPTB_ZONE_LOOKBACK_15M)
+    sl_sw = int(_strategies.MTF_OPTB_SL_SWING_15M)
+    t_long_15m = (lo_15m <= e50_15m + z_atr * atr_15m) & (hi_15m >= e50_15m - 1.5 * atr_15m)
+    t_short_15m = (hi_15m >= e50_15m - z_atr * atr_15m) & (lo_15m <= e50_15m + 1.5 * atr_15m)
+    zone_long_15m = pd.Series(t_long_15m.astype(np.int8)).rolling(z_lb, min_periods=1).max().to_numpy(dtype=bool)
+    zone_short_15m = pd.Series(t_short_15m.astype(np.int8)).rolling(z_lb, min_periods=1).max().to_numpy(dtype=bool)
+    sw_lo_15m = pd.Series(lo_15m).rolling(sl_sw, min_periods=1).min().to_numpy(float)
+    sw_hi_15m = pd.Series(hi_15m).rolling(sl_sw, min_periods=1).max().to_numpy(float)
+
+    prev_c5 = np.roll(cl_5m, 1); prev_c5[0] = cl_5m[0]
+    prev_e5 = np.roll(e50_5m, 1); prev_e5[0] = e50_5m[0]
+    ok_5m_long = ((prev_c5 <= prev_e5) | (lo_5m <= e50_5m)) & (cl_5m > e50_5m) & (cl_5m > op_5m)
+    ok_5m_short = ((prev_c5 >= prev_e5) | (hi_5m >= e50_5m)) & (cl_5m < e50_5m) & (cl_5m < op_5m)
+    ok_5m_long[0] = False
+    ok_5m_short[0] = False
+
+    idx_by_close_ts = {int(ct): idx for idx, ct in enumerate(close_ts_5m)}
+    return {
+        "pair": pair,
+        "ts_1h": ts_1h, "close_ts_1h": close_ts_1h, "cl_1h": df1h["close"].to_numpy(float),
+        "e50_1h": e50_1h, "adx_1h": adx_1h, "bias_1h": bias_1h,
+        "ts_15m": ts_15m, "close_ts_15m": close_ts_15m, "hi_15m": hi_15m, "lo_15m": lo_15m,
+        "cl_15m": cl_15m, "e50_15m": e50_15m, "atr_15m": atr_15m, "atr_15m_sma20": atr_15m_sma20,
+        "vol_exp_15m": vol_exp_15m, "zone_long_15m": zone_long_15m, "zone_short_15m": zone_short_15m,
+        "sw_lo_15m": sw_lo_15m, "sw_hi_15m": sw_hi_15m,
+        "ts_5m": ts_5m, "close_ts_5m": close_ts_5m,
+        "op_5m": op_5m, "hi_5m": hi_5m, "lo_5m": lo_5m, "cl_5m": cl_5m, "e50_5m": e50_5m,
+        "ok_5m_long": ok_5m_long, "ok_5m_short": ok_5m_short,
+        "h1_ptr": h1_ptr, "m15_ptr": m15_ptr,
+        "idx_by_close_ts": idx_by_close_ts,
+    }
+
+
+def _simulate_mtf_opt_b_sync_portfolio(
+    loaded_frames: dict[str, dict],
+    universe: list[str],
+    duration_days: int = 730,
+    wallet_start: float = 30000.0,
+    leverage: int = 5,
+    usd_inr: float = 85.0,
+    max_slots: int = 3,
+    risk_pct: float = 1.5,
+    cost_mode: str = "realism",
+    sl_atr_buf: float | None = None,
+    entry_mode: str = "B1_MARKET",          # "B1_MARKET" or "B2_MAKER_LIMIT"
+    session_gate_enabled: bool = True,      # True => 08:00-17:00 UTC only
+    runner_mode: str = "fixed_3r",          # "fixed_3r" or "m15_swing_trail"
+    max_trades_per_day: int = 2,
+    daily_loss_limit_r: float = -2.0,
+    use_dynamic_leverage: bool = True,
+    window_start_ts: int | None = None,
+    window_end_ts: int | None = None,
+) -> dict:
+    """
+    Synchronous 5m-by-5m multi-coin simulator for Option B (`mtf_ema50_1h_15m_5m_intraday` Same-Day Intraday):
+      - Session Gate (08:00-17:00 UTC default ON) + Daily Circuit Breaker (max 2 trades/UTC day, -2.0R halt).
+      - Step 1: 1H bias (slope>=0.10%, ADX>=22, <=2 crosses/12) + 15m ATR14 > SMA20(15m ATR14).
+      - Step 2: 15m pullback within 3 closed 15m bars (0.50x ATR14, ext<=1.8x) + 4-bar 15m swing SL + 0.50x ATR14,
+                hard SL bounds [0.85%, 4.00%].
+      - Step 3: B1_MARKET (5m 50 EMA trigger, Taker+slip) OR B2_MAKER_LIMIT (post-only resting limit @ 15m 50 EMA,
+                conservative strict trade-through fill within 3 closed 5m bars, Maker 0.0236% / 0% entry slip).
+      - Step 4: Pessimistic order: Funding -> Liq (MMR=0.015) -> SL -> TP1 (50% @ +1.5R -> BE>=+0.25%) ->
+                TP2 (50% @ +3.0R or 15m swing pivot trail) -> Hard EOD Time Stop (18:00 UTC or 12h held).
+    """
+    import numpy as np
+    import strategies as _strategies
+
+    cm_key = str(cost_mode or "realism").strip().lower()
+    cost_map = getattr(_strategies, "MTF_COST_MODE_PARAMS", {})
+    cm_cfg = cost_map.get(cm_key, cost_map["realism"])
+    mkt_entry_fee = float(cm_cfg["entry_fee"])
+    exit_fee = float(cm_cfg["exit_fee"])
+    slip_per_side = float(cm_cfg["slip_per_side"])
+    funding_8h = float(cm_cfg["funding_8h"])
+    maker_entry_fee = 0.0002 * 1.18  # 0.0236% Maker + GST
+    maint_buf = float(getattr(_strategies, "MTF_DAYTRADE_MMR", 0.015))
+
+    emode = str(entry_mode or "B1_MARKET").strip().upper()
+    is_maker_mode = (emode == "B2_MAKER_LIMIT")
+    rmode = str(runner_mode or "fixed_3r").strip().lower()
+    max_ext = float(_strategies.MTF_OPTB_MAX_EXT_ATR_15M)
+    eff_sl_buf = float(_strategies.MTF_OPTB_SL_ATR_BUF if sl_atr_buf is None else sl_atr_buf)
+    min_sl_pct = float(_strategies.MTF_OPTB_MIN_SL_PCT)
+    max_sl_pct = float(_strategies.MTF_OPTB_MAX_SL_PCT)
+    min_sl_frac = min_sl_pct / 100.0
+    max_sl_frac = max_sl_pct / 100.0
+    tp1_rr = float(_strategies.MTF_OPTB_TP1_RR)
+    tp2_rr = float(_strategies.MTF_OPTB_TP2_RR)
+    limit_exp_bars = int(_strategies.MTF_OPTB_LIMIT_EXPIRY_BARS)
+    sess_start_ms = int(_strategies.MTF_OPTB_SESSION_START_UTC_HR) * 3600_000
+    sess_end_ms = int(_strategies.MTF_OPTB_SESSION_END_UTC_HR) * 3600_000
+    eod_utc_ms = int(_strategies.MTF_OPTB_EOD_FLATTEN_UTC_HR) * 3600_000
+    max_hold_ms = int(_strategies.MTF_OPTB_MAX_HOLD_HOURS) * 3600_000
+
+    valid_pairs = [p for p in universe if p in loaded_frames]
+    if not valid_pairs:
+        return {"trades": [], "ending_wallet_inr": round(wallet_start, 2), "max_drawdown_pct": 0.0, "liquidations": 0}
+
+    global_end_ts = int(window_end_ts) if window_end_ts is not None else max(int(loaded_frames[p]["close_ts_5m"][-1]) for p in valid_pairs)
+    w_start = int(window_start_ts) if window_start_ts is not None else (global_end_ts - int(duration_days) * 86400_000)
+
+    # Fast alignment: build sorted union timeline and per-coin index arrays
+    all_ts_set = set()
+    for p in valid_pairs:
+        f = loaded_frames[p]
+        s_idx = max(60, int(np.searchsorted(f["close_ts_5m"], w_start, side="left")))
+        e_idx = int(np.searchsorted(f["close_ts_5m"], global_end_ts, side="right"))
+        if s_idx < e_idx:
+            all_ts_set.update(int(x) for x in f["close_ts_5m"][s_idx:e_idx])
+    timeline = sorted(all_ts_set)
+    actual_days = max(1.0, (timeline[-1] - timeline[0]) / 86400_000.0) if len(timeline) >= 2 else float(duration_days)
+
+    eq = float(wallet_start)
+    peak = float(wallet_start)
+    max_dd = 0.0
+    open_pos: dict[str, dict] = {}
+    pending_limits: dict[str, dict] = {}
+    last_exit_i: dict[str, int] = {}
+    last_limit_m15i: dict[str, int] = {}
+    daily_entries: dict[int, int] = {}
+    daily_realized_r: dict[int, float] = {}
+    trades: list[dict] = []
+
+    blocked_slot = 0
+    blocked_margin = 0
+    blocked_sl_bounds = 0
+    blocked_session = 0
+    blocked_daily_cap = 0
+    blocked_daily_loss = 0
+    limit_orders_placed = 0
+    limit_orders_filled = 0
+    limit_orders_expired = 0
+    liquidations = 0
+
+    max_lev_cap = max(1, int(leverage or 5))
+    eff_risk_pct = min(5.0, max(0.5, float(risk_pct or 1.5)))
+
+    def _compute_hard_stop_ts(ent_ts: int) -> int:
+        day_floor = (ent_ts // 86400_000) * 86400_000
+        eod_same_day = day_floor + eod_utc_ms
+        eod_target = eod_same_day if ent_ts < eod_same_day else (eod_same_day + 86400_000)
+        return min(eod_target, ent_ts + max_hold_ms)
+
+    def _finalize(p_sym: str, pos: dict) -> None:
+        nonlocal eq, peak, max_dd
+        notional = pos["notional_inr"]
+        exch_fee_inr = round(notional * pos["exch_rt_fee"], 2)
+        slip_inr = round(notional * pos["rt_slip"], 2)
+        fees_inr = round(exch_fee_inr + slip_inr, 2)
+        funding_inr = round(notional * pos["funding_ret"], 2)
+        gross_pnl = round(notional * pos["gross_ret"], 2)
+        if pos.get("liquidated"):
+            net_ret = pos["realized_ret"]
+        else:
+            net_ret = pos["realized_ret"] - pos["funding_ret"]
+        net_pnl = round(notional * net_ret, 2)
+        eq = max(0.0, eq + net_pnl)
+        if eq > peak:
+            peak = eq
+        if peak > 0:
+            dd = (peak - eq) / peak * 100.0
+            if dd > max_dd:
+                max_dd = dd
+        r_mult = net_pnl / max(pos["risk_amt_inr"], 1e-9)
+        close_day = int(pos["exit_ts"] // 86400_000)
+        daily_realized_r[close_day] = daily_realized_r.get(close_day, 0.0) + r_mult
+        hold_hrs = round(max(5.0 / 60.0, (pos["exit_ts"] - pos["entry_ts"]) / 3600_000.0), 2)
+        trades.append({
+            "pair": p_sym,
+            "direction": "LONG" if pos["side"] == 1 else "SHORT",
+            "entry_mode": emode,
+            "entry_ts": pos["entry_ts"],
+            "exit_ts": pos["exit_ts"],
+            "entry_price": round(pos["entry"], 6),
+            "stop_loss": round(pos["init_sl"], 6),
+            "exit_price": round(pos["exit_px_w"], 6),
+            "sl_dist_pct": round(pos["sl_dist"] * 100.0, 2),
+            "leverage_used": int(pos["leverage_used"]),
+            "est_liq_dist_pct": round(pos["est_liq_dist_pct"], 2),
+            "liquidated": bool(pos.get("liquidated", False)),
+            "margin_inr": round(pos["margin_inr"], 2),
+            "notional_inr": round(notional, 2),
+            "gross_pnl_inr": gross_pnl,
+            "exchange_fees_inr": exch_fee_inr,
+            "slippage_inr": slip_inr,
+            "fees_inr": fees_inr,
+            "funding_inr": funding_inr,
+            "net_pnl_inr": net_pnl,
+            "r_mult": round(r_mult, 2),
+            "is_win": net_pnl > 0,
+            "scaled_out": bool(pos["scaled_out"]),
+            "exit_reason": pos["exit_reason"],
+            "hold_hours": hold_hrs,
+            "hold_days": round(hold_hrs / 24.0, 3),
+            "strategy": f"MTF Option B ({emode})",
+        })
+
+    for ct in timeline:
+        day_key = ct // 86400_000
+        tod_ms = ct % 86400_000
+        in_session = (not session_gate_enabled) or (sess_start_ms <= tod_ms <= sess_end_ms)
+
+        # 1. Manage existing open positions FIRST (strict pessimistic order)
+        for p in list(open_pos.keys()):
+            f = loaded_frames[p]
+            i = f["idx_by_close_ts"].get(ct)
+            if i is None:
+                continue
+            m15i = int(f["m15_ptr"][i])
+            new_15m = (i > 0) and (m15i > int(f["m15_ptr"][i - 1]))
+            pos = open_pos[p]
+            side = pos["side"]
+            sl = pos["sl"]
+            rem_frac = pos["rem_frac"]
+            pos_rt_cost = pos["rt_exec_cost"]
+
+            # 1A. Deduct 8h funding
+            if funding_8h > 0.0:
+                n_ticks = int(max(0, ct - pos["entry_ts"]) // (8 * 3600_000))
+                if n_ticks > pos["funding_ticks"]:
+                    d_ticks = n_ticks - pos["funding_ticks"]
+                    pos["funding_ticks"] = n_ticks
+                    pos["funding_ret"] += rem_frac * d_ticks * funding_8h
+                    pos["accrued_fund_per_unit"] += d_ticks * funding_8h
+
+            # 1B. Isolated Liquidation (MMR = 0.015 + accrued funding)
+            eff_liq_dist = max(0.001, (1.0 / pos["leverage_used"]) - maint_buf - pos["accrued_fund_per_unit"])
+            liq_px = pos["entry"] * (1.0 - eff_liq_dist) if side == 1 else pos["entry"] * (1.0 + eff_liq_dist)
+            op_px = float(f["op_5m"][i])
+            lo_px = float(f["lo_5m"][i])
+            hi_px = float(f["hi_5m"][i])
+            cl_px = float(f["cl_5m"][i])
+
+            gap_liq = (op_px <= liq_px) if side == 1 else (op_px >= liq_px)
+            intrabar_liq = ((lo_px <= liq_px) and (liq_px >= sl)) if side == 1 else ((hi_px >= liq_px) and (liq_px <= sl))
+            hit_sl = (lo_px <= sl) if side == 1 else (hi_px >= sl)
+
+            if gap_liq or intrabar_liq:
+                leg_gross = side * (liq_px - pos["entry"]) / pos["entry"]
+                pos["gross_ret"] += rem_frac * leg_gross
+                pos["realized_ret"] -= rem_frac * (1.0 / pos["leverage_used"])
+                pos["exit_px_w"] += rem_frac * liq_px
+                pos["liquidated"] = True
+                pos["exit_reason"] = "Isolated Liquidation"
+                pos["exit_ts"] = ct
+                pos["rem_frac"] = 0.0
+                liquidations += 1
+            elif hit_sl:
+                # 1C. Pessimistic SL-First (gap-aware)
+                exit_px = min(sl, op_px) if side == 1 else max(sl, op_px)
+                if (exit_px <= liq_px) if side == 1 else (exit_px >= liq_px):
+                    leg_gross = side * (liq_px - pos["entry"]) / pos["entry"]
+                    pos["gross_ret"] += rem_frac * leg_gross
+                    pos["realized_ret"] -= rem_frac * (1.0 / pos["leverage_used"])
+                    pos["exit_px_w"] += rem_frac * liq_px
+                    pos["liquidated"] = True
+                    pos["exit_reason"] = "Isolated Liquidation"
+                    pos["exit_ts"] = ct
+                    pos["rem_frac"] = 0.0
+                    liquidations += 1
+                else:
+                    leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                    pos["gross_ret"] += rem_frac * leg_gross
+                    pos["realized_ret"] += rem_frac * (leg_gross - pos_rt_cost)
+                    pos["exit_px_w"] += rem_frac * exit_px
+                    if pos["scaled_out"]:
+                        pos["exit_reason"] = "TP1 + 15m Trail SL" if (rmode == "m15_swing_trail" and pos["sl"] != pos["be_sl"]) else "TP1 + BE SL Hit"
+                    else:
+                        pos["exit_reason"] = "Initial 15m Swing SL"
+                    pos["exit_ts"] = ct
+                    pos["rem_frac"] = 0.0
+            else:
+                # 1D. TP1 (50% at +1.5R) -> move remaining 50% SL to BE (>= +0.25%)
+                if not pos["scaled_out"]:
+                    tp1_px = pos["tp1_px"]
+                    if (side == 1 and hi_px >= tp1_px) or (side == -1 and lo_px <= tp1_px):
+                        exit_px = max(tp1_px, op_px) if side == 1 else min(tp1_px, op_px)
+                        leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                        pos["gross_ret"] += 0.5 * leg_gross
+                        pos["realized_ret"] += 0.5 * (leg_gross - pos_rt_cost)
+                        pos["exit_px_w"] += 0.5 * exit_px
+                        pos["rem_frac"] -= 0.5
+                        pos["scaled_out"] = True
+                        pos["tp1_bar_idx"] = i
+                        be_off = _strategies.mtf_runner_be_offset_frac(
+                            rt_cost_frac=pos_rt_cost, accrued_funding_frac=pos["accrued_fund_per_unit"],
+                        )
+                        be_sl = pos["entry"] * (1.0 + side * be_off)
+                        pos["be_sl"] = be_sl
+                        if (side == 1 and be_sl > pos["sl"]) or (side == -1 and be_sl < pos["sl"]):
+                            pos["sl"] = be_sl
+
+                # 1E. TP2 (50% runner @ +3.0R or 15m swing pivot trail)
+                if pos["scaled_out"] and pos["rem_frac"] > 1e-9:
+                    if rmode == "fixed_3r":
+                        tp2_px = pos["tp2_px"]
+                        # Allow TP2 on subsequent bars, or same bar only if bar closed cleanly beyond TP2
+                        can_tp2 = (i > pos["tp1_bar_idx"]) or ((cl_px >= tp2_px) if side == 1 else (cl_px <= tp2_px))
+                        if can_tp2 and ((side == 1 and hi_px >= tp2_px) or (side == -1 and lo_px <= tp2_px)):
+                            exit_px = max(tp2_px, op_px) if side == 1 else min(tp2_px, op_px)
+                            leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                            pos["gross_ret"] += pos["rem_frac"] * leg_gross
+                            pos["realized_ret"] += pos["rem_frac"] * (leg_gross - pos_rt_cost)
+                            pos["exit_px_w"] += pos["rem_frac"] * exit_px
+                            pos["rem_frac"] = 0.0
+                            pos["exit_reason"] = "TP1 (+1.5R) + TP2 (+3.0R)"
+                            pos["exit_ts"] = ct
+                    elif rmode == "m15_swing_trail" and new_15m and m15i >= 4:
+                        trail_sl = float(f["sw_lo_15m"][m15i]) if side == 1 else float(f["sw_hi_15m"][m15i])
+                        if side == 1 and trail_sl > pos["sl"] and trail_sl < cl_px:
+                            pos["sl"] = trail_sl
+                        elif side == -1 and trail_sl < pos["sl"] and trail_sl > cl_px:
+                            pos["sl"] = trail_sl
+
+                # 1F. Hard EOD Time Stop (18:00 UTC or 12h held, whichever comes first — zero overnight)
+                if pos["rem_frac"] > 1e-9 and ct >= pos["hard_stop_ts"]:
+                    exit_px = cl_px
+                    leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                    pos["gross_ret"] += pos["rem_frac"] * leg_gross
+                    pos["realized_ret"] += pos["rem_frac"] * (leg_gross - pos_rt_cost)
+                    pos["exit_px_w"] += pos["rem_frac"] * exit_px
+                    pos["rem_frac"] = 0.0
+                    pos["exit_reason"] = "TP1 + EOD Time Stop" if pos["scaled_out"] else "EOD Time Stop"
+                    pos["exit_ts"] = ct
+
+            if pos["rem_frac"] <= 1e-9:
+                _finalize(p, pos)
+                last_exit_i[p] = i
+                del open_pos[p]
+
+        if eq < 600.0:
+            break
+
+        # 2. Check pending B2_MAKER_LIMIT orders for conservative strict trade-through fills or expiry
+        if is_maker_mode and pending_limits:
+            for p in list(pending_limits.keys()):
+                pend = pending_limits[p]
+                f = loaded_frames[p]
+                i = f["idx_by_close_ts"].get(ct)
+                if i is None:
+                    continue
+                if p in open_pos:
+                    del pending_limits[p]
+                    continue
+                # Cancel if outside session, circuit breaker hit, or slot cap reached
+                if (not in_session) or (daily_entries.get(day_key, 0) >= max_trades_per_day) or (daily_realized_r.get(day_key, 0.0) <= daily_loss_limit_r) or (len(open_pos) >= max_slots):
+                    limit_orders_expired += 1
+                    del pending_limits[p]
+                    continue
+                side = pend["side"]
+                lim_px = pend["limit_px"]
+                lo_px = float(f["lo_5m"][i])
+                hi_px = float(f["hi_5m"][i])
+                # Strict trade-through: low < limit (LONG) or high > limit (SHORT)
+                filled = (lo_px < lim_px) if side == 1 else (hi_px > lim_px)
+                if filled:
+                    del pending_limits[p]
+                    pos_exch_rt = maker_entry_fee + exit_fee
+                    pos_rt_slip = slip_per_side  # 0% entry slippage, taker exit slippage
+                    pos_rt_cost = pos_exch_rt + pos_rt_slip
+                    locked_m = sum(x["margin_inr"] for x in open_pos.values())
+                    avail_m = max(0.0, eq - locked_m)
+                    risk_amt = eq * (eff_risk_pct / 100.0)
+                    notional = risk_amt / (pend["sl_dist"] + pos_rt_cost)
+                    margin_v = min(notional / pend["leverage_used"], avail_m * 0.98)
+                    notional = margin_v * pend["leverage_used"]
+                    if notional < 2448.0:
+                        blocked_margin += 1
+                        limit_orders_expired += 1
+                        continue
+                    limit_orders_filled += 1
+                    daily_entries[day_key] = daily_entries.get(day_key, 0) + 1
+                    sl_pdist = abs(lim_px - pend["init_sl"])
+                    pos = {
+                        "side": side, "entry": lim_px, "entry_ts": ct,
+                        "sl": pend["init_sl"], "init_sl": pend["init_sl"], "be_sl": 0.0,
+                        "sl_dist": pend["sl_dist"],
+                        "tp1_px": lim_px + side * tp1_rr * sl_pdist,
+                        "tp2_px": lim_px + side * tp2_rr * sl_pdist,
+                        "tp1_bar_idx": -1,
+                        "hard_stop_ts": _compute_hard_stop_ts(ct),
+                        "leverage_used": pend["leverage_used"], "est_liq_dist_pct": pend["est_liq_dist_pct"],
+                        "margin_inr": margin_v, "notional_inr": notional, "risk_amt_inr": risk_amt,
+                        "exch_rt_fee": pos_exch_rt, "rt_slip": pos_rt_slip, "rt_exec_cost": pos_rt_cost,
+                        "rem_frac": 1.0, "scaled_out": False, "liquidated": False,
+                        "funding_ticks": 0, "funding_ret": 0.0, "accrued_fund_per_unit": 0.0,
+                        "gross_ret": 0.0, "realized_ret": 0.0, "exit_px_w": 0.0,
+                        "exit_reason": "", "exit_ts": 0,
+                    }
+                    # Pessimistic fill-bar worst-case check: did the SAME 5m fill bar sweep SL/Liq?
+                    eff_liq_dist = max(0.001, (1.0 / pos["leverage_used"]) - maint_buf)
+                    liq_px = lim_px * (1.0 - eff_liq_dist) if side == 1 else lim_px * (1.0 + eff_liq_dist)
+                    if ((lo_px <= liq_px) and (liq_px >= pos["sl"])) if side == 1 else ((hi_px >= liq_px) and (liq_px <= pos["sl"])):
+                        leg_gross = side * (liq_px - lim_px) / lim_px
+                        pos["gross_ret"] = leg_gross
+                        pos["realized_ret"] = -(1.0 / pos["leverage_used"])
+                        pos["exit_px_w"] = liq_px
+                        pos["liquidated"] = True
+                        pos["exit_reason"] = "Isolated Liquidation"
+                        pos["exit_ts"] = ct
+                        pos["rem_frac"] = 0.0
+                        liquidations += 1
+                        _finalize(p, pos)
+                        last_exit_i[p] = i
+                    elif (lo_px <= pos["sl"]) if side == 1 else (hi_px >= pos["sl"]):
+                        leg_gross = side * (pos["sl"] - lim_px) / lim_px
+                        pos["gross_ret"] = leg_gross
+                        pos["realized_ret"] = leg_gross - pos_rt_cost
+                        pos["exit_px_w"] = pos["sl"]
+                        pos["exit_reason"] = "Initial 15m Swing SL"
+                        pos["exit_ts"] = ct
+                        pos["rem_frac"] = 0.0
+                        _finalize(p, pos)
+                        last_exit_i[p] = i
+                    else:
+                        open_pos[p] = pos
+                elif i >= pend["expiry_idx"]:
+                    limit_orders_expired += 1
+                    del pending_limits[p]
+
+        # 3. Evaluate new entries on flat coins
+        if not in_session:
+            blocked_session += 1
+            continue
+        if daily_entries.get(day_key, 0) >= max_trades_per_day:
+            blocked_daily_cap += 1
+            continue
+        if daily_realized_r.get(day_key, 0.0) <= daily_loss_limit_r:
+            blocked_daily_loss += 1
+            continue
+
+        for p in valid_pairs:
+            if p in open_pos or p in pending_limits:
+                continue
+            f = loaded_frames[p]
+            i = f["idx_by_close_ts"].get(ct)
+            if i is None or i < 60:
+                continue
+            if i - last_exit_i.get(p, -10) < 2:
+                continue
+            h1i = int(f["h1_ptr"][i])
+            m15i = int(f["m15_ptr"][i])
+            if h1i < 55 or m15i < 55:
+                continue
+
+            # Step 1: 1H Macro Bias + 15m Volatility Expansion Gate
+            side = int(f["bias_1h"][h1i])
+            if side == 0 or not f["vol_exp_15m"][m15i]:
+                continue
+
+            # Step 2: 15m Pullback Zone
+            if side == 1:
+                if not f["zone_long_15m"][m15i]:
+                    continue
+            else:
+                if not f["zone_short_15m"][m15i]:
+                    continue
+
+            e50_15 = float(f["e50_15m"][m15i])
+            atr_15 = float(f["atr_15m"][m15i])
+            if atr_15 <= 0 or e50_15 <= 0:
+                continue
+            cur_c5 = float(f["cl_5m"][i])
+            ext_atr = side * (cur_c5 - e50_15) / atr_15
+            if ext_atr > max_ext or ext_atr < -1.5:
+                continue
+
+            # Re-check daily breakers & slots before emitting entry/limit
+            if daily_entries.get(day_key, 0) >= max_trades_per_day:
+                blocked_daily_cap += 1
+                break
+            if daily_realized_r.get(day_key, 0.0) <= daily_loss_limit_r:
+                blocked_daily_loss += 1
+                break
+            if len(open_pos) >= max_slots:
+                blocked_slot += 1
+                continue
+
+            # Step 2B: Initial SL behind nearest 4 closed 15m swing highs/lows + 0.50x 15m ATR14
+            if side == 1:
+                init_sl = float(f["sw_lo_15m"][m15i]) - eff_sl_buf * atr_15
+            else:
+                init_sl = float(f["sw_hi_15m"][m15i]) + eff_sl_buf * atr_15
+            if init_sl <= 0:
+                blocked_sl_bounds += 1
+                continue
+
+            if not is_maker_mode:
+                # Step 3 (B1_MARKET): 5m 50 EMA reclaim/break trigger
+                if side == 1 and not f["ok_5m_long"][i]:
+                    continue
+                if side == -1 and not f["ok_5m_short"][i]:
+                    continue
+                entry_px = cur_c5
+                sl_dist = (entry_px - init_sl) / entry_px if side == 1 else (init_sl - entry_px) / entry_px
+                if sl_dist < min_sl_frac or sl_dist > max_sl_frac:
+                    blocked_sl_bounds += 1
+                    continue
+                if use_dynamic_leverage:
+                    trade_lev, est_liq_pct = _strategies.mtf_dynamic_leverage(
+                        sl_dist * 100.0, max_leverage=min(5, max_lev_cap),
+                        maint_margin_buf=maint_buf, min_sl_pct=min_sl_pct, max_sl_pct=max_sl_pct,
+                    )
+                else:
+                    trade_lev = max_lev_cap
+                    est_liq_pct = max(0.0, ((1.0 / trade_lev) - maint_buf) * 100.0)
+                    if (sl_dist * 100.0) > 0.50 * est_liq_pct:
+                        trade_lev = 0
+                if trade_lev <= 0:
+                    blocked_sl_bounds += 1
+                    continue
+
+                pos_exch_rt = mkt_entry_fee + exit_fee
+                pos_rt_slip = 2.0 * slip_per_side
+                pos_rt_cost = pos_exch_rt + pos_rt_slip
+                locked_m = sum(x["margin_inr"] for x in open_pos.values())
+                avail_m = max(0.0, eq - locked_m)
+                risk_amt = eq * (eff_risk_pct / 100.0)
+                notional = risk_amt / (sl_dist + pos_rt_cost)
+                margin_v = min(notional / trade_lev, avail_m * 0.98)
+                notional = margin_v * trade_lev
+                if notional < 2448.0:
+                    blocked_margin += 1
+                    continue
+                daily_entries[day_key] = daily_entries.get(day_key, 0) + 1
+                sl_pdist = abs(entry_px - init_sl)
+                open_pos[p] = {
+                    "side": side, "entry": entry_px, "entry_ts": ct,
+                    "sl": init_sl, "init_sl": init_sl, "be_sl": 0.0, "sl_dist": sl_dist,
+                    "tp1_px": entry_px + side * tp1_rr * sl_pdist,
+                    "tp2_px": entry_px + side * tp2_rr * sl_pdist,
+                    "tp1_bar_idx": -1,
+                    "hard_stop_ts": _compute_hard_stop_ts(ct),
+                    "leverage_used": trade_lev, "est_liq_dist_pct": est_liq_pct,
+                    "margin_inr": margin_v, "notional_inr": notional, "risk_amt_inr": risk_amt,
+                    "exch_rt_fee": pos_exch_rt, "rt_slip": pos_rt_slip, "rt_exec_cost": pos_rt_cost,
+                    "rem_frac": 1.0, "scaled_out": False, "liquidated": False,
+                    "funding_ticks": 0, "funding_ret": 0.0, "accrued_fund_per_unit": 0.0,
+                    "gross_ret": 0.0, "realized_ret": 0.0, "exit_px_w": 0.0,
+                    "exit_reason": "", "exit_ts": 0,
+                }
+            else:
+                # Step 3 (B2_MAKER_LIMIT): Resting post-only limit at closed 15m 50 EMA (max 1 placement per closed 15m bar)
+                if last_limit_m15i.get(p, -1) == m15i:
+                    continue
+                limit_px = e50_15
+                # Post-only side check: buy limit must rest strictly below current close; sell limit strictly above
+                if (side == 1 and cur_c5 <= limit_px) or (side == -1 and cur_c5 >= limit_px):
+                    continue
+                sl_dist = (limit_px - init_sl) / limit_px if side == 1 else (init_sl - limit_px) / limit_px
+                if sl_dist < min_sl_frac or sl_dist > max_sl_frac:
+                    blocked_sl_bounds += 1
+                    continue
+                if use_dynamic_leverage:
+                    trade_lev, est_liq_pct = _strategies.mtf_dynamic_leverage(
+                        sl_dist * 100.0, max_leverage=min(5, max_lev_cap),
+                        maint_margin_buf=maint_buf, min_sl_pct=min_sl_pct, max_sl_pct=max_sl_pct,
+                    )
+                else:
+                    trade_lev = max_lev_cap
+                    est_liq_pct = max(0.0, ((1.0 / trade_lev) - maint_buf) * 100.0)
+                    if (sl_dist * 100.0) > 0.50 * est_liq_pct:
+                        trade_lev = 0
+                if trade_lev <= 0:
+                    blocked_sl_bounds += 1
+                    continue
+                last_limit_m15i[p] = m15i
+                limit_orders_placed += 1
+                pending_limits[p] = {
+                    "side": side,
+                    "limit_px": limit_px,
+                    "init_sl": init_sl,
+                    "sl_dist": sl_dist,
+                    "leverage_used": trade_lev,
+                    "est_liq_dist_pct": est_liq_pct,
+                    "placed_idx": i,
+                    "expiry_idx": i + limit_exp_bars,
+                }
+
+    # Mark-to-market any open positions at end of window
+    for p in list(open_pos.keys()):
+        f = loaded_frames[p]
+        pos = open_pos[p]
+        last_ct = timeline[-1]
+        last_i = f["idx_by_close_ts"].get(last_ct, len(f["cl_5m"]) - 1)
+        exit_px = float(f["cl_5m"][last_i])
+        exit_ts = int(f["close_ts_5m"][last_i])
+        rem_frac = pos["rem_frac"]
+        leg_gross = pos["side"] * (exit_px - pos["entry"]) / pos["entry"]
+        pos["gross_ret"] += rem_frac * leg_gross
+        pos["realized_ret"] += rem_frac * (leg_gross - pos["rt_exec_cost"])
+        pos["exit_px_w"] += rem_frac * exit_px
+        pos["exit_reason"] = "End of Window (MTM)"
+        pos["exit_ts"] = exit_ts
+        pos["rem_frac"] = 0.0
+        _finalize(p, pos)
+
+    fill_rate = round((limit_orders_filled / limit_orders_placed) * 100.0, 1) if limit_orders_placed > 0 else None
+    summary = _mtf_daytrade_summary_metrics(trades, wallet_start, eq, max_dd, actual_days)
+    return {
+        **summary,
+        "trades": trades,
+        "trades_df": pd.DataFrame(trades) if trades else pd.DataFrame(),
+        "liquidations": liquidations,
+        "cost_mode": cm_key,
+        "entry_mode": emode,
+        "session_gate_enabled": bool(session_gate_enabled),
+        "runner_mode": rmode,
+        "limit_orders_placed": limit_orders_placed,
+        "limit_orders_filled": limit_orders_filled,
+        "limit_orders_expired": limit_orders_expired,
+        "fill_rate_pct": fill_rate,
+        "window_start_ts": timeline[0] if timeline else w_start,
+        "window_end_ts": timeline[-1] if timeline else global_end_ts,
+        "blocked_slot": blocked_slot,
+        "blocked_margin": blocked_margin,
+        "blocked_sl_bounds": blocked_sl_bounds,
+        "blocked_session": blocked_session,
+        "blocked_daily_cap": blocked_daily_cap,
+        "blocked_daily_loss": blocked_daily_loss,
+    }
+
+
+def run_mtf_opt_a_portfolio_backtest(
+    pairs: list[str] = None,
+    duration_days: int = 730,
+    wallet_inr: float = 30000.0,
+    leverage: int = 5,
+    usd_inr: float = 85.0,
+    max_concurrent_trades: int = 3,
+    risk_pct: float = 1.5,
+    cost_mode: str = "realism",
+    sl_atr_buf: float | None = None,
+    option_a_windfall_rr: float | None = None,
+    use_dynamic_leverage: bool = True,
+    loaded_frames: dict[str, dict] | None = None,
+    window_start_ts: int | None = None,
+    window_end_ts: int | None = None,
+) -> dict:
+    """Synchronous multi-coin portfolio backtest wrapper for Option A (`mtf_ema50_4h_1h_15m`)."""
+    universe = list(pairs or MTF_TOP4_HIGHBETA)
+    frames = loaded_frames if loaded_frames is not None else {
+        p: fr for p in universe if (fr := _load_mtf_opt_a_coin_frames(p, duration_days=duration_days)) is not None
+    }
+    return _simulate_mtf_opt_a_sync_portfolio(
+        loaded_frames=frames, universe=universe, duration_days=duration_days,
+        wallet_start=float(wallet_inr), leverage=leverage, usd_inr=usd_inr,
+        max_slots=max(1, int(max_concurrent_trades)), risk_pct=risk_pct,
+        cost_mode=cost_mode, sl_atr_buf=sl_atr_buf,
+        option_a_windfall_rr=option_a_windfall_rr, use_dynamic_leverage=use_dynamic_leverage,
+        window_start_ts=window_start_ts, window_end_ts=window_end_ts,
+    )
+
+
+def run_mtf_opt_b_portfolio_backtest(
+    pairs: list[str] = None,
+    duration_days: int = 730,
+    wallet_inr: float = 30000.0,
+    leverage: int = 5,
+    usd_inr: float = 85.0,
+    max_concurrent_trades: int = 3,
+    risk_pct: float = 1.5,
+    cost_mode: str = "realism",
+    sl_atr_buf: float | None = None,
+    entry_mode: str = "B1_MARKET",
+    session_gate_enabled: bool = True,
+    runner_mode: str = "fixed_3r",
+    max_trades_per_day: int = 2,
+    daily_loss_limit_r: float = -2.0,
+    use_dynamic_leverage: bool = True,
+    loaded_frames: dict[str, dict] | None = None,
+    window_start_ts: int | None = None,
+    window_end_ts: int | None = None,
+) -> dict:
+    """Synchronous multi-coin portfolio backtest wrapper for Option B (`mtf_ema50_1h_15m_5m_intraday`)."""
+    universe = list(pairs or MTF_TOP4_HIGHBETA)
+    frames = loaded_frames if loaded_frames is not None else {
+        p: fr for p in universe if (fr := _load_mtf_opt_b_coin_frames(p, duration_days=duration_days)) is not None
+    }
+    return _simulate_mtf_opt_b_sync_portfolio(
+        loaded_frames=frames, universe=universe, duration_days=duration_days,
+        wallet_start=float(wallet_inr), leverage=leverage, usd_inr=usd_inr,
+        max_slots=max(1, int(max_concurrent_trades)), risk_pct=risk_pct,
+        cost_mode=cost_mode, sl_atr_buf=sl_atr_buf,
+        entry_mode=entry_mode, session_gate_enabled=session_gate_enabled,
+        runner_mode=runner_mode, max_trades_per_day=max_trades_per_day,
+        daily_loss_limit_r=daily_loss_limit_r, use_dynamic_leverage=use_dynamic_leverage,
+        window_start_ts=window_start_ts, window_end_ts=window_end_ts,
+    )
+
+
 def run_portfolio_single_slot_backtest(
     pairs: list[str] = None,
     duration_days: int = 30,
@@ -9384,6 +10710,22 @@ def run_portfolio_single_slot_backtest(
     )
 
     universe = list(pairs or HIGH_VOL_FUTURES_UNIVERSE)
+    if str(strategy_id) == "mtf_ema50_4h_1h_15m":
+        return run_mtf_opt_a_portfolio_backtest(
+            pairs=universe, duration_days=duration_days, wallet_inr=eff_wallet_inr,
+            leverage=leverage, usd_inr=usd_inr, max_concurrent_trades=max_concurrent_trades,
+            risk_pct=float(_strategies.get_strategy_tuning().get("mtf_risk_pct", 1.5)),
+            cost_mode=str(cost_mode or "realism"), sl_atr_buf=sl_atr_buf,
+            use_dynamic_leverage=use_dynamic_leverage,
+        )
+    if str(strategy_id) == "mtf_ema50_1h_15m_5m_intraday":
+        return run_mtf_opt_b_portfolio_backtest(
+            pairs=universe, duration_days=duration_days, wallet_inr=eff_wallet_inr,
+            leverage=leverage, usd_inr=usd_inr, max_concurrent_trades=max_concurrent_trades,
+            risk_pct=float(_strategies.get_strategy_tuning().get("mtf_risk_pct", 1.5)),
+            cost_mode=str(cost_mode or "realism"), sl_atr_buf=sl_atr_buf,
+            use_dynamic_leverage=use_dynamic_leverage,
+        )
     if str(strategy_id) in getattr(_strategies, "MTF_EMA50_STRATEGIES", ()):
         return run_mtf_ema50_portfolio_backtest(
             pairs=universe,
@@ -10344,6 +11686,8 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "migrate_mtf_ema50_v2_if_needed": migrate_mtf_ema50_v2_if_needed,
             "run_mtf_ema50_single_coin_backtest": run_mtf_ema50_single_coin_backtest,
             "run_mtf_ema50_portfolio_backtest": run_mtf_ema50_portfolio_backtest,
+            "run_mtf_opt_a_portfolio_backtest": run_mtf_opt_a_portfolio_backtest,
+            "run_mtf_opt_b_portfolio_backtest": run_mtf_opt_b_portfolio_backtest,
             "compute_fixed_rr_risk_margin_inr": compute_fixed_rr_risk_margin_inr,
             "set_daily_session_lock": set_daily_session_lock,
             "_collect_fixed_rr_portfolio_candidates": _collect_fixed_rr_portfolio_candidates,

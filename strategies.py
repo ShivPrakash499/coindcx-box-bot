@@ -4336,7 +4336,47 @@ MTF_MIN_SL_PCT = 0.50
 MTF_MAX_SL_PCT = 12.0
 MTF_FAR_TP_PCT = 35.0
 MTF_MAINT_MARGIN_BUF = 0.006  # 0.60% isolated maintenance margin buffer for CoinDCX/Binance futures
+MTF_DAYTRADE_MMR = 0.015      # 1.50% CoinDCX Tier-1 isolated MMR for Option A/B daytrade experiments
 MTF_MIN_BE_OFFSET_FRAC = 0.0025  # +0.25% minimum Runner BE offset (covers fees + funding)
+MTF_DAYTRADE_STRATEGIES = ("mtf_ema50_4h_1h_15m", "mtf_ema50_1h_15m_5m_intraday")
+
+# Option A: Short-Swing (4H/1H/15m) Constants — Target Hold 12-48h
+MTF_OPTA_ADX_MIN = 20.0
+MTF_OPTA_SLOPE_BARS = 5
+MTF_OPTA_SLOPE_MIN_PCT = 0.15
+MTF_OPTA_MAX_WHIPSAWS = 2
+MTF_OPTA_WHIPSAW_LOOKBACK = 12
+MTF_OPTA_ZONE_ATR_MULT = 0.50
+MTF_OPTA_ZONE_LOOKBACK_1H = 3
+MTF_OPTA_MAX_EXT_ATR_1H = 2.0
+MTF_OPTA_SL_SWING_1H = 4
+MTF_OPTA_SL_ATR_BUF = 0.50
+MTF_OPTA_MIN_SL_PCT = 1.20
+MTF_OPTA_MAX_SL_PCT = 8.00
+
+# Option B: Same-Day Intraday (1H/15m/5m) Constants — Target Hold 2-8h (Zero Overnight)
+MTF_OPTB_ADX_MIN = 22.0
+MTF_OPTB_SLOPE_BARS = 5
+MTF_OPTB_SLOPE_MIN_PCT = 0.10
+MTF_OPTB_MAX_WHIPSAWS = 2
+MTF_OPTB_WHIPSAW_LOOKBACK = 12
+MTF_OPTB_ATR_SMA_LEN = 20
+MTF_OPTB_ZONE_ATR_MULT = 0.50
+MTF_OPTB_ZONE_LOOKBACK_15M = 3
+MTF_OPTB_MAX_EXT_ATR_15M = 1.8
+MTF_OPTB_SL_SWING_15M = 4
+MTF_OPTB_SL_ATR_BUF = 0.50
+MTF_OPTB_MIN_SL_PCT = 0.85
+MTF_OPTB_MAX_SL_PCT = 4.00
+MTF_OPTB_SESSION_START_UTC_HR = 8
+MTF_OPTB_SESSION_END_UTC_HR = 17
+MTF_OPTB_EOD_FLATTEN_UTC_HR = 18
+MTF_OPTB_MAX_HOLD_HOURS = 12
+MTF_OPTB_MAX_TRADES_PER_DAY = 2
+MTF_OPTB_DAILY_LOSS_LIMIT_R = -2.0
+MTF_OPTB_TP1_RR = 1.5
+MTF_OPTB_TP2_RR = 3.0
+MTF_OPTB_LIMIT_EXPIRY_BARS = 3
 
 
 def mtf_allowed_autotrade_pairs(universe_key: str | None = None) -> tuple[str, ...]:
@@ -4351,17 +4391,23 @@ def mtf_allowed_autotrade_pairs(universe_key: str | None = None) -> tuple[str, .
     return ("B-ETH_USDT",)
 
 
-def mtf_dynamic_leverage(sl_dist_pct: float, max_leverage: int = 5) -> tuple[int, float]:
+def mtf_dynamic_leverage(
+    sl_dist_pct: float,
+    max_leverage: int = 5,
+    maint_margin_buf: float = MTF_MAINT_MARGIN_BUF,
+    min_sl_pct: float = MTF_MIN_SL_PCT,
+    max_sl_pct: float = MTF_MAX_SL_PCT,
+) -> tuple[int, float]:
     """
-    v2 Dynamic Leverage Cap (Liquidation Protection) based on structural 4H SL distance:
+    v2 Dynamic Leverage Cap (Liquidation Protection) based on structural SL distance:
       - sl_dist <= 7.0%        -> 5x
       - 7.0% < sl_dist <= 10%  -> 3x
       - 10% < sl_dist <= 12%   -> 2x
-      - Rejects (returns 0) if sl_dist > 12.0%, sl_dist < MTF_MIN_SL_PCT, or sl_dist > 0.50 * est_liq_dist.
+      - Rejects (returns 0) if sl_dist outside [min_sl_pct, max_sl_pct], or sl_dist > 0.50 * est_liq_dist.
     Returns `(leverage_used, est_liq_dist_pct)`.
     """
     sl_p = float(sl_dist_pct or 0.0)
-    if sl_p < MTF_MIN_SL_PCT or sl_p > MTF_MAX_SL_PCT:
+    if sl_p < float(min_sl_pct) or sl_p > float(max_sl_pct):
         return 0, 0.0
     if sl_p <= 7.0:
         tier_lev = 5
@@ -4371,7 +4417,7 @@ def mtf_dynamic_leverage(sl_dist_pct: float, max_leverage: int = 5) -> tuple[int
         tier_lev = 2
     cap_lev = max(1, int(max_leverage or 5))
     lev = min(tier_lev, cap_lev)
-    est_liq_dist_pct = max(0.0, ((1.0 / lev) - MTF_MAINT_MARGIN_BUF) * 100.0)
+    est_liq_dist_pct = max(0.0, ((1.0 / lev) - float(maint_margin_buf)) * 100.0)
     if sl_p > 0.50 * est_liq_dist_pct:
         return 0, round(est_liq_dist_pct, 3)
     return lev, round(est_liq_dist_pct, 3)
@@ -4487,6 +4533,38 @@ def mtf_daily_bias_series(
             continue
         bias[i] = 1 if bull_2 else -1
     return bias, e50, adx, slope_arr
+
+
+def mtf_htf_bias_series(
+    df_htf: pd.DataFrame,
+    adx_min: float = 20.0,
+    slope_bars: int = 5,
+    slope_min_pct: float = 0.15,
+    max_whipsaws: int = 2,
+    whipsaw_lookback: int = 12,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Generic causal HTF Step 1 Macro Bias & Chop Filter (used by Option A 4H and Option B 1H).
+    Strictly evaluates completed bars only:
+      - 2 consecutive closes above rising 50 EMA (5-bar slope >= +slope_min_pct) -> +1 (LONG)
+      - 2 consecutive closes below falling 50 EMA (5-bar slope <= -slope_min_pct) -> -1 (SHORT)
+      - ADX(14) >= adx_min AND <= max_whipsaws close-crosses over last whipsaw_lookback bars.
+    Returns `(bias_arr, ema50_arr, adx_arr, slope_pct_arr)`.
+    """
+    return mtf_daily_bias_series(
+        df1d=df_htf,
+        adx_min=float(adx_min),
+        slope_bars=int(slope_bars),
+        slope_min_pct=float(slope_min_pct),
+        max_whipsaws=int(max_whipsaws),
+        whipsaw_lookback=int(whipsaw_lookback),
+    )
+
+
+def mtf_calc_sma(arr: np.ndarray, period: int = 20) -> np.ndarray:
+    """Strictly causal rolling simple moving average (NaN-free warmup using min_periods=period)."""
+    s = pd.Series(np.asarray(arr, dtype=float))
+    return s.rolling(window=max(1, int(period)), min_periods=max(1, int(period))).mean().to_numpy(float)
 
 
 def _closed_tf_candles(pair: str, interval: str, limit: int) -> pd.DataFrame:
@@ -4862,6 +4940,185 @@ class MtfEma50TrendStrategy(Strategy):
         return rows
 
 
+class MtfEma50ShortSwingStrategy(Strategy):
+    """
+    Option A — Short-Swing MTF 50 EMA (4H Bias + Chop -> 1H Pullback & Swing SL -> 15m Sniper -> 1H/4H Split Exit).
+    Target hold: 12-48 hours. Experimental A/B strategy on `experiment-mtf-daytrade-ab`.
+    """
+    id = "mtf_ema50_4h_1h_15m"
+    name = "MTF 50 EMA Short-Swing (4H Bias • 1H Pullback & 50% Exit • 15m Sniper)"
+    short = "MTF 4H/1H/15m"
+    timeframe = "4H Macro Bias -> 1H 50 EMA Pullback & Swing SL -> 15m 50 EMA Trigger -> 1H/4H Split Exit"
+    description = (
+        "Option A Short-Swing adaptation of MTF 50 EMA (12-48h target hold): "
+        "4H macro bias (2 closes, >=0.15% 5-bar slope, ADX>=20, <=2 whipsaws/12) -> "
+        "1H 50 EMA pullback (<=0.50x ATR14 within 3 bars, <=2.0x ext) + 1H swing SL (0.50x ATR14, 1.2%-8.0%) -> "
+        "15m 50 EMA trigger -> 50% scale-out on 2x 1H cross (+ dynamic BE) + 50% 4H EMA runner (or +4R cap)."
+    )
+    daily_warmup_days = 30
+    tp1_name = "50% Scale-Out (2x 1H Close Across 1H 50 EMA -> BE)"
+    tp2_name = "50% Runner (4H Close Across 4H 50 EMA)"
+    uses_live_price = True
+    mtf_split_exit = True
+
+    def compute_levels(self, pair):
+        df4h = _closed_tf_candles(pair, "4h", 160)
+        df1h = _closed_tf_candles(pair, "1h", 160)
+        df15m = eng.fetch_coindcx_candles(pair=pair, interval="15m", limit=160, sync_live_price=False)
+        if df4h.empty or len(df4h) < 60 or df1h.empty or len(df1h) < 55 or df15m is None or len(df15m) < 55:
+            return None
+        df15m = df15m.sort_values("timestamp").reset_index(drop=True)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        c15 = df15m[(df15m["timestamp"].astype("int64") + 900_000) <= now_ms].reset_index(drop=True)
+        df15m = c15 if len(c15) >= 55 else df15m.iloc[:-1].reset_index(drop=True)
+        df15m["EMA50"] = df15m["close"].astype(float).ewm(span=50, adjust=False).mean()
+        bias_4h, e50_4h, adx_4h, slope_4h = mtf_htf_bias_series(
+            df4h, adx_min=MTF_OPTA_ADX_MIN, slope_bars=MTF_OPTA_SLOPE_BARS,
+            slope_min_pct=MTF_OPTA_SLOPE_MIN_PCT, max_whipsaws=MTF_OPTA_MAX_WHIPSAWS,
+            whipsaw_lookback=MTF_OPTA_WHIPSAW_LOOKBACK,
+        )
+        b_side = int(bias_4h[-1])
+        ref = float(df15m["close"].iloc[-1])
+        return {
+            "EMA50_4H": eng.round_asset_price(float(e50_4h[-1]), ref),
+            "EMA50_1H": eng.round_asset_price(float(df1h["EMA50"].iloc[-1]), ref),
+            "EMA50_15M": eng.round_asset_price(float(df15m["EMA50"].iloc[-1]), ref),
+            "ATR14_1H": eng.round_asset_price(float(df1h["ATR14"].iloc[-1]), ref),
+            "ADX14_4H": round(float(adx_4h[-1]), 1),
+            "SLOPE_4H_PCT": round(float(slope_4h[-1]), 2),
+            "MTF_BIAS_SIDE": b_side,
+            "MTF_BIAS": "BULLISH" if b_side == 1 else ("BEARISH" if b_side == -1 else "CASH (CHOP)"),
+            "SWING_1H_HIGH": eng.round_asset_price(float(df1h["high"].iloc[-MTF_OPTA_SL_SWING_1H:].max()), ref),
+            "SWING_1H_LOW": eng.round_asset_price(float(df1h["low"].iloc[-MTF_OPTA_SL_SWING_1H:].min()), ref),
+            "_df4h": df4h, "_df1h": df1h, "_df15m": df15m,
+        }
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=30000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = False):
+        lv = levels if (isinstance(levels, dict) and "_df15m" in levels) else self.compute_levels(pair)
+        if not lv:
+            return None
+        df1h, df15m = lv["_df1h"], lv["_df15m"]
+        b_side = int(lv["MTF_BIAS_SIDE"])
+        cur_15, prev_15 = df15m.iloc[-1], df15m.iloc[-2]
+        entry_raw = float(cur_15["close"])
+        e50_1h, atr_1h, e50_15 = float(lv["EMA50_1H"]), float(lv["ATR14_1H"]), float(lv["EMA50_15M"])
+        out = {
+            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "pair": pair, "levels": {k: v for k, v in lv.items() if not str(k).startswith("_")},
+            "candle_ts": int(cur_15["timestamp"]), "signal": "NEUTRAL", "entry": entry_raw,
+            "stop_loss": 0.0, "tp1": 0.0, "tp2": 0.0, "mtf_split_exit": True,
+        }
+        if b_side == 0:
+            out["setup"] = f"CASH / 4H CHOP FILTER (ADX {lv['ADX14_4H']}, Slope {lv['SLOPE_4H_PCT']:+.2f}%)"
+            return self._stamp(out)
+        hi_1, lo_1, e_1, a_1 = df1h["high"].to_numpy(float), df1h["low"].to_numpy(float), df1h["EMA50"].to_numpy(float), df1h["ATR14"].to_numpy(float)
+        touched = False
+        for k in range(max(0, len(df1h) - MTF_OPTA_ZONE_LOOKBACK_1H), len(df1h)):
+            if b_side == 1 and lo_1[k] <= e_1[k] + MTF_OPTA_ZONE_ATR_MULT * a_1[k] and hi_1[k] >= e_1[k] - 1.5 * a_1[k]:
+                touched = True
+                break
+            if b_side == -1 and hi_1[k] >= e_1[k] - MTF_OPTA_ZONE_ATR_MULT * a_1[k] and lo_1[k] <= e_1[k] + 1.5 * a_1[k]:
+                touched = True
+                break
+        ext_atr = (b_side * (entry_raw - e50_1h) / atr_1h) if atr_1h > 0 else 99.0
+        if (not touched) or ext_atr > MTF_OPTA_MAX_EXT_ATR_1H or ext_atr < -1.5:
+            out["setup"] = f"WAIT FOR 1H PULLBACK (ext {ext_atr:+.2f}x ATR)"
+            return self._stamp(out)
+        c_o, c_h, c_l, c_c = float(cur_15["open"]), float(cur_15["high"]), float(cur_15["low"]), entry_raw
+        p_c, p_e = float(prev_15["close"]), float(prev_15["EMA50"])
+        ok_15 = ((p_c <= p_e or c_l <= e50_15) and c_c > e50_15 and c_c > c_o) if b_side == 1 else ((p_c >= p_e or c_h >= e50_15) and c_c < e50_15 and c_c < c_o)
+        if not ok_15:
+            out["setup"] = "1H ZONE ARMED — WAITING 15m SNIPER"
+            return self._stamp(out)
+        if b_side == 1:
+            raw_sl = min(float(lv["SWING_1H_LOW"]), float(df15m["low"].iloc[-4:].min())) - MTF_OPTA_SL_ATR_BUF * atr_1h
+            sl_dist_pct = (entry_raw - raw_sl) / entry_raw * 100.0
+        else:
+            raw_sl = max(float(lv["SWING_1H_HIGH"]), float(df15m["high"].iloc[-4:].max())) + MTF_OPTA_SL_ATR_BUF * atr_1h
+            sl_dist_pct = (raw_sl - entry_raw) / entry_raw * 100.0
+        dyn_lev, est_liq = mtf_dynamic_leverage(
+            sl_dist_pct, max_leverage=min(5, int(leverage or 5)),
+            maint_margin_buf=MTF_DAYTRADE_MMR, min_sl_pct=MTF_OPTA_MIN_SL_PCT, max_sl_pct=MTF_OPTA_MAX_SL_PCT,
+        )
+        if raw_sl <= 0 or dyn_lev <= 0:
+            out["setup"] = f"SKIP: 1H Swing SL {sl_dist_pct:.2f}% outside [{MTF_OPTA_MIN_SL_PCT}%, {MTF_OPTA_MAX_SL_PCT}%]"
+            return self._stamp(out)
+        d = "LONG" if b_side == 1 else "SHORT"
+        entry = eng.round_asset_price(entry_raw, entry_raw)
+        stop = eng.round_asset_price(raw_sl, entry)
+        tp1 = eng.round_asset_price(entry + b_side * 2.0 * abs(entry - stop), entry)
+        tp2 = eng.round_asset_price(entry + b_side * 4.0 * abs(entry - stop), entry)
+        out.update({"signal": d, "entry": entry, "stop_loss": stop, "tp1": tp1, "tp2": tp2, "leverage_used": dyn_lev, "est_liq_dist_pct": est_liq})
+        return self._stamp(out)
+
+
+class MtfEma50IntradayStrategy(Strategy):
+    """
+    Option B — Same-Day Intraday MTF 50 EMA (1H Bias + 15m Vol Expansion -> 15m Pullback -> 5m Market or Maker Limit -> 1.5R/3.0R + EOD Stop).
+    Target hold: 2-8 hours (zero overnight). Experimental A/B strategy on `experiment-mtf-daytrade-ab`.
+    """
+    id = "mtf_ema50_1h_15m_5m_intraday"
+    name = "MTF 50 EMA Same-Day Intraday (1H Bias • 15m Pullback • 5m Trigger • 1.5R/3.0R + EOD)"
+    short = "MTF 1H/15m/5m"
+    timeframe = "1H Bias + 15m Vol Exp -> 15m 50 EMA Pullback -> 5m Market/Maker -> 1.5R/3.0R + 18:00 UTC EOD"
+    description = (
+        "Option B Same-Day Intraday MTF 50 EMA (2-8h target hold, zero overnight): "
+        "08:00-17:00 UTC session gate + max 2 trades/day / -2R daily circuit breaker; "
+        "1H bias (2 closes, >=0.10% slope, ADX>=22, <=2 whipsaws/12) + 15m ATR14 > SMA20(ATR14); "
+        "15m pullback + 15m swing SL (0.50x ATR14, 0.85%-4.00%); 5m Market Sniper or Post-Only Maker Limit @ 15m 50 EMA; "
+        "50% TP1 @ +1.5R (+BE) + 50% TP2 @ +3.0R + hard flatten @ 18:00 UTC or 12h."
+    )
+    daily_warmup_days = 10
+    tp1_name = "50% TP1 (+1.5R -> BE +0.25%)"
+    tp2_name = "50% TP2 (+3.0R) / 18:00 UTC EOD Stop"
+    uses_live_price = True
+    mtf_split_exit = True
+
+    def compute_levels(self, pair):
+        df1h = _closed_tf_candles(pair, "1h", 160)
+        df15m = eng.fetch_coindcx_candles(pair=pair, interval="15m", limit=160, sync_live_price=False)
+        if df1h.empty or len(df1h) < 60 or df15m is None or len(df15m) < 60:
+            return None
+        df15m = df15m.sort_values("timestamp").reset_index(drop=True)
+        now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+        c15 = df15m[(df15m["timestamp"].astype("int64") + 900_000) <= now_ms].reset_index(drop=True)
+        df15m = c15 if len(c15) >= 55 else df15m.iloc[:-1].reset_index(drop=True)
+        df15m["EMA50"] = df15m["close"].astype(float).ewm(span=50, adjust=False).mean()
+        df15m["ATR14"] = mtf_calc_atr(df15m, 14)
+        atr_sma20 = mtf_calc_sma(df15m["ATR14"].to_numpy(float), MTF_OPTB_ATR_SMA_LEN)
+        bias_1h, e50_1h, adx_1h, slope_1h = mtf_htf_bias_series(
+            df1h, adx_min=MTF_OPTB_ADX_MIN, slope_bars=MTF_OPTB_SLOPE_BARS,
+            slope_min_pct=MTF_OPTB_SLOPE_MIN_PCT, max_whipsaws=MTF_OPTB_MAX_WHIPSAWS,
+            whipsaw_lookback=MTF_OPTB_WHIPSAW_LOOKBACK,
+        )
+        b_side = int(bias_1h[-1])
+        ref = float(df15m["close"].iloc[-1])
+        vol_exp = bool(not np.isnan(atr_sma20[-1]) and float(df15m["ATR14"].iloc[-1]) > float(atr_sma20[-1]))
+        return {
+            "EMA50_1H": eng.round_asset_price(float(e50_1h[-1]), ref),
+            "EMA50_15M": eng.round_asset_price(float(df15m["EMA50"].iloc[-1]), ref),
+            "ATR14_15M": eng.round_asset_price(float(df15m["ATR14"].iloc[-1]), ref),
+            "ADX14_1H": round(float(adx_1h[-1]), 1),
+            "SLOPE_1H_PCT": round(float(slope_1h[-1]), 2),
+            "VOL_EXPANSION_15M": vol_exp,
+            "MTF_BIAS_SIDE": b_side,
+            "MTF_BIAS": "BULLISH" if b_side == 1 else ("BEARISH" if b_side == -1 else "CASH (CHOP)"),
+            "SWING_15M_HIGH": eng.round_asset_price(float(df15m["high"].iloc[-MTF_OPTB_SL_SWING_15M:].max()), ref),
+            "SWING_15M_LOW": eng.round_asset_price(float(df15m["low"].iloc[-MTF_OPTB_SL_SWING_15M:].min()), ref),
+        }
+
+    def evaluate_signal(self, pair, levels=None, margin_inr=30000, leverage=DEFAULT_LEVERAGE, usd_inr=85.0, allow_box_flip: bool = False):
+        lv = levels if isinstance(levels, dict) else self.compute_levels(pair)
+        if not lv:
+            return None
+        return self._stamp({
+            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "pair": pair, "levels": lv, "signal": "NEUTRAL",
+            "setup": f"Intraday 1H Bias: {lv.get('MTF_BIAS')} | 15m Vol Exp: {lv.get('VOL_EXPANSION_15M')}",
+            "mtf_split_exit": True,
+        })
+
+
 AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
     ("mtf_ema50_1d_4h_1h", "MTF 50 EMA Trend (1D Bias + Chop • 4H Pullback & 50% Exit • 1H Sniper • ETH Solo 2%) (Recommended)"),
     (ROUTER_MODE_ID, "Weekly Auto Router: Trend -> EMA Cross Trend | Range -> Box Fixed 1:3 (1 trade/day)"),
@@ -4953,6 +5210,8 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
     ),
     EmaCrossTrendStrategy.id: EmaCrossTrendStrategy(),
     MtfEma50TrendStrategy.id: MtfEma50TrendStrategy(),
+    MtfEma50ShortSwingStrategy.id: MtfEma50ShortSwingStrategy(),
+    MtfEma50IntradayStrategy.id: MtfEma50IntradayStrategy(),
     "box_flip": BoxFlipContinuationStrategy(sid="box_flip", name="Box Flip Continuation (Manual)"),
     "box_flip_weekly": BoxFlipContinuationStrategy(sid="box_flip_weekly", name="Box Flip Continuation + 7d Trend (Manual)", weekly_aligned=True),
     "weekly_trend_router": WeeklyTrendStrategy(

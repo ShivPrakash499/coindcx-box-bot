@@ -3811,6 +3811,210 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     print("  -> PASS: MTF 50 EMA v2 (Causality, Dynamic Lev 5x/3x/2x, Realism Costs/Funding, Pessimistic SL-First, Zero-Liq, Restart Persistence) verified!")
 
 
+def test_31_mtf_daytrade_option_a_and_b_strategies():
+    print("[31/31] Verifying MTF Daytrade A/B (Option A 4H/1H/15m & Option B 1H/15m/5m Causality, Session, EOD, Circuit Breaker, Maker Limit)...")
+    import numpy as np
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as st_mod
+
+    # 1. Registry & Dynamic Leverage w/ CoinDCX Tier-1 MMR=0.015 (proven 1D/4H/1H untouched)
+    assert "mtf_ema50_1d_4h_1h" in st_mod.STRATEGY_REGISTRY
+    assert "mtf_ema50_4h_1h_15m" in st_mod.STRATEGY_REGISTRY
+    assert "mtf_ema50_1h_15m_5m_intraday" in st_mod.STRATEGY_REGISTRY
+    assert st_mod.MTF_EMA50_STRATEGIES == ("mtf_ema50_1d_4h_1h",)
+    assert st_mod.MTF_DAYTRADE_MMR == 0.015
+    assert st_mod.mtf_dynamic_leverage(1.0, maint_margin_buf=0.015, min_sl_pct=1.20, max_sl_pct=8.00)[0] == 0
+    assert st_mod.mtf_dynamic_leverage(8.5, maint_margin_buf=0.015, min_sl_pct=1.20, max_sl_pct=8.00)[0] == 0
+    lev5, liq5 = st_mod.mtf_dynamic_leverage(2.5, maint_margin_buf=0.015, min_sl_pct=1.20, max_sl_pct=8.00)
+    assert lev5 == 5 and abs(liq5 - 18.5) < 0.01, (lev5, liq5)
+    lev3, liq3 = st_mod.mtf_dynamic_leverage(7.5, maint_margin_buf=0.015, min_sl_pct=1.20, max_sl_pct=8.00)
+    assert lev3 == 3 and abs(liq3 - 31.833) < 0.01, (lev3, liq3)
+
+    # 2. Strict Closed-Candle Causality + Trailing Partial Bucket Drop (Option A 4H/1H/15m & Option B 1H/15m/5m)
+    t0 = 1_733_097_600_000  # 2024-12-02 00:00:00 UTC (exact day/4H/1H/15m/5m boundary)
+    # 15m data: 1200 bars + 2 trailing partial bars (00:00 and 00:15 of incomplete 1H/4H bucket)
+    n15 = 1202
+    ts15 = np.array([t0 + k * 900_000 for k in range(n15)], dtype=np.int64)
+    px15 = 100.0 + np.linspace(0.0, 25.0, n15) + 0.5 * np.sin(np.arange(n15) / 5.0)
+    df15 = pd.DataFrame({
+        "timestamp": ts15, "open": px15 - 0.1, "high": px15 + 0.4,
+        "low": px15 - 0.4, "close": px15, "volume": np.full(n15, 100.0),
+    })
+    fr_a = eng._load_mtf_opt_a_coin_frames("B-ETH_USDT", df15m_override=df15)
+    assert fr_a is not None
+    # Partial trailing 1H and 4H buckets MUST be dropped
+    assert int(fr_a["close_ts_1h"][-1]) <= int(ts15[-1] + 900_000)
+    assert int(fr_a["ts_1h"][-1]) < (int(ts15[-1]) // 3600_000) * 3600_000, "Partial trailing 1H bucket was not dropped!"
+    assert int(fr_a["ts_4h"][-1]) < (int(ts15[-1]) // 14400_000) * 14400_000, "Partial trailing 4H bucket was not dropped!"
+    # Zero lookahead on every 15m bar
+    va = (fr_a["h4_ptr"] >= 0) & (fr_a["h1_ptr"] >= 0)
+    assert not np.any(fr_a["close_ts_4h"][fr_a["h4_ptr"][va]] > fr_a["close_ts_15m"][va]), "Option A 4H lookahead!"
+    assert not np.any(fr_a["close_ts_1h"][fr_a["h1_ptr"][va]] > fr_a["close_ts_15m"][va]), "Option A 1H lookahead!"
+    # Check an intra-hour 15m bar (e.g., 08:15-08:30, close_ts=08:30): MUST point to 07:00-08:00 1H bar, NEVER 08:00-09:00
+    intra_idx = next(idx for idx in range(200, 400) if (int(fr_a["ts_15m"][idx]) % 3600_000) == 900_000)
+    assert int(fr_a["close_ts_1h"][int(fr_a["h1_ptr"][intra_idx])]) < int(fr_a["close_ts_15m"][intra_idx])
+
+    # 5m data: 3600 bars (~12.5 days) + 1 trailing partial bar (incomplete 15m & 1H bucket)
+    n5 = 3601
+    ts5 = np.array([t0 + k * 300_000 for k in range(n5)], dtype=np.int64)
+    px5 = 200.0 + np.linspace(0.0, 40.0, n5) + 0.6 * np.sin(np.arange(n5) / 7.0)
+    df5 = pd.DataFrame({
+        "timestamp": ts5, "open": px5 - 0.1, "high": px5 + 0.35,
+        "low": px5 - 0.35, "close": px5, "volume": np.full(n5, 50.0),
+    })
+    fr_b = eng._load_mtf_opt_b_coin_frames("B-ETH_USDT", df5m_override=df5)
+    assert fr_b is not None
+    assert int(fr_b["ts_15m"][-1]) < (int(ts5[-1]) // 900_000) * 900_000, "Partial trailing 15m bucket was not dropped!"
+    assert int(fr_b["ts_1h"][-1]) < (int(ts5[-1]) // 3600_000) * 3600_000, "Partial trailing 1H bucket was not dropped!"
+    vb = (fr_b["h1_ptr"] >= 0) & (fr_b["m15_ptr"] >= 0)
+    assert not np.any(fr_b["close_ts_1h"][fr_b["h1_ptr"][vb]] > fr_b["close_ts_5m"][vb]), "Option B 1H lookahead!"
+    assert not np.any(fr_b["close_ts_15m"][fr_b["m15_ptr"][vb]] > fr_b["close_ts_5m"][vb]), "Option B 15m lookahead!"
+
+    # 3. Deterministic Synthetic Option B Frame for Session Gate, EOD Time Stop, Circuit Breaker & B2 Maker Limit Tests
+    # Build 4 full UTC days (1152 5m bars) with exact flat base price 100.0, then inject targeted triggers on Day 3 (day_idx=3)
+    n_syn = 4 * 288  # 4 UTC days
+    ts_s = np.array([t0 + k * 300_000 for k in range(n_syn)], dtype=np.int64)
+    close_s = ts_s + 300_000
+    ts_15s = np.array([t0 + k * 900_000 for k in range(n_syn // 3)], dtype=np.int64)
+    ts_1hs = np.array([t0 + k * 3600_000 for k in range(n_syn // 12)], dtype=np.int64)
+
+    def _make_opt_b_frame():
+        op = np.full(n_syn, 100.0)
+        hi = np.full(n_syn, 100.2)
+        lo = np.full(n_syn, 99.8)
+        cl = np.full(n_syn, 100.0)
+        m15_n = len(ts_15s)
+        h1_n = len(ts_1hs)
+        return {
+            "pair": "B-ETH_USDT",
+            "ts_1h": ts_1hs, "close_ts_1h": ts_1hs + 3600_000,
+            "cl_1h": np.full(h1_n, 100.0), "e50_1h": np.full(h1_n, 99.0),
+            "adx_1h": np.full(h1_n, 30.0), "bias_1h": np.ones(h1_n, dtype=int),
+            "ts_15m": ts_15s, "close_ts_15m": ts_15s + 900_000,
+            "hi_15m": np.full(m15_n, 100.5), "lo_15m": np.full(m15_n, 99.5),
+            "cl_15m": np.full(m15_n, 100.0), "e50_15m": np.full(m15_n, 99.6),
+            "atr_15m": np.full(m15_n, 1.0), "atr_15m_sma20": np.full(m15_n, 0.8),
+            "vol_exp_15m": np.ones(m15_n, dtype=bool),
+            "zone_long_15m": np.ones(m15_n, dtype=bool), "zone_short_15m": np.zeros(m15_n, dtype=bool),
+            "sw_lo_15m": np.full(m15_n, 98.5), "sw_hi_15m": np.full(m15_n, 101.5),  # init_sl = 98.5 - 0.5*1.0 = 98.0 (2.0% SL)
+            "ts_5m": ts_s, "close_ts_5m": close_s,
+            "op_5m": op, "hi_5m": hi, "lo_5m": lo, "cl_5m": cl, "e50_5m": np.full(n_syn, 99.9),
+            "ok_5m_long": np.zeros(n_syn, dtype=bool), "ok_5m_short": np.zeros(n_syn, dtype=bool),
+            "h1_ptr": np.searchsorted(ts_1hs + 3600_000, close_s, side="right") - 1,
+            "m15_ptr": np.searchsorted(ts_15s + 900_000, close_s, side="right") - 1,
+            "idx_by_close_ts": {int(ct): idx for idx, ct in enumerate(close_s)},
+        }
+
+    # Day 3 base index = 3 * 288 = 864 (exact 00:00 UTC of Day 3; close_ts = 00:05 UTC)
+    d3 = 3 * 288
+    idx_0600 = d3 + 6 * 12 - 1   # close_ts = 06:00 UTC (outside 08:00-17:00)
+    idx_0900 = d3 + 9 * 12 - 1   # close_ts = 09:00 UTC (inside session)
+    idx_1000 = d3 + 10 * 12 - 1  # close_ts = 10:00 UTC
+    idx_1100 = d3 + 11 * 12 - 1  # close_ts = 11:00 UTC
+    idx_1800 = d3 + 18 * 12 - 1  # close_ts = 18:00 UTC (EOD hard flatten)
+    win_s_d3 = int(close_s[d3])
+    win_e_d3 = int(close_s[-1])
+
+    # 3A. Session Gate Test (06:00 UTC trigger blocked when Session ON, taken when Session OFF) + EOD 18:00 UTC Flatten!
+    f_sess = _make_opt_b_frame()
+    f_sess["ok_5m_long"][idx_0600] = True
+    r_sess_on = eng._simulate_mtf_opt_b_sync_portfolio(
+        {"B-ETH_USDT": f_sess}, ["B-ETH_USDT"], max_slots=1, risk_pct=2.0,
+        entry_mode="B1_MARKET", session_gate_enabled=True, window_start_ts=win_s_d3, window_end_ts=win_e_d3,
+    )
+    assert r_sess_on["total_trades"] == 0, f"06:00 UTC entry should be blocked by Session Gate: {r_sess_on}"
+    r_sess_off = eng._simulate_mtf_opt_b_sync_portfolio(
+        {"B-ETH_USDT": f_sess}, ["B-ETH_USDT"], max_slots=1, risk_pct=2.0,
+        entry_mode="B1_MARKET", session_gate_enabled=False, window_start_ts=win_s_d3, window_end_ts=win_e_d3,
+    )
+    assert r_sess_off["total_trades"] == 1 and r_sess_off["trades"][0]["exit_reason"] == "EOD Time Stop", r_sess_off["trades"]
+    assert int(r_sess_off["trades"][0]["exit_ts"]) == int(close_s[idx_1800]), "24/7 entry at 06:00 UTC must flatten at 18:00 UTC (12h)!"
+
+    # 3B. In-Session Entry (09:00 UTC) held flat -> MUST auto-flatten at exact 18:00 UTC (9h hold, zero overnight)
+    f_eod = _make_opt_b_frame()
+    f_eod["ok_5m_long"][idx_0900] = True
+    r_eod = eng._simulate_mtf_opt_b_sync_portfolio(
+        {"B-ETH_USDT": f_eod}, ["B-ETH_USDT"], max_slots=1, risk_pct=2.0,
+        entry_mode="B1_MARKET", session_gate_enabled=True, window_start_ts=win_s_d3, window_end_ts=win_e_d3,
+    )
+    assert r_eod["total_trades"] == 1 and r_eod["trades"][0]["exit_reason"] == "EOD Time Stop"
+    assert int(r_eod["trades"][0]["exit_ts"]) == int(close_s[idx_1800]) and abs(r_eod["trades"][0]["hold_hours"] - 9.0) < 0.01
+
+    # 3C. Daily Circuit Breaker: Max 2 trades/UTC day AND -2.0R halt!
+    f_cb = _make_opt_b_frame()
+    # Fire 3 setups at 09:00, 10:00, 11:00 UTC, stopping out #1 at 09:10 and #2 at 10:10 -> 3rd MUST be blocked!
+    f_cb["ok_5m_long"][idx_0900] = True
+    f_cb["lo_5m"][idx_0900 + 2] = 97.5  # stops out trade #1 at SL=98.0 (-1.0R)
+    f_cb["ok_5m_long"][idx_1000] = True
+    f_cb["lo_5m"][idx_1000 + 2] = 97.5  # stops out trade #2 at SL=98.0 (-1.0R => daily=-2.0R, count=2)
+    f_cb["ok_5m_long"][idx_1100] = True
+    r_cb = eng._simulate_mtf_opt_b_sync_portfolio(
+        {"B-ETH_USDT": f_cb}, ["B-ETH_USDT"], max_slots=1, risk_pct=2.0,
+        entry_mode="B1_MARKET", session_gate_enabled=True, max_trades_per_day=2, daily_loss_limit_r=-2.0,
+        window_start_ts=win_s_d3, window_end_ts=win_e_d3,
+    )
+    assert r_cb["total_trades"] == 2, f"Max 2 trades/day breaker failed: got {r_cb['total_trades']}"
+    # Test -2.0R loss halt specifically with max_trades_per_day=5: after 2 full -1R stop-outs, 3rd trade MUST STILL be halted!
+    r_cb_loss = eng._simulate_mtf_opt_b_sync_portfolio(
+        {"B-ETH_USDT": f_cb}, ["B-ETH_USDT"], max_slots=1, risk_pct=2.0,
+        entry_mode="B1_MARKET", session_gate_enabled=True, max_trades_per_day=5, daily_loss_limit_r=-1.95,
+        window_start_ts=win_s_d3, window_end_ts=win_e_d3,
+    )
+    assert r_cb_loss["total_trades"] == 2 and r_cb_loss["blocked_daily_loss"] >= 1, (r_cb_loss["total_trades"], r_cb_loss["blocked_daily_loss"])
+
+    # 3D. Conservative B2_MAKER_LIMIT: Touch-Only (low == limit) MUST NOT Fill & MUST Expire in 3 Bars!
+    f_lim_exp = _make_opt_b_frame()
+    # Only allow zone_long_15m on the single 15m bar active at idx_0900 (m15_ptr[idx_0900])
+    f_lim_exp["zone_long_15m"][:] = False
+    f_lim_exp["zone_long_15m"][int(f_lim_exp["m15_ptr"][idx_0900])] = True
+    # limit_px = e50_15m = 99.6; bar closes at 100.0 (> 99.6); next 3 bars only TOUCH 99.6 (not strictly < 99.6)
+    f_lim_exp["lo_5m"][idx_0900 + 1:idx_0900 + 4] = 99.6
+    r_lim_exp = eng._simulate_mtf_opt_b_sync_portfolio(
+        {"B-ETH_USDT": f_lim_exp}, ["B-ETH_USDT"], max_slots=1, risk_pct=2.0,
+        entry_mode="B2_MAKER_LIMIT", session_gate_enabled=True, window_start_ts=win_s_d3, window_end_ts=win_e_d3,
+    )
+    assert r_lim_exp["limit_orders_placed"] == 1 and r_lim_exp["limit_orders_filled"] == 0 and r_lim_exp["limit_orders_expired"] == 1, r_lim_exp
+
+    # 3E. Conservative B2_MAKER_LIMIT: Strict Trade-Through (low < limit) Fills @ limit_px w/ Maker 0.0236% & 0% Entry Slip, Hits TP1 + TP2!
+    f_lim_fill = _make_opt_b_frame()
+    f_lim_fill["zone_long_15m"][:] = False
+    f_lim_fill["zone_long_15m"][int(f_lim_fill["m15_ptr"][idx_0900])] = True
+    f_lim_fill["lo_5m"][idx_0900 + 2] = 99.55  # strictly < 99.6 within 3 bars -> FILLS at 99.6!
+    # SL = 98.0 -> sl_pdist = 1.6 -> TP1 = 99.6 + 1.5*1.6 = 102.0, TP2 = 99.6 + 3.0*1.6 = 104.4
+    f_lim_fill["hi_5m"][idx_0900 + 4] = 102.2  # TP1 hit -> SL moves to BE (+0.25% = 99.849)
+    # Keep intermediate bars above BE SL (99.849) so runner proceeds to TP2 cleanly
+    f_lim_fill["op_5m"][idx_0900 + 5:idx_0900 + 7] = 102.0
+    f_lim_fill["lo_5m"][idx_0900 + 5:idx_0900 + 7] = 101.5
+    f_lim_fill["cl_5m"][idx_0900 + 5:idx_0900 + 7] = 103.0
+    f_lim_fill["hi_5m"][idx_0900 + 6] = 104.6  # TP2 hit
+    r_lim_fill = eng._simulate_mtf_opt_b_sync_portfolio(
+        {"B-ETH_USDT": f_lim_fill}, ["B-ETH_USDT"], max_slots=1, risk_pct=2.0,
+        entry_mode="B2_MAKER_LIMIT", session_gate_enabled=True, cost_mode="realism",
+        window_start_ts=win_s_d3, window_end_ts=win_e_d3,
+    )
+    assert r_lim_fill["limit_orders_placed"] == 1 and r_lim_fill["limit_orders_filled"] == 1 and r_lim_fill["fill_rate_pct"] == 100.0
+    tr_lf = r_lim_fill["trades"][0]
+    assert abs(tr_lf["entry_price"] - 99.6) < 1e-4 and tr_lf["exit_reason"] == "TP1 (+1.5R) + TP2 (+3.0R)", tr_lf
+    # Verify exact Maker 0.0236% + Taker 0.0590% fee and exit-only 0.05% slippage!
+    exp_exch = round(tr_lf["notional_inr"] * (0.0002 * 1.18 + 0.0005 * 1.18), 2)
+    exp_slip = round(tr_lf["notional_inr"] * 0.0005, 2)
+    assert abs(tr_lf["exchange_fees_inr"] - exp_exch) <= 0.02 and abs(tr_lf["slippage_inr"] - exp_slip) <= 0.02, (tr_lf, exp_exch, exp_slip)
+
+    # 3F. Pessimistic Intra-Bar SL-First Check on Option B (bar piercing SL AND TP1 simultaneously MUST hit SL first!)
+    f_pess_b = _make_opt_b_frame()
+    f_pess_b["ok_5m_long"][idx_0900] = True
+    f_pess_b["lo_5m"][idx_0900 + 2] = 97.8  # pierces SL (98.0)
+    f_pess_b["hi_5m"][idx_0900 + 2] = 106.0  # simultaneously pierces TP1 & TP2!
+    r_pess_b = eng._simulate_mtf_opt_b_sync_portfolio(
+        {"B-ETH_USDT": f_pess_b}, ["B-ETH_USDT"], max_slots=1, risk_pct=2.0,
+        entry_mode="B1_MARKET", session_gate_enabled=True, window_start_ts=win_s_d3, window_end_ts=win_e_d3,
+    )
+    assert r_pess_b["trades"][0]["exit_reason"] == "Initial 15m Swing SL" and r_pess_b["trades"][0]["scaled_out"] is False, r_pess_b["trades"][0]
+
+    print("  -> PASS: MTF Daytrade A/B (Option A 4H/1H/15m & Option B 1H/15m/5m Causality, Session, EOD, Circuit Breaker, Maker Limit) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -3850,6 +4054,7 @@ if __name__ == "__main__":
     test_28_main_box_fixed_rr_strategy1_live_and_backtest()
     test_29_recommended_autotrade_v3_migration()
     test_30_mtf_ema50_1d_4h_1h_strategy()
+    test_31_mtf_daytrade_option_a_and_b_strategies()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
