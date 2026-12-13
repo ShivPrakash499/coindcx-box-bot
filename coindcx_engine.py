@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 36
+_REQUIRED_DAEMON_VERSION = 37
 ENTRY1_LIMIT_EXPIRY_SEC = 45 * 60  # Auto-cancel unfilled AutoTrade Entry 1 limit orders after 45 mins (3 x 15m candles)
 MAX_EMA_CONCURRENT_TRADES = 2      # Cap 15m 50/200 EMA to max 2 of 3 slots so >=1 slot stays open for Box Theory Sweep
 
@@ -3537,6 +3537,17 @@ def run_strategy_backtest(
                 box_time_stop_bars=box_time_stop_bars, apply_daily_loss_lock=apply_daily_loss_lock,
             )
     strat = _strategies.get_strategy(strategy_id)
+    if strat.id in getattr(_strategies, "MTF_EMA50_STRATEGIES", ()):
+        return run_mtf_ema50_single_coin_backtest(
+            pair=pair,
+            duration_days=duration_days,
+            margin_inr=margin_inr,
+            leverage=leverage,
+            usd_inr=usd_inr,
+            wallet_inr=wallet_inr,
+            progress_callback=progress_callback,
+            strategy_id=strat.id,
+        )
 
     if not usd_inr or usd_inr <= 0:
         usd_inr = get_coindcx_live_usdt_inr_rate()
@@ -4836,6 +4847,8 @@ _AUTOTRADE_CFG_MEM_CACHE = _PERSIST.setdefault("autotrade_cfg_cache", {"mtime": 
 _DURABLE_AUTOTRADE_KEYS = (
     "enabled",
     "recommended_autotrade_v3_migrated",
+    "mtf_ema50_v2_eth_solo_migrated",
+    "strategy_tuning",
     "one_trade_per_day",
     "daily_session_enabled",
     "daily_target_pct",
@@ -5102,6 +5115,43 @@ def migrate_recommended_autotrade_v3_if_needed() -> tuple[bool, dict]:
         "recommended_autotrade_v3_migrated": True,
     }
     return True, save_autotrade_config(updates, sync_sheet=not is_staging_environment())
+
+
+def migrate_mtf_ema50_v2_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent migration for `staging` (Paper AutoTrade) and `main` (Live AutoTrade)
+    activating the validated MTF 50 EMA v2 ETH Solo setup (daemon v37):
+      - Strategy Mode: `mtf_ema50_1d_4h_1h` (1D Bias + Chop • 4H Pullback & 50% Exit • 1H Sniper)
+      - AutoTrade Coin Scope: `eth_solo` (`B-ETH_USDT` only, 1-Slot)
+      - Risk Sizing: `2.0%` wallet risk per trade + Dynamic Leverage (`5x/3x/2x`)
+      - 4H Swing SL Buffer: `0.50x 4H ATR14`, Exact Spec Any-4H scale-out (`mtf_scale_out_profit_only=False`)
+      - Preserves user's `enabled` / `paper_autotrade_enabled` switch, custom margin,
+        and NEVER clears or modifies any currently open live/paper positions or locks!
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("mtf_ema50_v2_eth_solo_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning.update({
+        "mtf_adx_min": 18.0,
+        "mtf_exit_mode": "split_4h_1d_be",
+        "mtf_scale_out_profit_only": False,
+        "mtf_risk_pct": 2.0,
+        "mtf_cost_mode": "realism",
+        "mtf_sl_atr_buf": 0.50,
+        "mtf_autotrade_universe": "eth_solo",
+    })
+    updates = {
+        "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+        "leverage": DEFAULT_LEVERAGE,
+        "daily_session_enabled": False,
+        "one_trade_per_day": False,
+        "strategy_tuning": cur_tuning,
+        "mtf_ema50_v2_eth_solo_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
 
 
 def migrate_main_box_fixed_rr_if_needed() -> tuple[bool, dict]:
@@ -5450,6 +5500,11 @@ def clear_autotrade_active_lock(pair: str = None, sync_sheet: bool = False) -> d
                 if isinstance(h, dict) and h.get("pair") == p_pair:
                     if p_ts <= 0 or abs(float(h.get("opened_ts", 0.0) or 0.0) - p_ts) < 5.0:
                         h["closed"] = True
+            try:
+                import signal_monitor as _sm_clr
+                _sm_clr.clear_mtf_position_state(p_pair)
+            except Exception:
+                pass
         next_primary = (
             max(locks_map.values(), key=lambda x: float(x.get("opened_ts", 0.0) or 0.0))
             if locks_map else None
@@ -5644,6 +5699,7 @@ def sync_full_2entry_runner_to_position(
 
     strat_id = str(strategy_id or "box_theory").strip() or "box_theory"
     is_fixed_rr = (strat_id == "box_fixed_rr")
+    is_mtf_split = (strat_id == "mtf_ema50_1d_4h_1h")
     has_second_entry = (strat_id == "box_theory") and (entry2_px is not None and float(entry2_px or 0.0) > 0.0)
     use_full_s3_runner = (strat_id == "ema9_retest")
 
@@ -5654,7 +5710,14 @@ def sync_full_2entry_runner_to_position(
         except Exception:
             pass
 
-    if is_fixed_rr:
+    if is_mtf_split and sl_px and float(sl_px) > 0 and (tp2_px or tp1_px):
+        e1_val = format_order_price(pair, pos_entry)
+        e2_val = 0.0
+        sl_val = format_order_price(pair, float(sl_px))
+        tp2_val = format_order_price(pair, float(tp2_px or tp1_px))
+        tp1_val = format_order_price(pair, float(tp1_px or tp2_val))
+        norm = {"entry": e1_val, "entry2_sweep": 0.0, "tp1": tp1_val, "tp2": tp2_val, "stop_loss": sl_val}
+    elif is_fixed_rr:
         e1_val = format_order_price(pair, pos_entry)
         e2_val = 0.0
         _raw_sl = float(sl_px or 0.0)
@@ -5719,13 +5782,17 @@ def sync_full_2entry_runner_to_position(
             elif o_side == opp_side and not existing_opp_side_limit:
                 existing_opp_side_limit = o
 
-    # 2. Place TP1 (50% Partial Book) opposite-side Limit Order if not already open (Strategy 3 & Box Fixed 1:3 R:R keep 100% Full Exit)
+    # 2. Place TP1 (50% Partial Book) opposite-side Limit Order if not already open (Strategy 3, Box Fixed 1:3 R:R & MTF Split managed dynamically)
     tp1_order_id = ""
-    tp1_qty = format_order_quantity(pair, pos_qty * 0.5) if (not use_full_s3_runner and not is_fixed_rr) else 0.0
-    if (not use_full_s3_runner and not is_fixed_rr) and (tp1_qty * tp1_val * u_inr) < 2448.0 and (pos_qty * tp1_val * u_inr) >= 2448.0:
+    _skip_tp1_lim = use_full_s3_runner or is_fixed_rr or is_mtf_split
+    tp1_qty = format_order_quantity(pair, pos_qty * 0.5) if (not _skip_tp1_lim) else 0.0
+    if (not _skip_tp1_lim) and (tp1_qty * tp1_val * u_inr) < 2448.0 and (pos_qty * tp1_val * u_inr) >= 2448.0:
         tp1_qty = min(pos_qty, format_order_quantity(pair, (2500.0 / u_inr) / tp1_val))
 
-    if is_fixed_rr:
+    if is_mtf_split:
+        tp1_order_id = "MTF_SPLIT_4H_1D"
+        status_parts.append(f"MTF 4H/1D Split Exit Armed (50% on 2x4H 50 EMA Cross + BE -> 50% on 1D 50 EMA | 4H Swing SL ${sl_val})")
+    elif is_fixed_rr:
         tp1_order_id = "FIXED_RR_FULL_TP2"
         status_parts.append(f"Fixed 1:3 R:R 100% Bracket TP @ ${tp2_val} (No TP1 Partial • Fixed SL @ ${sl_val}, No BE Trail)")
     elif use_full_s3_runner:
@@ -5847,6 +5914,7 @@ def register_app_trade_lock(
     """
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     _init_sl_flag = (not bool(entry1_pending)) if initial_sl_set is None else bool(initial_sl_set)
+    now_ts_reg = time.time()
     lock_info = {
         "pair": pair,
         "direction": str(direction).upper(),
@@ -5863,18 +5931,56 @@ def register_app_trade_lock(
         "tp1": float(tp1 or 0.0),
         "tp2": float(tp2 or tp1 or 0.0),
         "tp1_hit": False,
+        "scaled_out": False,
+        "runner_be_price": 0.0,
         "runner_halfway_ratcheted": False,
         "stop_loss": float(stop_loss or 0.0),
+        "initial_sl": float(stop_loss or 0.0),
         "qty1": float(qty1 or 0.0),
         "target_qty1": float(qty1 or 0.0),
         "qty2": float(qty2 or 0.0),
         "margin_inr": float(margin_inr or 0.0),
         "leverage": int(leverage or 10),
+        "leverage_used": int(leverage or 10),
         "opened_at": now_str,
-        "opened_ts": time.time(),
+        "opened_ts": now_ts_reg,
+        "entry_ts": now_ts_reg,
         "mode": mode,
         "is_live_exchange": bool(is_live_exchange),
     }
+    if str(strategy_id or "") == "mtf_ema50_1d_4h_1h" or str(tp1_order_id or "") == "MTF_SPLIT_4H_1D":
+        try:
+            import signal_monitor as _sm_reg
+            _prev_mtf = _sm_reg.get_mtf_position_state(pair)
+            if (
+                isinstance(_prev_mtf, dict)
+                and str(_prev_mtf.get("direction", "")).upper() == lock_info["direction"]
+                and float(_prev_mtf.get("entry_price", 0.0) or 0.0) > 0
+                and lock_info["entry"] > 0
+                and abs(float(_prev_mtf["entry_price"]) - lock_info["entry"]) / lock_info["entry"] < 0.005
+            ):
+                lock_info["scaled_out"] = bool(_prev_mtf.get("scaled_out", False))
+                lock_info["tp1_hit"] = bool(_prev_mtf.get("scaled_out", False))
+                lock_info["runner_be_price"] = float(_prev_mtf.get("runner_be_price", 0.0) or 0.0)
+                if float(_prev_mtf.get("initial_sl", 0.0) or 0.0) > 0:
+                    lock_info["initial_sl"] = float(_prev_mtf["initial_sl"])
+                if lock_info["scaled_out"] and lock_info["runner_be_price"] > 0:
+                    lock_info["stop_loss"] = lock_info["runner_be_price"]
+                if float(_prev_mtf.get("entry_ts", 0.0) or 0.0) > 0:
+                    lock_info["entry_ts"] = float(_prev_mtf["entry_ts"])
+                    lock_info["opened_ts"] = float(_prev_mtf["entry_ts"])
+            _sm_reg.save_mtf_position_state(
+                pair,
+                scaled_out=bool(lock_info["scaled_out"]),
+                runner_be_price=float(lock_info["runner_be_price"]),
+                initial_sl=float(lock_info["initial_sl"]),
+                leverage_used=int(lock_info["leverage_used"]),
+                entry_ts=float(lock_info["entry_ts"]),
+                direction=lock_info["direction"],
+                entry_price=lock_info["entry"],
+            )
+        except Exception:
+            pass
     cfg = get_autotrade_config()
     locks_map = _get_active_locks_map(cfg)
     prev_lock = locks_map.get(pair) or cfg.get("active_trade_lock") or {}
@@ -6208,8 +6314,8 @@ def _auto_protect_live_position_tp1_sl(pos: dict) -> None:
         # CRITICAL GUARD 1: Manual CoinDCX Trade -> NEVER touch, attach, or reinforce user's TP or SL!
         if app_rec is None:
             return
-        # CRITICAL GUARD 1B: Box Fixed 1:3 R:R -> NEVER trail SL to breakeven or ratchet TP1/halfway!
-        if str(app_rec.get("strategy_id") or "") == "box_fixed_rr":
+        # CRITICAL GUARD 1B: Box Fixed 1:3 R:R & MTF Split-Exit manage SL via their own dedicated lifecycle rules
+        if str(app_rec.get("strategy_id") or "") in ("box_fixed_rr", "mtf_ema50_1d_4h_1h"):
             return
 
         _ratchet_sent_map = _PERSIST.setdefault("autoprotect_ratchet_sent", {})
@@ -6687,15 +6793,22 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             m_inr = float(_lock_snap.get("margin_inr", 20000.0) or 20000.0)
                             lev_v = int(_lock_snap.get("leverage", 10) or 10)
                             raw_pct = ((exit_p - e_p) / e_p) if (_is_long and e_p > 0) else (((e_p - exit_p) / e_p) if e_p > 0 else 0.0)
-                            # If TP1 was already hit on a 50/50 strategy, blend 50% at TP1 + 50% at exit_p
-                            is_s3_p = (str(_lock_snap.get("strategy_id", "")) == "ema9_retest")
-                            is_fx_p = (str(_lock_snap.get("strategy_id", "")) == "box_fixed_rr")
-                            if _lock_snap.get("tp1_hit") and not is_s3_p and not is_fx_p and _l_tp1 > 0 and e_p > 0:
-                                tp1_pct = ((_l_tp1 - e_p) / e_p) if _is_long else ((e_p - _l_tp1) / e_p)
-                                raw_pct = 0.5 * tp1_pct + 0.5 * raw_pct
+                            # If TP1 was already hit on a 50/50 strategy, blend 50% at TP1/scale-out + 50% at exit_p
+                            _sid_p = str(_lock_snap.get("strategy_id", ""))
+                            is_s3_p = (_sid_p == "ema9_retest")
+                            is_fx_p = (_sid_p == "box_fixed_rr")
+                            is_mtf_p = (_sid_p == "mtf_ema50_1d_4h_1h")
+                            if _lock_snap.get("tp1_hit") and not is_s3_p and not is_fx_p and e_p > 0:
+                                _half_px = float(_lock_snap.get("mtf_scale_out_px") or _l_tp1 or 0.0) if is_mtf_p else _l_tp1
+                                if _half_px > 0:
+                                    tp1_pct = ((_half_px - e_p) / e_p) if _is_long else ((e_p - _half_px) / e_p)
+                                    raw_pct = 0.5 * tp1_pct + 0.5 * raw_pct
                             if is_fx_p:
                                 _fx_fee_rt = (0.0004 if raw_pct > 0 else 0.0007) * 1.18
                                 roe_v = round(((raw_pct - _fx_fee_rt) * lev_v) * 100.0, 2)
+                            elif is_mtf_p:
+                                _mtf_fee_rt = (0.0005 + 0.0005) * 1.18 + 0.0010
+                                roe_v = round(((raw_pct - _mtf_fee_rt) * lev_v) * 100.0, 2)
                             else:
                                 roe_v = round((raw_pct * lev_v - 0.0118) * 100.0, 2)
                             net_inr = round(m_inr * (roe_v / 100.0), 2)
@@ -6726,6 +6839,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             sign_s = "+" if net_inr >= 0 else "-"
                             status_cell = f"{outcome_lbl} ({'+' if roe_v >= 0 else ''}{roe_v:.2f}% ROE | {sign_s}Rs.{abs(net_inr):,.0f} @ ${exit_p})"
                             _strat_names_p = {
+                                "mtf_ema50_1d_4h_1h": "MTF 50 EMA Trend 1D/4H/1H (Paper AutoTrade)",
                                 "box_fixed_rr": "Box Fixed 1:3 R:R (AutoTrade)",
                                 "box_theory": "Strategy 1: Box Theory Sweep (Staging Paper AutoTrade)",
                                 "ema50_200": "Strategy 4: 15m 50/200 EMA Pullback (Staging Paper AutoTrade)",
@@ -6770,16 +6884,22 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             return False
 
                         # Full Exit at TP2 or Stop Loss (Catastrophe SL or Ratcheted Runner SL)
+                        is_mtf_split_lock = (
+                            str(lock.get("strategy_id") or "") == "mtf_ema50_1d_4h_1h"
+                            or str(lock.get("tp1_order_id") or "") == "MTF_SPLIT_4H_1D"
+                        )
                         if hit_tp2 or hit_sl:
                             if is_live_ex:
                                 cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
                             else:
                                 if is_fixed_rr_lock:
                                     _exit_r = "Fixed 1:3 R:R Target Hit (100%)" if hit_tp2 else "Fixed Structural Stop Loss Hit"
+                                elif is_mtf_split_lock:
+                                    _exit_r = "MTF Runner BE SL Hit" if (hit_sl and tp1_already_hit) else ("MTF Initial 4H Swing SL Hit" if hit_sl else "MTF Far TP2 Hit")
                                 else:
                                     _exit_r = "TP2 Target Hit" if hit_tp2 else ("Profit-Locked SL Hit" if tp1_already_hit else ("80% TP1 Breakeven SL Hit" if lock.get("tp1_80pct_be_ratcheted") else "Stop Loss Hit"))
-                                _log_paper_close(px, _exit_r)
-                            if _day_lock_after_trade:
+                                _log_paper_close(l_sl if (is_mtf_split_lock and hit_sl and l_sl > 0) else px, _exit_r)
+                            if _day_lock_after_trade and not is_mtf_split_lock:
                                 _trade_won = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
                                 set_daily_session_lock(
                                     ("Daily Target Hit (1:3 R:R TP)" if hit_tp2 else "Daily Stop Loss Hit (Fixed SH/SL)") if is_fixed_rr_lock
@@ -6794,6 +6914,133 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                         # Box Fixed 1:3 R:R: STRICTLY NO TP1 50% partial book, NO breakeven trail,
                         # NO runner SL ratchet, and NO 6h time-stop — hold untouched until fixed TP2 or fixed SL!
                         if is_fixed_rr_lock:
+                            managed_locks[l_pair] = lock
+                            continue
+
+                        if is_mtf_split_lock:
+                            # MTF 1D/4H/1H Split Trailing Exit (v2 Restart-Safe):
+                            #   - Hydrates persisted `scaled_out`, `runner_be_price`, `initial_sl`, `leverage_used`, `entry_ts`
+                            #     from disk JSON so an app restart NEVER double-scales or drops runner trailing logic.
+                            try:
+                                import strategies as _strat_mtf
+                                _persisted_mtf = None
+                                try:
+                                    import signal_monitor as _sm_mtf
+                                    _persisted_mtf = _sm_mtf.get_mtf_position_state(l_pair)
+                                except Exception:
+                                    _sm_mtf = None
+                                _eff_scaled_out = bool(
+                                    tp1_already_hit
+                                    or lock.get("scaled_out", False)
+                                    or ((_persisted_mtf or {}).get("scaled_out", False))
+                                )
+                                _init_sl_val = float(
+                                    lock.get("initial_sl")
+                                    or (_persisted_mtf or {}).get("initial_sl")
+                                    or l_sl
+                                    or 0.0
+                                )
+                                _lev_used_val = int(
+                                    lock.get("leverage_used")
+                                    or (_persisted_mtf or {}).get("leverage_used")
+                                    or lock.get("leverage", 5)
+                                    or 5
+                                )
+                                _entry_ts_val = float(
+                                    lock.get("entry_ts")
+                                    or (_persisted_mtf or {}).get("entry_ts")
+                                    or l_ts
+                                    or time.time()
+                                )
+                                _runner_be_val = float(
+                                    lock.get("runner_be_price")
+                                    or (_persisted_mtf or {}).get("runner_be_price")
+                                    or 0.0
+                                )
+                                if _eff_scaled_out and not tp1_already_hit:
+                                    lock["tp1_hit"] = True
+                                    lock["scaled_out"] = True
+                                    tp1_already_hit = True
+                                    if float((_persisted_mtf or {}).get("scale_out_px", 0.0) or 0.0) > 0:
+                                        lock["mtf_scale_out_px"] = float(_persisted_mtf["scale_out_px"])
+                                    if _runner_be_val > 0:
+                                        lock["runner_be_price"] = _runner_be_val
+                                        lock["stop_loss"] = _runner_be_val
+                                        l_sl = _runner_be_val
+                                    save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
+                                lock.setdefault("initial_sl", _init_sl_val)
+                                lock.setdefault("leverage_used", _lev_used_val)
+                                lock.setdefault("entry_ts", _entry_ts_val)
+                                lock.setdefault("scaled_out", _eff_scaled_out)
+                                lock.setdefault("runner_be_price", _runner_be_val)
+
+                                _mtf_chk = _strat_mtf.live_mtf_ema50_exit_check(
+                                    pair=l_pair,
+                                    is_long=is_long,
+                                    entry_px=l_entry,
+                                    opened_ts=_entry_ts_val,
+                                    already_scaled_out=_eff_scaled_out,
+                                )
+                                if _mtf_chk.get("full_exit_1d"):
+                                    if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                        exit_coindcx_position(matched_live_pos["id"], pair=l_pair)
+                                    elif not is_live_ex:
+                                        _r_lbl = "MTF Split 50% 4H + 50% 1D 50 EMA Exit" if _eff_scaled_out else f"MTF 1D 50 EMA Exit ({_mtf_chk.get('reason', '')})"
+                                        _log_paper_close(px, _r_lbl)
+                                    clear_autotrade_active_lock(l_pair, sync_sheet=not is_live_ex)
+                                    closed_notes.append(f"{l_pair} MTF 1D 50 EMA runner exited")
+                                    continue
+                                if _mtf_chk.get("scale_out_50") and not _eff_scaled_out:
+                                    if is_live_ex and matched_live_pos:
+                                        _op_qty = float(matched_live_pos.get("quantity", 0.0) or 0.0)
+                                        _init_q = float(lock.get("qty1", _op_qty) or _op_qty)
+                                        if _op_qty > 0 and _op_qty >= _init_q * 0.72:
+                                            _half_q = format_order_quantity(l_pair, _op_qty * 0.5)
+                                            _p_lev = int(round(float(matched_live_pos.get("leverage", _lev_used_val) or _lev_used_val)))
+                                            if _half_q > 0:
+                                                place_coindcx_futures_order(
+                                                    pair=l_pair,
+                                                    side="SELL" if is_long else "BUY",
+                                                    quantity=_half_q,
+                                                    leverage=_p_lev,
+                                                    order_type="market_order",
+                                                    margin_currency="INR",
+                                                )
+                                    _be_sl = float(_mtf_chk.get("be_sl", 0.0) or 0.0)
+                                    _be_ok = (
+                                        _be_sl > 0
+                                        and ((_be_sl > l_sl and _be_sl < px * 0.999) if is_long else ((l_sl <= 0 or _be_sl < l_sl) and _be_sl > px * 1.001))
+                                    )
+                                    lock["tp1_hit"] = True
+                                    lock["scaled_out"] = True
+                                    lock["mtf_scale_out_px"] = px
+                                    lock["initial_sl"] = _init_sl_val
+                                    lock["leverage_used"] = _lev_used_val
+                                    lock["entry_ts"] = _entry_ts_val
+                                    if _be_ok:
+                                        lock["stop_loss"] = _be_sl
+                                        lock["runner_be_price"] = _be_sl
+                                        l_sl = _be_sl
+                                    else:
+                                        lock["runner_be_price"] = _runner_be_val
+                                    lock["mode"] = f"{lock.get('mode', 'MTF Trade')} [50% 4H Scaled Out @ ${px:,.4f}" + (f" -> BE SL ${l_sl:,.4f}]" if _be_ok else "]")
+                                    save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
+                                    if _sm_mtf is not None:
+                                        _sm_mtf.save_mtf_position_state(
+                                            l_pair,
+                                            scaled_out=True,
+                                            runner_be_price=float(lock.get("runner_be_price", 0.0) or 0.0),
+                                            initial_sl=_init_sl_val,
+                                            leverage_used=_lev_used_val,
+                                            entry_ts=_entry_ts_val,
+                                            direction=l_dir,
+                                            entry_price=l_entry,
+                                            scale_out_px=px,
+                                        )
+                                    if _be_ok and is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                        update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=_be_sl, pair=l_pair)
+                            except Exception as _mtf_e:
+                                print(f"[MTF Split Exit Notice] {l_pair}: {_mtf_e}")
                             managed_locks[l_pair] = lock
                             continue
 
@@ -7465,15 +7712,26 @@ def execute_autotrade_two_entry_signal(
     sig_strat_id = str(sig.get("strategy_id") or "box_theory")
     allow_mode_override = bool(sig.get("manual_override", False))
     _allowed_exec_strats = (
-        ("box_fixed_rr", "box_theory", "ema50_200", "ema9_vwap_15m", "ema_cross_trend") if allow_mode_override
-        else ("box_fixed_rr", "box_theory", "ema50_200", "ema_cross_trend")
+        ("mtf_ema50_1d_4h_1h", "box_fixed_rr", "box_theory", "ema50_200", "ema9_vwap_15m", "ema_cross_trend") if allow_mode_override
+        else ("mtf_ema50_1d_4h_1h", "box_fixed_rr", "box_theory", "ema50_200", "ema_cross_trend")
     )
     if sig_strat_id not in _allowed_exec_strats:
         return False, (
-            f"AutoTrade Strategy Guard: AutoTrade only executes Box Fixed 1:3 R:R, Box Theory Sweep, or 15m 50/200 EMA Pullback; "
+            f"AutoTrade Strategy Guard: AutoTrade only executes MTF 50 EMA, Box Fixed 1:3 R:R, Box Theory Sweep, 15m 50/200 EMA Pullback, or EMA Cross Trend; "
             f"skipping {sig_strat_id} on {pair}."
         ), {"strategy_id": sig_strat_id}
     if not allow_mode_override:
+        if auto_mode == "mtf_ema50_1d_4h_1h" and sig_strat_id != "mtf_ema50_1d_4h_1h":
+            return False, (
+                f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is MTF 50 EMA (1D/4H/1H); skipping {sig_strat_id} on {pair}."
+            ), {"strategy_id": sig_strat_id, "mode": auto_mode}
+        if sig_strat_id == "mtf_ema50_1d_4h_1h":
+            _mtf_allowed = _strat_mod.mtf_allowed_autotrade_pairs()
+            if pair not in _mtf_allowed:
+                return False, (
+                    f"MTF AutoTrade Universe Guard ({_strat_mod.get_strategy_tuning().get('mtf_autotrade_universe', 'eth_solo')}): "
+                    f"MTF AutoTrade is scoped to {', '.join(_mtf_allowed)}; skipping {pair}."
+                ), {"strategy_id": sig_strat_id, "pair": pair, "allowed_pairs": list(_mtf_allowed)}
         if auto_mode == "box_fixed_rr" and sig_strat_id != "box_fixed_rr":
             return False, (
                 f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is Box Fixed 1:3 R:R Only; skipping {sig_strat_id} on {pair}."
@@ -7528,7 +7786,8 @@ def execute_autotrade_two_entry_signal(
                     f"EMA Slot Cap ({open_ema_cnt}/{MAX_EMA_CONCURRENT_TRADES} EMA slots active): "
                     f"Reserving final portfolio slot for Box Theory Sweep; skipping correlated EMA trade on {pair}."
                 ), {"strategy_id": sig_strat_id, "open_ema_slots": open_ema_cnt}
-    if (daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG"):
+    _is_mtf_split_sig = sig_strat_id in getattr(_strat_mod, "MTF_EMA50_STRATEGIES", ("mtf_ema50_1d_4h_1h",))
+    if (not _is_mtf_split_sig) and ((daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG")):
         return False, (
             f"Daily Bias Guard: {pair} Daily Bias is {daily_bias}, blocking counter-trend {norm_dir} AutoTrade."
         ), {"daily_bias": daily_bias, "direction": norm_dir}
@@ -7569,12 +7828,12 @@ def execute_autotrade_two_entry_signal(
 
     raw_e2 = float(sig.get("entry2_sweep") or 0.0)
     has_second_entry = False  # Entry 2 removed: 100% Single-Slot Maker Limit sizing on Entry 1
-    if is_fixed_rr_strat:
+    if is_fixed_rr_strat or _is_mtf_split_sig:
         entry1_px = format_order_price(pair, float(sig["entry"]))
         entry2_px = 0.0
         sl_px = format_order_price(pair, float(sig["stop_loss"]))
-        tp1_px = format_order_price(pair, float(sig["tp1"]))
         tp2_px = format_order_price(pair, float(sig.get("tp2") or sig["tp1"]))
+        tp1_px = format_order_price(pair, float(sig["tp1"])) if _is_mtf_split_sig else tp2_px
     else:
         norm = normalize_two_entry_runner_levels(
             pair=pair,
@@ -7659,8 +7918,38 @@ def execute_autotrade_two_entry_signal(
         margin_inr = _fx_m
         _cap_note = f"{_cap_note} | {_fx_note}".strip(" |") if _cap_note else _fx_note
 
+    if _is_mtf_split_sig and not bool(sig.get("manual_override")) and entry1_px > 0 and sl_px > 0:
+        _mtf_rpct = min(5.0, max(0.5, float(_strat_mod.get_strategy_tuning().get("mtf_risk_pct", 2.0) or 2.0)))
+        _w_ref_mtf = float(
+            (_wallet_now or {}).get("total_inr")
+            or (cfg.get("paper_wallet_inr") if staging_paper_only else cfg.get("wallet_balance_inr"))
+            or _wallet_total_for_risk
+            or margin_inr
+            or 30000.0
+        )
+        _sl_dist_m = abs(entry1_px - sl_px) / max(entry1_px, 1e-12)
+        _dyn_lev, _est_liq_pct = _strat_mod.mtf_dynamic_leverage(_sl_dist_m * 100.0, max_leverage=min(5, lev))
+        if _dyn_lev <= 0:
+            return False, (
+                f"MTF v2 Liquidation Protection Guard: SL distance {_sl_dist_m * 100.0:.2f}% exceeds "
+                f"allowed cap (<=12.0% & <=50% est. liq dist {_est_liq_pct:.1f}%); skipping {pair}."
+            ), {"sl_dist_pct": round(_sl_dist_m * 100.0, 2), "est_liq_dist_pct": _est_liq_pct}
+        lev = _dyn_lev
+        _rt_fee_m = (0.0005 + 0.0005) * 1.18 + 0.0010
+        if _sl_dist_m > 0 and _w_ref_mtf > 0:
+            _mtf_notional = (_w_ref_mtf * (_mtf_rpct / 100.0)) / (_sl_dist_m + _rt_fee_m)
+            _mtf_margin = round(min(margin_inr, _mtf_notional / max(1, lev)), 2)
+            if (_mtf_margin * lev) < 2448.0:
+                return False, (
+                    f"MTF Risk Sizing ({_mtf_rpct:.1f}% risk @ {_sl_dist_m * 100.0:.2f}% SL, {lev}x dyn lev): "
+                    f"notional ₹{_mtf_margin * lev:,.2f} < CoinDCX ₹2,448 minimum; skipping {pair}."
+                ), {"mtf_risk_pct": _mtf_rpct, "leverage_used": lev}
+            margin_inr = _mtf_margin
+            _mtf_note = f"MTF {_mtf_rpct:.1f}% risk-sized (₹{margin_inr:,.0f} @ {lev}x dyn lev)"
+            _cap_note = f"{_cap_note} | {_mtf_note}" if _cap_note else _mtf_note
+
     _session = get_daily_session_settings(cfg)
-    if _session["enabled"] and float(_session.get("risk_frac") or 0.0) > 0 and not bool(sig.get("manual_override")) and not is_fixed_rr_strat:
+    if _session["enabled"] and float(_session.get("risk_frac") or 0.0) > 0 and not bool(sig.get("manual_override")) and not is_fixed_rr_strat and not _is_mtf_split_sig:
         lev = min(lev, SESSION_MAX_LEVERAGE)
         _sess_m, _sess_note = compute_session_risk_margin_inr(
             entry1_px, sl_px, lev,
@@ -7686,11 +7975,15 @@ def execute_autotrade_two_entry_signal(
         qty1 = format_order_quantity(pair, ((margin_inr * lev) / u_inr) / entry1_px)
 
     # 50% of Entry 1 quantity to book at TP1 (remaining 50% of Entry 1 rides to TP2)
-    qty1_tp1_half = 0.0 if is_fixed_rr_strat else format_order_quantity(pair, qty1 * 0.5)
+    qty1_tp1_half = 0.0 if (is_fixed_rr_strat or _is_mtf_split_sig) else format_order_quantity(pair, qty1 * 0.5)
     _default_tp1_oid = (
-        "FIXED_RR_FULL_TP2"
-        if is_fixed_rr_strat
-        else ("STRATEGY3_FULL_RUNNER_SL_RATCHET" if sig_strat_id == "ema9_retest" else "DAEMON_50PCT_REDUCE_AT_TP1")
+        "MTF_SPLIT_4H_1D"
+        if _is_mtf_split_sig
+        else (
+            "FIXED_RR_FULL_TP2"
+            if is_fixed_rr_strat
+            else ("STRATEGY3_FULL_RUNNER_SL_RATCHET" if sig_strat_id == "ema9_retest" else "DAEMON_50PCT_REDUCE_AT_TP1")
+        )
     )
 
     if staging_paper_only:
@@ -8059,6 +8352,973 @@ def _collect_fixed_rr_portfolio_candidates(
     }
 
 
+MTF_TOP5_MAJORS = [
+    "B-BTC_USDT",
+    "B-ETH_USDT",
+    "B-SOL_USDT",
+    "B-XRP_USDT",
+    "B-DOGE_USDT",
+]
+MTF_TOP4_HIGHBETA = [
+    "B-ETH_USDT",
+    "B-SOL_USDT",
+    "B-DOGE_USDT",
+    "B-XRP_USDT",
+]
+
+
+def _load_mtf_coin_frames(
+    pair: str,
+    duration_days: int,
+    adx_min: float = 18.0,
+    progress_callback=None,
+) -> dict | None:
+    """
+    Loads causal 1H, 4H, and 1D candle frames for `mtf_ema50_1d_4h_1h` with zero lookahead.
+    Prefers native 1H candles (resampled cleanly into exact UTC 4H candles) and falls back
+    to 15m resampling if a test or cache only provides 15m data.
+    """
+    import numpy as np
+    import strategies as _strategies
+    df1h = fetch_historical_candles_paginated(
+        pair=pair, interval="1h", duration_days=int(duration_days) + 25, progress_callback=progress_callback,
+    )
+    if df1h is None or df1h.empty or len(df1h) < 80:
+        df15 = fetch_historical_candles_paginated(
+            pair=pair, interval="15m", duration_days=int(duration_days) + 25, progress_callback=progress_callback,
+        )
+        if df15 is None or df15.empty or len(df15) < 320:
+            return None
+        df1h = _strategies.mtf_resample_ohlcv(df15, 3600_000)
+        df4h = _strategies.mtf_resample_ohlcv(df15, 14400_000)
+    else:
+        df1h = df1h.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+        df4h = _strategies.mtf_resample_ohlcv(df1h, 14400_000)
+
+    df1d = fetch_historical_candles_paginated(
+        pair=pair, interval="1d", duration_days=int(duration_days) + 250,
+    )
+    if df1d is None or df1d.empty or len(df1d) < 60 or df4h is None or len(df4h) < 60 or len(df1h) < 70:
+        return None
+    df1d = df1d.sort_values("timestamp").drop_duplicates(subset=["timestamp"]).reset_index(drop=True)
+
+    bias_1d, e50_1d, adx_1d, _ = _strategies.mtf_daily_bias_series(df1d, adx_min=float(adx_min))
+    e50_4h = df4h["close"].astype(float).ewm(span=50, adjust=False).mean().to_numpy(float)
+    atr_4h = _strategies.mtf_calc_atr(df4h, 14)
+    e50_1h = df1h["close"].astype(float).ewm(span=50, adjust=False).mean().to_numpy(float)
+
+    ts_1d = df1d["timestamp"].to_numpy(np.int64)
+    ts_4h = df4h["timestamp"].to_numpy(np.int64)
+    ts_1h = df1h["timestamp"].to_numpy(np.int64)
+    close_ts_1d = ts_1d + 86400_000
+    close_ts_4h = ts_4h + 14400_000
+    close_ts_1h = ts_1h + 3600_000
+
+    d_ptr = np.searchsorted(close_ts_1d, close_ts_1h, side="right") - 1
+    f_ptr = np.searchsorted(close_ts_4h, close_ts_1h, side="right") - 1
+    idx_by_close_ts = {int(ct): idx for idx, ct in enumerate(close_ts_1h)}
+
+    return {
+        "pair": pair,
+        "ts_1d": ts_1d,
+        "cl_1d": df1d["close"].to_numpy(float),
+        "e50_1d": e50_1d,
+        "adx_1d": adx_1d,
+        "bias_1d": bias_1d,
+        "ts_4h": ts_4h,
+        "hi_4h": df4h["high"].to_numpy(float),
+        "lo_4h": df4h["low"].to_numpy(float),
+        "cl_4h": df4h["close"].to_numpy(float),
+        "e50_4h": e50_4h,
+        "atr_4h": atr_4h,
+        "ts_1h": ts_1h,
+        "close_ts_1h": close_ts_1h,
+        "op_1h": df1h["open"].to_numpy(float),
+        "hi_1h": df1h["high"].to_numpy(float),
+        "lo_1h": df1h["low"].to_numpy(float),
+        "cl_1h": df1h["close"].to_numpy(float),
+        "e50_1h": e50_1h,
+        "d_ptr": d_ptr,
+        "f_ptr": f_ptr,
+        "idx_by_close_ts": idx_by_close_ts,
+    }
+
+
+def _simulate_mtf_sync_portfolio(
+    loaded_frames: dict[str, dict],
+    universe: list[str],
+    duration_days: int,
+    wallet_start: float,
+    leverage: int,
+    usd_inr: float,
+    max_slots: int,
+    adx_min: float = 18.0,
+    exit_mode: str = "split_4h_1d_be",
+    scale_out_profit_only: bool = False,
+    risk_pct: float = 3.0,
+    cost_mode: str = "realism",
+    sl_atr_buf: float | None = None,
+    max_same_dir_slots: int | None = None,
+    use_dynamic_leverage: bool = True,
+) -> dict:
+    """
+    True synchronous hour-by-hour multi-coin MTF 1D/4H/1H simulator (v2 Realism Hardened):
+      - Strictly closed-candle 1D (+1 UTC day) and 4H pointers (zero lookahead).
+      - Pessimistic intra-bar ordering: Isolated Liquidation -> Initial/BE SL -> 4H 50% Scale-Out + Dynamic BE -> 1D Exit.
+      - Dynamic Leverage Cap (5x <=7% SL, 3x <=10% SL, 2x <=12% SL, reject >12% or >50% est. liq dist).
+      - Configurable Execution Cost & Funding Model (`baseline` / `realism` / `severe`).
+      - Optional correlated directional cap (`max_same_dir_slots`).
+    """
+    import numpy as np
+    import strategies as _strategies
+
+    cm_key = str(cost_mode or "realism").strip().lower()
+    cost_map = getattr(_strategies, "MTF_COST_MODE_PARAMS", {})
+    cm_cfg = cost_map.get(cm_key, cost_map.get("realism", {
+        "entry_fee": 0.0005 * 1.18, "exit_fee": 0.0005 * 1.18, "slip_per_side": 0.0005, "funding_8h": 0.0001,
+    }))
+    entry_fee = float(cm_cfg["entry_fee"])
+    exit_fee = float(cm_cfg["exit_fee"])
+    slip_per_side = float(cm_cfg["slip_per_side"])
+    funding_8h = float(cm_cfg["funding_8h"])
+    exch_rt_fee = entry_fee + exit_fee
+    rt_slip = 2.0 * slip_per_side
+    rt_exec_cost = exch_rt_fee + rt_slip
+    maint_buf = float(getattr(_strategies, "MTF_MAINT_MARGIN_BUF", 0.006))
+
+    zone_atr = float(getattr(_strategies, "MTF_ZONE_ATR_MULT", 0.50))
+    zone_lb = int(getattr(_strategies, "MTF_ZONE_LOOKBACK_4H", 3))
+    max_ext = float(getattr(_strategies, "MTF_MAX_EXT_ATR_4H", 2.0))
+    sl_sw = int(getattr(_strategies, "MTF_SL_SWING_4H", 4))
+    eff_sl_buf = float(getattr(_strategies, "MTF_SL_ATR_BUF", 0.25)) if sl_atr_buf is None else float(sl_atr_buf)
+    min_sl_frac = float(getattr(_strategies, "MTF_MIN_SL_PCT", 0.5)) / 100.0
+    max_sl_frac = float(getattr(_strategies, "MTF_MAX_SL_PCT", 12.0)) / 100.0
+    far_tp_frac = float(getattr(_strategies, "MTF_FAR_TP_PCT", 35.0)) / 100.0
+
+    valid_pairs = [p for p in universe if p in loaded_frames]
+    if not valid_pairs:
+        return {
+            "trades": [], "ending_wallet_inr": round(wallet_start, 2),
+            "max_drawdown_pct": 0.0, "equity_curve": [],
+            "blocked_slot": 0, "blocked_margin": 0, "blocked_same_dir": 0,
+            "blocked_liq_guard": 0, "liquidations": 0,
+            "cost_mode": cm_key, "sl_atr_buf": eff_sl_buf,
+        }
+
+    global_end_ts = max(int(loaded_frames[p]["ts_1h"][-1]) for p in valid_pairs)
+    window_start_ts = global_end_ts - int(duration_days) * 86400_000
+
+    all_ts_set = set()
+    for p in valid_pairs:
+        f = loaded_frames[p]
+        s_idx = max(60, int(np.searchsorted(f["ts_1h"], window_start_ts, side="left")))
+        if s_idx < len(f["close_ts_1h"]):
+            all_ts_set.update(int(x) for x in f["close_ts_1h"][s_idx:])
+    timeline = sorted(all_ts_set)
+
+    eq = float(wallet_start)
+    peak = float(wallet_start)
+    max_dd = 0.0
+    open_pos: dict[str, dict] = {}
+    last_exit_i: dict[str, int] = {}
+    trades: list[dict] = []
+    equity_curve: list[dict] = []
+    blocked_slot = 0
+    blocked_margin = 0
+    blocked_same_dir = 0
+    blocked_liq_guard = 0
+    liquidations = 0
+    max_lev_cap = max(1, int(leverage or 5))
+    eff_risk_pct = min(5.0, max(0.5, float(risk_pct or 3.0)))
+    u_inr = float(usd_inr or 85.0)
+    eff_same_dir_cap = int(max_same_dir_slots) if (max_same_dir_slots is not None and int(max_same_dir_slots) > 0) else 0
+
+    def _finalize_trade(p_sym: str, pos: dict) -> None:
+        nonlocal eq, peak, max_dd
+        notional = pos["notional_inr"]
+        side = pos["side"]
+        exch_fee_inr = round(notional * exch_rt_fee, 2)
+        slip_inr = round(notional * rt_slip, 2)
+        fees_inr = round(exch_fee_inr + slip_inr, 2)
+        funding_inr = round(notional * pos["funding_ret"], 2)
+        gross_pnl = round(notional * pos["gross_ret"], 2)
+        if pos.get("liquidated"):
+            net_ret = pos["realized_ret"]
+            net_pnl = round(notional * net_ret, 2)
+        else:
+            net_ret = pos["realized_ret"] - pos["funding_ret"]
+            net_pnl = round(notional * net_ret, 2)
+        eq = max(0.0, eq + net_pnl)
+        if eq > peak:
+            peak = eq
+        if peak > 0:
+            dd = (peak - eq) / peak * 100.0
+            if dd > max_dd:
+                max_dd = dd
+        ent_dt = datetime.fromtimestamp(pos["entry_ts"] / 1000.0, tz=IST)
+        ext_dt = datetime.fromtimestamp(pos["exit_ts"] / 1000.0, tz=IST)
+        sess_info = get_current_session_info(ent_dt)
+        qty_est = round((notional / max(u_inr, 1.0)) / max(pos["entry"], 1e-12), 6)
+        t_lev = int(pos["leverage_used"])
+        roe_pct = round((net_pnl / max(pos["margin_inr"], 1.0)) * 100.0, 2)
+        trades.append({
+            "pair": p_sym,
+            "direction": "LONG" if side == 1 else "SHORT",
+            "entry_time": ent_dt.strftime("%Y-%m-%d %H:%M"),
+            "exit_time": ext_dt.strftime("%Y-%m-%d %H:%M"),
+            "entry_ts": pos["entry_ts"],
+            "exit_ts": pos["exit_ts"],
+            "entry_price": round(pos["entry"], 6),
+            "stop_loss": round(pos["init_sl"], 6),
+            "runner_be_price": round(float(pos.get("runner_be_price", 0.0) or 0.0), 6),
+            "tp1": round(pos.get("tp1_hit_px") or pos["tp1_ref"], 6),
+            "tp2": round(pos["tp2_far"], 6),
+            "exit_price": round(pos["exit_px_w"], 6),
+            "sl_dist_pct": round(pos["sl_dist"] * 100.0, 2),
+            "leverage_used": t_lev,
+            "est_liq_dist_pct": round(pos["est_liq_dist_pct"], 2),
+            "liquidated": bool(pos.get("liquidated", False)),
+            "quantity": qty_est,
+            "margin_inr": round(pos["margin_inr"], 2),
+            "notional_inr": round(notional, 2),
+            "gross_pnl_inr": gross_pnl,
+            "exchange_fees_inr": exch_fee_inr,
+            "slippage_inr": slip_inr,
+            "fees_inr": fees_inr,
+            "funding_inr": funding_inr,
+            "net_pnl_inr": net_pnl,
+            "roe_pct": roe_pct,
+            "r_mult": round(net_ret / max(pos["sl_dist"] + rt_exec_cost, 1e-9), 2),
+            "is_win": net_pnl > 0,
+            "scaled_out": bool(pos["scaled_out"]),
+            "exit_reason": pos["exit_reason"],
+            "strategy": "MTF 50 EMA (1D/4H/1H)",
+            "duration_candles": int(max(1, pos["exit_idx"] - pos["entry_idx"])),
+            "hold_days": round(max(1.0, (pos["exit_ts"] - pos["entry_ts"]) / 3600_000.0) / 24.0, 2),
+            "session": f"{sess_info['emoji']} {sess_info['name']}",
+        })
+        equity_curve.append({
+            "exit_time": ext_dt.strftime("%Y-%m-%d %H:%M"),
+            "exit_ts": pos["exit_ts"],
+            "wallet_inr": round(eq, 2),
+            "cum_pnl_inr": round(eq - wallet_start, 2),
+            "pair": p_sym,
+        })
+
+    for ct in timeline:
+        # 1. Manage open positions FIRST on this hour (Funding -> Liquidation -> SL -> 4H Scale-Out -> 1D Exit)
+        for p in list(open_pos.keys()):
+            f = loaded_frames[p]
+            i = f["idx_by_close_ts"].get(ct)
+            if i is None:
+                continue
+            di = int(f["d_ptr"][i])
+            fi = int(f["f_ptr"][i])
+            if di < 55 or fi < 55:
+                continue
+            new_4h = (i > 0) and (fi > int(f["f_ptr"][i - 1]))
+            new_1d = (i > 0) and (di > int(f["d_ptr"][i - 1]))
+
+            pos = open_pos[p]
+            side = pos["side"]
+            sl = pos["sl"]
+            rem_frac = pos["rem_frac"]
+
+            # 1A. Deduct accrued 8-hour funding on remaining open notional
+            if funding_8h > 0.0:
+                n_ticks = int(max(0, ct - pos["entry_ts"]) // (8 * 3600_000))
+                if n_ticks > pos["funding_ticks"]:
+                    d_ticks = n_ticks - pos["funding_ticks"]
+                    pos["funding_ticks"] = n_ticks
+                    pos["funding_ret"] += rem_frac * d_ticks * funding_8h
+                    pos["accrued_fund_per_unit"] += d_ticks * funding_8h
+
+            # 1B. Isolated Liquidation check (adjusted for accrued funding; ALWAYS evaluated BEFORE SL & exits!)
+            eff_liq_dist = max(0.001, (1.0 / pos["leverage_used"]) - maint_buf - pos["accrued_fund_per_unit"])
+            liq_px = pos["entry"] * (1.0 - eff_liq_dist) if side == 1 else pos["entry"] * (1.0 + eff_liq_dist)
+            op_px = float(f["op_1h"][i])
+            lo_px = float(f["lo_1h"][i])
+            hi_px = float(f["hi_1h"][i])
+
+            gap_liq = (op_px <= liq_px) if side == 1 else (op_px >= liq_px)
+            intrabar_liq = ((lo_px <= liq_px) and (liq_px >= sl)) if side == 1 else ((hi_px >= liq_px) and (liq_px <= sl))
+            hit_sl = (lo_px <= sl) if side == 1 else (hi_px >= sl)
+
+            if gap_liq or intrabar_liq:
+                exit_px = liq_px
+                leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                pos["gross_ret"] += rem_frac * leg_gross
+                pos["realized_ret"] -= rem_frac * (1.0 / pos["leverage_used"])
+                pos["exit_px_w"] += rem_frac * exit_px
+                pos["liquidated"] = True
+                pos["exit_reason"] = "Isolated Liquidation"
+                pos["exit_ts"] = ct
+                pos["exit_idx"] = i
+                pos["rem_frac"] = 0.0
+                liquidations += 1
+            elif hit_sl:
+                # 1C. Pessimistic SL-first check (ALWAYS BEFORE any favorable 4H scale-out or 1D exit on this bar!)
+                exit_px = min(sl, op_px) if side == 1 else max(sl, op_px)
+                sl_breached_liq = (exit_px <= liq_px) if side == 1 else (exit_px >= liq_px)
+                if sl_breached_liq:
+                    leg_gross = side * (liq_px - pos["entry"]) / pos["entry"]
+                    pos["gross_ret"] += rem_frac * leg_gross
+                    pos["realized_ret"] -= rem_frac * (1.0 / pos["leverage_used"])
+                    pos["exit_px_w"] += rem_frac * liq_px
+                    pos["liquidated"] = True
+                    pos["exit_reason"] = "Isolated Liquidation"
+                    pos["exit_ts"] = ct
+                    pos["exit_idx"] = i
+                    pos["rem_frac"] = 0.0
+                    liquidations += 1
+                else:
+                    leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                    pos["gross_ret"] += rem_frac * leg_gross
+                    pos["realized_ret"] += rem_frac * (leg_gross - rt_exec_cost)
+                    pos["exit_px_w"] += rem_frac * exit_px
+                    pos["exit_reason"] = "Runner BE SL Hit" if pos["scaled_out"] else "Initial 4H Swing SL"
+                    pos["exit_ts"] = ct
+                    pos["exit_idx"] = i
+                    pos["rem_frac"] = 0.0
+            else:
+                # 1D. Step 4A: 4H 50% Scale-Out on 2 consecutive completed 4H candles across 4H 50 EMA
+                if new_4h and (not pos["scaled_out"]) and exit_mode in ("split_4h_1d", "split_4h_1d_be", "pure_4h"):
+                    if fi >= 1 and int(f["ts_4h"][fi - 1]) >= pos["entry_ts"] - 14400_000:
+                        two_against = (
+                            (f["cl_4h"][fi] < f["e50_4h"][fi] and f["cl_4h"][fi - 1] < f["e50_4h"][fi - 1])
+                            if side == 1
+                            else (f["cl_4h"][fi] > f["e50_4h"][fi] and f["cl_4h"][fi - 1] > f["e50_4h"][fi - 1])
+                        )
+                        cur_in_prof = (side * (f["cl_1h"][i] - pos["entry"]) > 0)
+                        if two_against and (not scale_out_profit_only or cur_in_prof):
+                            exit_px = float(f["cl_1h"][i])
+                            leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                            close_frac = 1.0 if exit_mode == "pure_4h" else 0.5
+                            pos["gross_ret"] += close_frac * leg_gross
+                            pos["realized_ret"] += close_frac * (leg_gross - rt_exec_cost)
+                            pos["exit_px_w"] += close_frac * exit_px
+                            pos["rem_frac"] -= close_frac
+                            pos["scaled_out"] = True
+                            pos["tp1_hit_px"] = exit_px
+                            if exit_mode == "pure_4h":
+                                pos["exit_reason"] = "4H 2-Close 50 EMA Exit (100%)"
+                                pos["exit_ts"] = ct
+                                pos["exit_idx"] = i
+                            elif exit_mode == "split_4h_1d_be":
+                                # v2 Runner BE offset: max(+0.25%, rt_exec_cost + accrued_funding + 0.05%)
+                                be_off = _strategies.mtf_runner_be_offset_frac(
+                                    rt_cost_frac=rt_exec_cost,
+                                    accrued_funding_frac=pos["accrued_fund_per_unit"],
+                                )
+                                be_sl = pos["entry"] * (1.0 + side * be_off)
+                                if (side == 1 and be_sl > pos["sl"] and be_sl < exit_px) or (
+                                    side == -1 and be_sl < pos["sl"] and be_sl > exit_px
+                                ):
+                                    pos["sl"] = be_sl
+                                    pos["runner_be_price"] = be_sl
+
+                # 1E. Step 4B: Daily Runner Exit on completed 1D close across 1D 50 EMA
+                if pos["rem_frac"] > 1e-9 and new_1d:
+                    daily_cross = (f["cl_1d"][di] < f["e50_1d"][di]) if side == 1 else (f["cl_1d"][di] > f["e50_1d"][di])
+                    if daily_cross:
+                        exit_px = float(f["cl_1h"][i])
+                        leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+                        pos["gross_ret"] += pos["rem_frac"] * leg_gross
+                        pos["realized_ret"] += pos["rem_frac"] * (leg_gross - rt_exec_cost)
+                        pos["exit_px_w"] += pos["rem_frac"] * exit_px
+                        pos["rem_frac"] = 0.0
+                        pos["exit_reason"] = (
+                            "Split: 50% 4H + 50% 1D 50 EMA Exit" if pos["scaled_out"] else "1D 50 EMA Close Exit (100%)"
+                        )
+                        pos["exit_ts"] = ct
+                        pos["exit_idx"] = i
+
+            if pos["rem_frac"] <= 1e-9:
+                _finalize_trade(p, pos)
+                last_exit_i[p] = i
+                del open_pos[p]
+
+        if eq < 600.0:
+            break
+
+        # 2. Evaluate new Step 1 -> Step 2 -> Step 3 entries on flat coins
+        for p in valid_pairs:
+            if p in open_pos:
+                continue
+            f = loaded_frames[p]
+            i = f["idx_by_close_ts"].get(ct)
+            if i is None or i < 60:
+                continue
+            if i - last_exit_i.get(p, -10) < 2:
+                continue
+            di = int(f["d_ptr"][i])
+            fi = int(f["f_ptr"][i])
+            if di < 55 or fi < 55:
+                continue
+
+            # Step 1: Daily 1D Macro Bias & Chop Filter (strictly completed 1D candles)
+            side = int(f["bias_1d"][di])
+            if side == 0:
+                continue
+
+            # Step 2: 4H 50 EMA Pullback Zone & Anti-Chase Filter (strictly completed 4H candles)
+            e50_4 = float(f["e50_4h"][fi])
+            atr_4 = float(f["atr_4h"][fi])
+            if atr_4 <= 0 or e50_4 <= 0:
+                continue
+            zone_touched = False
+            for k in range(max(0, fi - zone_lb + 1), fi + 1):
+                ek = float(f["e50_4h"][k])
+                ak = float(f["atr_4h"][k])
+                if side == 1:
+                    if f["lo_4h"][k] <= ek + zone_atr * ak and f["hi_4h"][k] >= ek - 1.5 * ak:
+                        zone_touched = True
+                        break
+                else:
+                    if f["hi_4h"][k] >= ek - zone_atr * ak and f["lo_4h"][k] <= ek + 1.5 * ak:
+                        zone_touched = True
+                        break
+            if not zone_touched:
+                continue
+
+            entry_px = float(f["cl_1h"][i])
+            ext_atr = side * (entry_px - e50_4) / atr_4
+            if ext_atr > max_ext or ext_atr < -1.5:
+                continue
+
+            # Step 3: 1H Sniper Precision Trigger
+            e1_cur = float(f["e50_1h"][i])
+            e1_prv = float(f["e50_1h"][i - 1])
+            if side == 1:
+                ok_1h = (f["cl_1h"][i - 1] <= e1_prv or f["lo_1h"][i] <= e1_cur) and (entry_px > e1_cur) and (entry_px > f["op_1h"][i])
+            else:
+                ok_1h = (f["cl_1h"][i - 1] >= e1_prv or f["hi_1h"][i] >= e1_cur) and (entry_px < e1_cur) and (entry_px < f["op_1h"][i])
+            if not ok_1h:
+                continue
+
+            # Step 2B: Tight 4H Structural Swing SL + configurable 4H ATR buffer
+            sw_s = max(0, fi - sl_sw + 1)
+            if side == 1:
+                sw_4h = float(np.min(f["lo_4h"][sw_s:fi + 1]))
+                rec_1h = float(np.min(f["lo_1h"][max(0, i - 3):i + 1]))
+                init_sl = min(sw_4h, rec_1h) - eff_sl_buf * atr_4
+                sl_dist = (entry_px - init_sl) / entry_px
+            else:
+                sw_4h = float(np.max(f["hi_4h"][sw_s:fi + 1]))
+                rec_1h = float(np.max(f["hi_1h"][max(0, i - 3):i + 1]))
+                init_sl = max(sw_4h, rec_1h) + eff_sl_buf * atr_4
+                sl_dist = (init_sl - entry_px) / entry_px
+            if init_sl <= 0 or sl_dist < min_sl_frac or sl_dist > max_sl_frac:
+                blocked_liq_guard += 1
+                continue
+
+            # v2 Dynamic Leverage Cap & Liquidation Distance Gate (sl_dist <= 0.50 * est_liq_dist)
+            if use_dynamic_leverage:
+                trade_lev, est_liq_pct = _strategies.mtf_dynamic_leverage(sl_dist * 100.0, max_leverage=min(5, max_lev_cap))
+            else:
+                trade_lev = max_lev_cap
+                est_liq_pct = max(0.0, ((1.0 / trade_lev) - maint_buf) * 100.0)
+                if (sl_dist * 100.0) > 0.50 * est_liq_pct:
+                    trade_lev = 0
+            if trade_lev <= 0:
+                blocked_liq_guard += 1
+                continue
+
+            if len(open_pos) >= max_slots:
+                blocked_slot += 1
+                continue
+
+            if eff_same_dir_cap > 0:
+                same_dir_open = sum(1 for x in open_pos.values() if x["side"] == side)
+                if same_dir_open >= eff_same_dir_cap:
+                    blocked_same_dir += 1
+                    continue
+
+            locked_m = sum(x["margin_inr"] for x in open_pos.values())
+            avail_m = max(0.0, eq - locked_m)
+            risk_amt = eq * (eff_risk_pct / 100.0)
+            notional = risk_amt / (sl_dist + rt_exec_cost)
+            margin_v = min(notional / trade_lev, avail_m * 0.98)
+            notional = margin_v * trade_lev
+            if notional < 2448.0:
+                blocked_margin += 1
+                continue
+
+            open_pos[p] = {
+                "side": side,
+                "entry": entry_px,
+                "entry_ts": ct,
+                "entry_idx": i,
+                "sl": init_sl,
+                "init_sl": init_sl,
+                "runner_be_price": 0.0,
+                "sl_dist": sl_dist,
+                "leverage_used": trade_lev,
+                "est_liq_dist_pct": est_liq_pct,
+                "tp1_ref": entry_px + side * 2.0 * abs(entry_px - init_sl),
+                "tp2_far": max(1e-8, entry_px * (1.0 + side * far_tp_frac)),
+                "margin_inr": margin_v,
+                "notional_inr": notional,
+                "rem_frac": 1.0,
+                "scaled_out": False,
+                "liquidated": False,
+                "funding_ticks": 0,
+                "funding_ret": 0.0,
+                "accrued_fund_per_unit": 0.0,
+                "gross_ret": 0.0,
+                "realized_ret": 0.0,
+                "exit_px_w": 0.0,
+                "exit_reason": "",
+                "exit_ts": 0,
+                "exit_idx": i,
+            }
+
+    # Mark-to-market any open runners still riding a multi-week trend at the end of the backtest window
+    for p in list(open_pos.keys()):
+        f = loaded_frames[p]
+        pos = open_pos[p]
+        side = pos["side"]
+        last_i = len(f["cl_1h"]) - 1
+        exit_px = float(f["cl_1h"][last_i])
+        exit_ts = int(f["close_ts_1h"][last_i])
+        rem_frac = pos["rem_frac"]
+        if funding_8h > 0.0:
+            n_ticks = int(max(0, exit_ts - pos["entry_ts"]) // (8 * 3600_000))
+            if n_ticks > pos["funding_ticks"]:
+                d_ticks = n_ticks - pos["funding_ticks"]
+                pos["funding_ticks"] = n_ticks
+                pos["funding_ret"] += rem_frac * d_ticks * funding_8h
+                pos["accrued_fund_per_unit"] += d_ticks * funding_8h
+        leg_gross = side * (exit_px - pos["entry"]) / pos["entry"]
+        pos["gross_ret"] += rem_frac * leg_gross
+        pos["realized_ret"] += rem_frac * (leg_gross - rt_exec_cost)
+        pos["exit_px_w"] += rem_frac * exit_px
+        pos["exit_reason"] = "End of Window (MTM)"
+        pos["exit_ts"] = exit_ts
+        pos["exit_idx"] = last_i
+        pos["rem_frac"] = 0.0
+        _finalize_trade(p, pos)
+
+    return {
+        "trades": trades,
+        "ending_wallet_inr": round(eq, 2),
+        "max_drawdown_pct": round(max_dd, 2),
+        "equity_curve": equity_curve,
+        "blocked_slot": blocked_slot,
+        "blocked_margin": blocked_margin,
+        "blocked_same_dir": blocked_same_dir,
+        "blocked_liq_guard": blocked_liq_guard,
+        "liquidations": liquidations,
+        "cost_mode": cm_key,
+        "sl_atr_buf": eff_sl_buf,
+    }
+
+
+def _mtf_extra_metrics(trades: list[dict], wallet_roi_pct: float, max_dd_pct: float, duration_days: int) -> dict:
+    """Computes v2 realism telemetry: fees, funding, avg hold days, avg SL dist, leverage split, and Calmar ratio."""
+    tot = len(trades)
+    total_exch_fees = round(sum(float(t.get("exchange_fees_inr", 0.0) or 0.0) for t in trades), 2)
+    total_slip = round(sum(float(t.get("slippage_inr", 0.0) or 0.0) for t in trades), 2)
+    total_fees = round(sum(float(t.get("fees_inr", 0.0) or 0.0) for t in trades), 2)
+    total_funding = round(sum(float(t.get("funding_inr", 0.0) or 0.0) for t in trades), 2)
+    avg_hold_days = round(sum(float(t.get("hold_days", 0.0) or 0.0) for t in trades) / tot, 2) if tot else 0.0
+    avg_sl_pct = round(sum(float(t.get("sl_dist_pct", 0.0) or 0.0) for t in trades) / tot, 2) if tot else 0.0
+    lev_5x_pct = round(sum(1 for t in trades if int(t.get("leverage_used", 0)) >= 5) / tot * 100.0, 1) if tot else 0.0
+    lev_3x_pct = round(sum(1 for t in trades if int(t.get("leverage_used", 0)) == 3) / tot * 100.0, 1) if tot else 0.0
+    lev_2x_pct = round(sum(1 for t in trades if int(t.get("leverage_used", 0)) <= 2) / tot * 100.0, 1) if tot else 0.0
+    years = max(1.0 / 365.0, float(duration_days or 365) / 365.0)
+    mult = max(0.0, 1.0 + (wallet_roi_pct / 100.0))
+    ann_roi_pct = round(((mult ** (1.0 / years)) - 1.0) * 100.0, 2) if mult > 0 else -100.0
+    calmar = round(ann_roi_pct / max_dd_pct, 2) if max_dd_pct > 0 else (99.0 if ann_roi_pct > 0 else 0.0)
+    return {
+        "total_exchange_fees_inr": total_exch_fees,
+        "total_slippage_inr": total_slip,
+        "total_fees_paid_inr": total_fees,
+        "total_funding_paid_inr": total_funding,
+        "avg_hold_days": avg_hold_days,
+        "avg_sl_dist_pct": avg_sl_pct,
+        "lev_5x_pct": lev_5x_pct,
+        "lev_3x_pct": lev_3x_pct,
+        "lev_2x_pct": lev_2x_pct,
+        "annualized_roi_pct": ann_roi_pct,
+        "calmar_ratio": calmar,
+    }
+
+
+def run_mtf_ema50_single_coin_backtest(
+    pair: str = "B-ETH_USDT",
+    duration_days: int = 365,
+    margin_inr: float = 30000.0,
+    leverage: int = 5,
+    usd_inr: float = None,
+    wallet_inr: float = None,
+    progress_callback=None,
+    strategy_id: str = "mtf_ema50_1d_4h_1h",
+    cost_mode: str | None = None,
+    sl_atr_buf: float | None = None,
+    use_dynamic_leverage: bool = True,
+) -> dict:
+    """Zero-lookahead single-coin backtest for `mtf_ema50_1d_4h_1h` (v2 Realism + Dynamic Leverage + Zero-Liq Audit)."""
+    import strategies as _strategies
+    strat = _strategies.get_strategy(strategy_id)
+    tuning = _strategies.get_strategy_tuning()
+    u_inr = float(usd_inr or get_coindcx_live_usdt_inr_rate())
+    eff_wallet = float(wallet_inr) if (wallet_inr and wallet_inr > 0) else float(margin_inr or DEFAULT_WALLET_INR)
+
+    adx_min = float(tuning.get("mtf_adx_min", 18.0))
+    exit_mode = str(tuning.get("mtf_exit_mode") or "split_4h_1d_be")
+    profit_only = bool(tuning.get("mtf_scale_out_profit_only", False))
+    risk_pct = float(tuning.get("mtf_risk_pct", 3.0))
+    eff_cost_mode = str(cost_mode or tuning.get("mtf_cost_mode") or "realism").strip().lower()
+    eff_sl_buf = float(tuning.get("mtf_sl_atr_buf", getattr(_strategies, "MTF_SL_ATR_BUF", 0.25))) if sl_atr_buf is None else float(sl_atr_buf)
+
+    frame = _load_mtf_coin_frames(pair, duration_days=duration_days, adx_min=adx_min, progress_callback=progress_callback)
+    if not frame:
+        return {"error": f"Insufficient 1H/4H/1D historical candle data available for {pair}."}
+
+    sim = _simulate_mtf_sync_portfolio(
+        loaded_frames={pair: frame},
+        universe=[pair],
+        duration_days=duration_days,
+        wallet_start=eff_wallet,
+        leverage=leverage,
+        usd_inr=u_inr,
+        max_slots=1,
+        adx_min=adx_min,
+        exit_mode=exit_mode,
+        scale_out_profit_only=profit_only,
+        risk_pct=risk_pct,
+        cost_mode=eff_cost_mode,
+        sl_atr_buf=eff_sl_buf,
+        use_dynamic_leverage=use_dynamic_leverage,
+    )
+    trades = sim["trades"]
+    trades_df = pd.DataFrame(trades) if trades else pd.DataFrame()
+    tot = len(trades)
+    wins = [t for t in trades if t["is_win"]]
+    losses = [t for t in trades if not t["is_win"]]
+    longs = [t for t in trades if t["direction"] == "LONG"]
+    shorts = [t for t in trades if t["direction"] == "SHORT"]
+    gp = sum(t["net_pnl_inr"] for t in wins)
+    gl = abs(sum(t["net_pnl_inr"] for t in losses))
+    net_profit = round(sum(t["net_pnl_inr"] for t in trades), 2)
+    pf = round(gp / gl, 2) if gl > 0 else (99.0 if gp > 0 else 0.0)
+    wr = round((len(wins) / tot) * 100.0, 1) if tot else 0.0
+    wallet_roi = round(((sim["ending_wallet_inr"] - eff_wallet) / eff_wallet) * 100.0, 2) if eff_wallet > 0 else 0.0
+    extra = _mtf_extra_metrics(trades, wallet_roi, sim["max_drawdown_pct"], duration_days)
+
+    monthly_rows = []
+    session_rows = []
+    if not trades_df.empty:
+        trades_df["month"] = trades_df["entry_time"].astype(str).str.slice(0, 7)
+        for m_k, grp in trades_df.groupby("month"):
+            m_tr = len(grp)
+            m_w = int((grp["is_win"] == True).sum())
+            monthly_rows.append({
+                "Month": m_k, "Trades": m_tr, "Wins": m_w,
+                "Win Rate": f"{(m_w / m_tr * 100.0):.1f}%",
+                "Net Profit (INR)": f"₹{float(grp['net_pnl_inr'].sum()):,.2f}",
+            })
+        for s_k, grp in trades_df.groupby("session"):
+            s_tr = len(grp)
+            s_w = int((grp["is_win"] == True).sum())
+            session_rows.append({
+                "Institutional Session": s_k, "Trades": s_tr, "Wins": s_w,
+                "Win Rate": f"{(s_w / s_tr * 100.0):.1f}%",
+                "Net Profit (INR)": f"₹{float(grp['net_pnl_inr'].sum()):,.2f}",
+            })
+
+    return {
+        "strategy_id": strat.id,
+        "strategy_name": strat.name,
+        "pair": pair,
+        "duration_days": duration_days,
+        "margin_inr": margin_inr,
+        "leverage": leverage,
+        "target_mode": f"Split 4H+1D ({exit_mode} | {eff_cost_mode})",
+        "cost_mode": eff_cost_mode,
+        "sl_atr_buf": eff_sl_buf,
+        "liquidations": int(sim["liquidations"]),
+        "total_trades": tot,
+        "win_count": len(wins),
+        "loss_count": len(losses),
+        "win_rate_pct": wr,
+        "long_trades": len(longs),
+        "long_win_rate_pct": round(sum(1 for t in longs if t["is_win"]) / len(longs) * 100.0, 1) if longs else 0.0,
+        "short_trades": len(shorts),
+        "short_win_rate_pct": round(sum(1 for t in shorts if t["is_win"]) / len(shorts) * 100.0, 1) if shorts else 0.0,
+        "net_profit_inr": net_profit,
+        "total_roi_pct": wallet_roi,
+        "profit_factor": pf,
+        "max_drawdown_pct": sim["max_drawdown_pct"],
+        "total_gross_profit": round(gp, 2),
+        "total_gross_loss": round(gl, 2),
+        **extra,
+        "avg_win_inr": round(gp / len(wins), 2) if wins else 0.0,
+        "avg_loss_inr": round(-gl / len(losses), 2) if losses else 0.0,
+        "avg_duration_candles": round(sum(t["duration_candles"] for t in trades) / tot, 1) if tot else 0.0,
+        "candle_interval": "1h",
+        "starting_wallet_inr": round(eff_wallet, 2),
+        "ending_wallet_inr": sim["ending_wallet_inr"],
+        "wallet_roi_pct": wallet_roi,
+        "trades_df": trades_df,
+        "monthly_df": pd.DataFrame(monthly_rows),
+        "session_df": pd.DataFrame(session_rows),
+        "equity_curve": sim["equity_curve"],
+    }
+
+
+def run_mtf_ema50_portfolio_backtest(
+    pairs: list[str] = None,
+    duration_days: int = 365,
+    margin_inr: float = 30000.0,
+    leverage: int = 5,
+    usd_inr: float = 85.0,
+    strategy_id: str = "mtf_ema50_1d_4h_1h",
+    wallet_inr: float = None,
+    max_concurrent_trades: int = MAX_CONCURRENT_TRADES,
+    daily_loss_stop_pct: float = None,
+    strategy_tuning: dict | None = None,
+    cost_mode: str | None = None,
+    sl_atr_buf: float | None = None,
+    max_same_dir_slots: int | None = None,
+    use_dynamic_leverage: bool = True,
+) -> dict:
+    """
+    True synchronous hour-by-hour multi-coin portfolio backtest for `mtf_ema50_1d_4h_1h` (v2 Realism Hardened).
+    Computes BOTH the true un-blinded synchronous portfolio AND per-coin standalone metrics.
+    """
+    import strategies as _strategies
+    if strategy_tuning is not None:
+        with _strategies.strategy_tuning_override(strategy_tuning):
+            return run_mtf_ema50_portfolio_backtest(
+                pairs=pairs, duration_days=duration_days, margin_inr=margin_inr,
+                leverage=leverage, usd_inr=usd_inr, strategy_id=strategy_id,
+                wallet_inr=wallet_inr, max_concurrent_trades=max_concurrent_trades,
+                daily_loss_stop_pct=daily_loss_stop_pct,
+                cost_mode=cost_mode, sl_atr_buf=sl_atr_buf,
+                max_same_dir_slots=max_same_dir_slots,
+                use_dynamic_leverage=use_dynamic_leverage,
+            )
+
+    tuning = _strategies.get_strategy_tuning()
+    adx_min = float(tuning.get("mtf_adx_min", 18.0))
+    exit_mode = str(tuning.get("mtf_exit_mode") or "split_4h_1d_be")
+    profit_only = bool(tuning.get("mtf_scale_out_profit_only", False))
+    risk_pct = float(tuning.get("mtf_risk_pct", 3.0))
+    eff_cost_mode = str(cost_mode or tuning.get("mtf_cost_mode") or "realism").strip().lower()
+    eff_sl_buf = float(tuning.get("mtf_sl_atr_buf", getattr(_strategies, "MTF_SL_ATR_BUF", 0.25))) if sl_atr_buf is None else float(sl_atr_buf)
+
+    eff_wallet = float(wallet_inr) if (wallet_inr and wallet_inr > 0) else (margin_inr / TRADE_ALLOCATION_FRACTION)
+    dl_stop_pct = float(_strategies.DAILY_WALLET_LOSS_STOP_PCT) if daily_loss_stop_pct is None else max(0.0, float(daily_loss_stop_pct))
+    universe = list(pairs or HIGH_VOL_FUTURES_UNIVERSE)
+    max_slots = max(1, int(max_concurrent_trades or MAX_CONCURRENT_TRADES))
+
+    loaded_frames: dict[str, dict] = {}
+    for p in universe:
+        fr = _load_mtf_coin_frames(p, duration_days=duration_days, adx_min=adx_min)
+        if fr:
+            loaded_frames[p] = fr
+
+    sim = _simulate_mtf_sync_portfolio(
+        loaded_frames=loaded_frames,
+        universe=universe,
+        duration_days=duration_days,
+        wallet_start=eff_wallet,
+        leverage=leverage,
+        usd_inr=usd_inr,
+        max_slots=max_slots,
+        adx_min=adx_min,
+        exit_mode=exit_mode,
+        scale_out_profit_only=profit_only,
+        risk_pct=risk_pct,
+        cost_mode=eff_cost_mode,
+        sl_atr_buf=eff_sl_buf,
+        max_same_dir_slots=max_same_dir_slots,
+        use_dynamic_leverage=use_dynamic_leverage,
+    )
+
+    standalone_rows = []
+    for p in universe:
+        if p not in loaded_frames:
+            standalone_rows.append({
+                "pair": p, "Trades": 0, "Wins": 0, "Losses": 0,
+                "Win_Rate_%": 0.0, "Net_Profit_INR": 0.0, "ROI_Pct": 0.0, "Profit_Factor": 0.0,
+            })
+            continue
+        if len(universe) == 1:
+            st_sim = sim
+        else:
+            st_sim = _simulate_mtf_sync_portfolio(
+                loaded_frames={p: loaded_frames[p]},
+                universe=[p],
+                duration_days=duration_days,
+                wallet_start=eff_wallet,
+                leverage=leverage,
+                usd_inr=usd_inr,
+                max_slots=1,
+                adx_min=adx_min,
+                exit_mode=exit_mode,
+                scale_out_profit_only=profit_only,
+                risk_pct=risk_pct,
+                cost_mode=eff_cost_mode,
+                sl_atr_buf=eff_sl_buf,
+                use_dynamic_leverage=use_dynamic_leverage,
+            )
+        st_tr = st_sim["trades"]
+        st_tot = len(st_tr)
+        st_w = sum(1 for t in st_tr if t["is_win"])
+        st_l = st_tot - st_w
+        st_gp = sum(t["net_pnl_inr"] for t in st_tr if t["net_pnl_inr"] > 0)
+        st_gl = abs(sum(t["net_pnl_inr"] for t in st_tr if t["net_pnl_inr"] <= 0))
+        st_net = round(sum(t["net_pnl_inr"] for t in st_tr), 2)
+        standalone_rows.append({
+            "pair": p,
+            "Trades": st_tot,
+            "Wins": st_w,
+            "Losses": st_l,
+            "Win_Rate_%": round((st_w / st_tot) * 100.0, 1) if st_tot else 0.0,
+            "Net_Profit_INR": st_net,
+            "ROI_Pct": round((st_net / eff_wallet) * 100.0, 2) if eff_wallet > 0 else 0.0,
+            "Profit_Factor": round(st_gp / st_gl, 2) if st_gl > 0 else (99.0 if st_gp > 0 else 0.0),
+        })
+    standalone_df = pd.DataFrame(standalone_rows)
+    if not standalone_df.empty:
+        standalone_df = standalone_df.sort_values(by="Net_Profit_INR", ascending=False).reset_index(drop=True)
+
+    wallet_roi_pct = round(((sim["ending_wallet_inr"] - eff_wallet) / eff_wallet) * 100.0, 2) if eff_wallet > 0 else 0.0
+    accepted = sim["trades"]
+    extra = _mtf_extra_metrics(accepted, wallet_roi_pct, sim["max_drawdown_pct"], duration_days)
+
+    guards_audit = {
+        "starting_wallet_inr": round(eff_wallet, 2),
+        "ending_wallet_inr": sim["ending_wallet_inr"],
+        "wallet_roi_pct": wallet_roi_pct,
+        "max_drawdown_pct": sim["max_drawdown_pct"],
+        "daily_loss_stop_pct": dl_stop_pct,
+        "days_locked_by_sl_threshold": 0,
+        "locked_dates": [],
+        "blocked_by_sl_threshold": 0,
+        "blocked_by_slot_cap": sim["blocked_slot"],
+        "blocked_by_dup_pair": 0,
+        "blocked_by_ema_cap": 0,
+        "blocked_by_free_margin": sim["blocked_margin"],
+        "blocked_by_4h_zone_lock": 0,
+        "blocked_by_daily_target": 0,
+        "days_daily_target_hit": 0,
+        "blocked_by_btc_impulse": 0,
+        "blocked_by_btc_1h_trend": 0,
+        "blocked_by_same_dir": sim["blocked_same_dir"],
+        "blocked_by_liq_guard": sim["blocked_liq_guard"],
+        "blocked_by_rollover_blackout": 0,
+        "blocked_by_min_rr": 0,
+        "blocked_by_risk_floor": 0,
+        "time_stop_exits": 0,
+        "liquidations": int(sim["liquidations"]),
+        "use_fixed_risk_sizing": True,
+        "fixed_risk_pct": risk_pct,
+        "mtf_exit_mode": exit_mode,
+        "mtf_adx_min": adx_min,
+        "mtf_scale_out_profit_only": profit_only,
+        "mtf_cost_mode": eff_cost_mode,
+        "mtf_sl_atr_buf": eff_sl_buf,
+        "max_same_dir_slots": max_same_dir_slots,
+    }
+
+    if not accepted:
+        return {
+            "total_trades": 0, "win_count": 0, "loss_count": 0, "win_rate_pct": 0.0,
+            "net_profit_inr": 0.0, "total_roi_pct": 0.0, "profit_factor": 0.0,
+            "total_gross_profit": 0.0, "total_gross_loss": 0.0,
+            "liquidations": int(sim["liquidations"]), "cost_mode": eff_cost_mode, "sl_atr_buf": eff_sl_buf,
+            **extra,
+            "trades_df": pd.DataFrame(), "coin_summary_df": pd.DataFrame(),
+            "standalone_summary_df": standalone_df, "strategy_id": strategy_id,
+            "strategy_breakdown": {}, "margin_inr": margin_inr, "leverage": leverage,
+            "duration_days": duration_days,
+            "starting_wallet_inr": round(eff_wallet, 2),
+            "ending_wallet_inr": sim["ending_wallet_inr"],
+            "wallet_roi_pct": wallet_roi_pct,
+            "max_drawdown_pct": sim["max_drawdown_pct"],
+            "guards_audit": guards_audit,
+            "equity_curve": sim["equity_curve"],
+        }
+
+    pdf = pd.DataFrame(accepted)
+    wins = pdf[pdf["is_win"] == True]
+    losses = pdf[pdf["is_win"] == False]
+    tot = len(pdf)
+    wr = round(len(wins) / tot * 100.0, 1) if tot else 0.0
+    net_pnl = round(float(pdf["net_pnl_inr"].sum()), 2)
+    gp = float(wins["net_pnl_inr"].sum()) if not wins.empty else 0.0
+    gl = abs(float(losses["net_pnl_inr"].sum())) if not losses.empty else 0.0
+    pf = round(gp / gl, 2) if gl > 0 else (99.0 if gp > 0 else 0.0)
+
+    coin_grp = (
+        pdf.groupby("pair", as_index=False)
+        .agg(
+            Trades=("is_win", "count"),
+            Wins=("is_win", lambda s: int(s.sum())),
+            Net_Profit_INR=("net_pnl_inr", lambda s: round(float(s.sum()), 2)),
+            Avg_ROE_Pct=("roe_pct", lambda s: round(float(s.mean()), 2)),
+        )
+    )
+    existing_pairs = set(coin_grp["pair"].tolist()) if not coin_grp.empty else set()
+    missing_rows = [
+        {"pair": p, "Trades": 0, "Wins": 0, "Net_Profit_INR": 0.0, "Avg_ROE_Pct": 0.0}
+        for p in universe if p not in existing_pairs
+    ]
+    if missing_rows:
+        coin_grp = pd.concat([coin_grp, pd.DataFrame(missing_rows)], ignore_index=True)
+    coin_grp["Losses"] = (coin_grp["Trades"] - coin_grp["Wins"]).astype(int)
+    coin_grp["Win_Rate_%"] = coin_grp.apply(
+        lambda r: round((float(r["Wins"]) / float(r["Trades"])) * 100.0, 1) if r["Trades"] > 0 else 0.0,
+        axis=1,
+    )
+    coin_grp["ROI_Pct"] = coin_grp["Net_Profit_INR"].apply(
+        lambda x: round((float(x) / eff_wallet) * 100.0, 2) if eff_wallet > 0 else 0.0
+    )
+    coin_grp = coin_grp.sort_values(by=["Net_Profit_INR", "Trades"], ascending=[False, False]).reset_index(drop=True)
+    coin_grp = coin_grp[["pair", "Trades", "Wins", "Losses", "Win_Rate_%", "Net_Profit_INR", "ROI_Pct", "Avg_ROE_Pct"]]
+
+    strategy_breakdown = {
+        f"MTF 50 EMA ({exit_mode} | {eff_cost_mode})": {
+            "trades": tot, "wins": int(len(wins)), "losses": int(len(losses)),
+            "win_rate_pct": wr, "net_pnl_inr": net_pnl,
+        }
+    }
+
+    return {
+        "total_trades": tot,
+        "win_count": int(len(wins)),
+        "loss_count": int(len(losses)),
+        "win_rate_pct": wr,
+        "net_profit_inr": net_pnl,
+        "total_roi_pct": wallet_roi_pct,
+        "profit_factor": pf,
+        "total_gross_profit": round(gp, 2),
+        "total_gross_loss": round(gl, 2),
+        "liquidations": int(sim["liquidations"]),
+        "cost_mode": eff_cost_mode,
+        "sl_atr_buf": eff_sl_buf,
+        **extra,
+        "trades_df": pdf,
+        "coin_summary_df": coin_grp,
+        "standalone_summary_df": standalone_df,
+        "strategy_id": strategy_id,
+        "strategy_breakdown": strategy_breakdown,
+        "margin_inr": margin_inr,
+        "leverage": leverage,
+        "duration_days": duration_days,
+        "starting_wallet_inr": round(eff_wallet, 2),
+        "ending_wallet_inr": sim["ending_wallet_inr"],
+        "wallet_roi_pct": wallet_roi_pct,
+        "max_drawdown_pct": sim["max_drawdown_pct"],
+        "guards_audit": guards_audit,
+        "equity_curve": sim["equity_curve"],
+    }
+
+
 def run_portfolio_single_slot_backtest(
     pairs: list[str] = None,
     duration_days: int = 30,
@@ -8085,6 +9345,10 @@ def run_portfolio_single_slot_backtest(
     session_target_pct: float = 0.0,
     session_risk_frac: float = 0.0,
     one_trade_per_day: bool = False,
+    cost_mode: str | None = None,
+    sl_atr_buf: float | None = None,
+    max_same_dir_slots: int | None = None,
+    use_dynamic_leverage: bool = True,
 ) -> dict:
     """
     Simulates the exact Daemon v33 Main Live Portfolio Engine across the High-Volatility Futures Universe:
@@ -8100,12 +9364,15 @@ def run_portfolio_single_slot_backtest(
                 strategy_id=strategy_id, wallet_inr=wallet_inr, exit_mode=exit_mode,
                 max_concurrent_trades=max_concurrent_trades, daily_loss_stop_pct=daily_loss_stop_pct,
                 enforce_free_margin_guard=enforce_free_margin_guard, use_fixed_risk_sizing=use_fixed_risk_sizing,
-                fixed_risk_pct=fixed_risk_pct, enforce_btc_impulse_veto=enforce_btc_impulse_veto,
+                fixed_risk_pct=fixed_risk_pct, box_fixed_risk_pct=box_fixed_risk_pct,
+                enforce_btc_impulse_veto=enforce_btc_impulse_veto,
                 enforce_same_dir_guard=enforce_same_dir_guard, enforce_rollover_blackout=enforce_rollover_blackout,
                 enforce_box_time_stop=enforce_box_time_stop, min_box_tp1_rr=min_box_tp1_rr,
                 enforce_btc_1h_trend_gate=enforce_btc_1h_trend_gate, enforce_4h_ema_zone_lock=enforce_4h_ema_zone_lock,
                 session_target_pct=session_target_pct, session_risk_frac=session_risk_frac,
                 one_trade_per_day=one_trade_per_day,
+                cost_mode=cost_mode, sl_atr_buf=sl_atr_buf, max_same_dir_slots=max_same_dir_slots,
+                use_dynamic_leverage=use_dynamic_leverage,
             )
     # Same opt-in BTC 1H trend gate as the live daemon (strategy_tuning["btc_1h_trend_gate"])
     enforce_btc_1h_trend_gate = bool(enforce_btc_1h_trend_gate or _strategies.get_strategy_tuning().get("btc_1h_trend_gate"))
@@ -8117,6 +9384,22 @@ def run_portfolio_single_slot_backtest(
     )
 
     universe = list(pairs or HIGH_VOL_FUTURES_UNIVERSE)
+    if str(strategy_id) in getattr(_strategies, "MTF_EMA50_STRATEGIES", ()):
+        return run_mtf_ema50_portfolio_backtest(
+            pairs=universe,
+            duration_days=duration_days,
+            margin_inr=margin_inr,
+            leverage=leverage,
+            usd_inr=usd_inr,
+            strategy_id=strategy_id,
+            wallet_inr=eff_wallet_inr,
+            max_concurrent_trades=max_concurrent_trades,
+            daily_loss_stop_pct=daily_loss_stop_pct,
+            cost_mode=cost_mode,
+            sl_atr_buf=sl_atr_buf,
+            max_same_dir_slots=max_same_dir_slots,
+            use_dynamic_leverage=use_dynamic_leverage,
+        )
     if strategy_id == "box_plus_ema50_200_regime":
         build_historical_regime_map(pairs=universe, duration_days=duration_days)
     ts_bars = int(BOX_TIME_STOP_HOURS * 4) if enforce_box_time_stop else 0
@@ -9057,6 +10340,10 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "migrate_staging_row2_fresh_start_if_needed": migrate_staging_row2_fresh_start_if_needed,
             "migrate_main_row2_1coin_5x_if_needed": migrate_main_row2_1coin_5x_if_needed,
             "migrate_main_box_fixed_rr_if_needed": migrate_main_box_fixed_rr_if_needed,
+            "migrate_recommended_autotrade_v3_if_needed": migrate_recommended_autotrade_v3_if_needed,
+            "migrate_mtf_ema50_v2_if_needed": migrate_mtf_ema50_v2_if_needed,
+            "run_mtf_ema50_single_coin_backtest": run_mtf_ema50_single_coin_backtest,
+            "run_mtf_ema50_portfolio_backtest": run_mtf_ema50_portfolio_backtest,
             "compute_fixed_rr_risk_margin_inr": compute_fixed_rr_risk_margin_inr,
             "set_daily_session_lock": set_daily_session_lock,
             "_collect_fixed_rr_portfolio_candidates": _collect_fixed_rr_portfolio_candidates,

@@ -1814,17 +1814,17 @@ def test_16_three_tier_main_staging_experiment_parity():
 
 
 def test_17_paper_trading_journal_fixes():
-    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v36 Tag)...")
+    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v37 Tag)...")
     import tempfile
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 36, f"Expected v36, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 37, f"Expected v37, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
         list(sl.STAGING_TRADES_HEADERS),
-        ["2026-11-26 06:01:07 IST", "B-APT_USDT", "SHORT", "0.376", "0.3883", "0.3679", "0.3484", "200", "802.47", "10x", "", "", "PAPER_AUTOTRADE_OPEN", "Strategy 1", "[v36] open", "", "", "", "", "18499.48", ""],
+        ["2026-11-26 06:01:07 IST", "B-APT_USDT", "SHORT", "0.376", "0.3883", "0.3679", "0.3484", "200", "802.47", "10x", "", "", "PAPER_AUTOTRADE_OPEN", "Strategy 1", "[v37] open", "", "", "", "", "18499.48", ""],
     ]
     updated_cells = []
     appended_rows = []
@@ -1859,7 +1859,7 @@ def test_17_paper_trading_journal_fixes():
             "net_pnl_inr": 1382.04,
             "roe_pct": 38.39,
             "is_staging_paper": True,
-            "exit_reason": "[STAGING PAPER | v36] Test",
+            "exit_reason": "[STAGING PAPER | v37] Test",
         }, return_details=True)
         assert ok_mism and len(updated_cells) == 0 and len(appended_rows) == 1, (updated_cells, appended_rows)
 
@@ -1874,11 +1874,11 @@ def test_17_paper_trading_journal_fixes():
             "net_pnl_inr": 200.0,
             "roe_pct": 24.9,
             "is_staging_paper": True,
-            "exit_reason": "[STAGING PAPER | v36] TP2 Target Hit",
+            "exit_reason": "[STAGING PAPER | v37] TP2 Target Hit",
         }, return_details=True)
         assert ok_match and len(updated_cells) == 2 and updated_cells[0][0] == 2, updated_cells
 
-    # 2. Multi-slot paper monitor + No 8h silent eviction for filled paper trades + v36 tagging (all sheet calls mocked)
+    # 2. Multi-slot paper monitor + No 8h silent eviction for filled paper trades + v37 tagging (all sheet calls mocked)
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
         closed_payloads = []
@@ -1897,7 +1897,7 @@ def test_17_paper_trading_journal_fixes():
                 "active_trade_lock": None,
             })
 
-            # Open 2 paper trades via register_app_trade_lock -> verify [v36] tag stamped
+            # Open 2 paper trades via register_app_trade_lock -> verify [v37] tag stamped
             eng.register_app_trade_lock(
                 pair="B-ETH_USDT", direction="SHORT", entry=1700.0, tp1=1680.0, tp2=1650.0, stop_loss=1750.0,
                 margin_inr=5000.0, leverage=10, qty1=0.3, mode="Staging Paper AutoTrade (Live Market)",
@@ -1908,7 +1908,7 @@ def test_17_paper_trading_journal_fixes():
                 margin_inr=5000.0, leverage=10, qty1=160.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="ema50_200",
             )
-            assert len(opened_payloads) == 2 and all("[v36]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
+            assert len(opened_payloads) == 2 and all("[v37]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
 
             # Age BOTH filled paper locks to 10 hours old (> 8h) -> MUST NOT be silently evicted!
             cfg_now = eng.get_autotrade_config()
@@ -1935,14 +1935,14 @@ def test_17_paper_trading_journal_fixes():
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
             assert len(closed_payloads) == 2, closed_payloads
-            assert all("[STAGING PAPER | v36]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
+            assert all("[STAGING PAPER | v37]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
             # Verify paper_wallet_inr settled BOTH trades accurately!
             expected_net = round(sum(float(cp["net_pnl_inr"]) for cp in closed_payloads), 2)
             cfg_end = eng.get_autotrade_config()
             assert abs(float(cfg_end["paper_realized_pnl_inr"]) - expected_net) < 0.05, (cfg_end["paper_realized_pnl_inr"], expected_net)
             assert abs(float(cfg_end["paper_wallet_inr"]) - round(20000.0 + expected_net, 2)) < 0.05, cfg_end["paper_wallet_inr"]
 
-    print("  -> PASS: Paper Trading Journal Fixes verified (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v36 Tag)!")
+    print("  -> PASS: Paper Trading Journal Fixes verified (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v37 Tag)!")
 
 
 def test_18_broken_box_acceptance_guard_and_shifted_flip():
@@ -2360,6 +2360,7 @@ def test_20_sl_prevention_suite_p0_p1_p2():
          patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
          patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
          patch.object(eng, "fetch_live_ticker", return_value={"last_price": 6.52}), \
+         patch.object(eng, "_check_recent_15m_tp1_touch_and_prev_hl", return_value=(False, None, None)), \
          patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})), \
          patch.object(eng, "time") as _mt:
         _mt.time.return_value = 1796130000.0
@@ -3473,6 +3474,343 @@ def test_28_main_box_fixed_rr_strategy1_live_and_backtest():
     print("  -> PASS: Strategy #1 Box Fixed 1:3 R:R (Main Live Execution, 3%/<=5% Risk Cap, Zero BE Trail, Daily TP/SL Lock & Safe Migration) verified!")
 
 
+def test_30_mtf_ema50_1d_4h_1h_strategy():
+    print("[30/30] Verifying MTF 50 EMA Trend Strategy (1D Bias + Chop • 4H Pullback & 50% Exit • 1H Sniper)...")
+    import tempfile
+    import numpy as np
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as st_mod
+    import signal_monitor as sm
+    import sheets_logger as sl
+
+    # 1. Registry, routing & tuning defaults
+    assert "mtf_ema50_1d_4h_1h" in st_mod.STRATEGY_REGISTRY
+    assert any(k == "mtf_ema50_1d_4h_1h" for k, _ in st_mod.AUTOTRADE_MODE_CHOICES)
+    assert st_mod.autotrade_mode_strategy_ids("mtf_ema50_1d_4h_1h") == ["mtf_ema50_1d_4h_1h"]
+    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h") is True
+    assert sm._autotrade_signal_eligible("box_theory", "SHORT", "mtf_ema50_1d_4h_1h") is False
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_adx_min"] == 18.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_exit_mode"] == "split_4h_1d_be"
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_profit_only"] is False
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"] == 2.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_sl_atr_buf"] == 0.50
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_autotrade_universe"] == "eth_solo"
+    assert st_mod.mtf_allowed_autotrade_pairs() == ("B-ETH_USDT",)
+    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-ETH_USDT") is True
+    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-SOL_USDT") is False
+    assert eng.MTF_TOP4_HIGHBETA == ["B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT"]
+
+    # 1B. v2 Dynamic Leverage Step-Down (5x / 3x / 2x + >12% / >50% liq dist rejection) & Dynamic BE Offset
+    assert st_mod.mtf_dynamic_leverage(3.5)[0] == 5
+    assert st_mod.mtf_dynamic_leverage(7.0)[0] == 5
+    assert st_mod.mtf_dynamic_leverage(7.1)[0] == 3
+    assert st_mod.mtf_dynamic_leverage(10.0)[0] == 3
+    assert st_mod.mtf_dynamic_leverage(10.1)[0] == 2
+    assert st_mod.mtf_dynamic_leverage(12.0)[0] == 2
+    assert st_mod.mtf_dynamic_leverage(12.1)[0] == 0
+    assert st_mod.mtf_dynamic_leverage(0.3)[0] == 0
+    assert abs(st_mod.mtf_runner_be_offset_frac(0.001, 0.0) - 0.0025) < 1e-9
+    assert abs(st_mod.mtf_runner_be_offset_frac(0.00218, 0.0045) - 0.00718) < 1e-9
+
+    # 2. Step 1 Causal Daily Bias & Chop Filter
+    base_ts = 1_700_000_000_000
+    n_d = 100
+    ts_d = [base_ts + i * 86400_000 for i in range(n_d)]
+    # Choppy oscillating daily series -> MUST return 0 (CASH)
+    chop_c = [100.0 + (2.0 if i % 2 == 0 else -2.0) for i in range(n_d)]
+    df_chop = pd.DataFrame({
+        "timestamp": ts_d, "open": chop_c,
+        "high": [x + 1.0 for x in chop_c], "low": [x - 1.0 for x in chop_c],
+        "close": chop_c, "volume": [1000.0] * n_d,
+    })
+    b_chop, _, _, _ = st_mod.mtf_daily_bias_series(df_chop, adx_min=18.0)
+    assert int(b_chop[-1]) == 0, f"Choppy 1D series should be CASH (0), got {b_chop[-1]}"
+
+    # Clean downtrend (like ETH bearish example) -> MUST return -1 (BEARISH)
+    dn_c = [2200.0 - i * 8.0 for i in range(n_d)]
+    df_dn = pd.DataFrame({
+        "timestamp": ts_d, "open": [x + 4.0 for x in dn_c],
+        "high": [x + 12.0 for x in dn_c], "low": [x - 10.0 for x in dn_c],
+        "close": dn_c, "volume": [5000.0] * n_d,
+    })
+    b_dn, e50_dn, adx_dn, slp_dn = st_mod.mtf_daily_bias_series(df_dn, adx_min=18.0)
+    assert int(b_dn[-1]) == -1 and adx_dn[-1] >= 18.0 and slp_dn[-1] < -0.25, (b_dn[-1], adx_dn[-1], slp_dn[-1])
+
+    # 3. Step 2 (4H anti-chase vs 4H pullback) + Step 3 (1H sniper trigger) via evaluate_signal
+    strat = st_mod.get_strategy("mtf_ema50_1d_4h_1h")
+    # Build 4H frames: extended below 4H EMA vs relief bounce into 4H EMA zone
+    n_4h = 80
+    ts_4h = [base_ts + (n_d - 14) * 86400_000 + i * 14400_000 for i in range(n_4h)]
+    dn_4h_ext = [1800.0 - i * 3.0 for i in range(n_4h)]
+    dn_4h_ext[-1] = 1350.0  # stretched far below 4H EMA -> anti-chase MUST skip!
+    df4_ext = pd.DataFrame({
+        "timestamp": ts_4h, "open": [x + 3.0 for x in dn_4h_ext],
+        "high": [x + 5.0 for x in dn_4h_ext], "low": [x - 5.0 for x in dn_4h_ext],
+        "close": dn_4h_ext, "volume": [1000.0] * n_4h,
+    })
+    df4_ext["EMA50"] = df4_ext["close"].ewm(span=50, adjust=False).mean()
+    df4_ext["ATR14"] = st_mod.mtf_calc_atr(df4_ext, 14)
+
+    n_1h = 80
+    ts_1h = [ts_4h[-1] - (n_1h - 1) * 3600_000 + i * 3600_000 for i in range(n_1h)]
+    df1_ext = pd.DataFrame({
+        "timestamp": ts_1h, "open": [1360.0] * n_1h, "high": [1365.0] * n_1h,
+        "low": [1345.0] * n_1h, "close": [1350.0] * n_1h, "volume": [500.0] * n_1h,
+    })
+    df1_ext["EMA50"] = df1_ext["close"].ewm(span=50, adjust=False).mean()
+    df1_ext["ATR14"] = st_mod.mtf_calc_atr(df1_ext, 14)
+
+    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df_dn if iv == "1d" else (df4_ext if iv == "4h" else df1_ext)):
+        lv_ext = strat.compute_levels("B-ETH_USDT")
+        sig_ext = strat.evaluate_signal("B-ETH_USDT", lv_ext, margin_inr=30000.0, leverage=5, usd_inr=85.0)
+        assert sig_ext["signal"] == "NEUTRAL" and "WAIT FOR 4H PULLBACK" in sig_ext["setup"], sig_ext
+
+    # Now create relief bounce into 4H 50 EMA zone + 1H bearish breakdown back below 1H 50 EMA -> MUST emit SHORT!
+    df4_pb = df4_ext.copy()
+    e4_target = float(df4_pb["EMA50"].iloc[-2])
+    df4_pb.loc[df4_pb.index[-1], ["open", "high", "low", "close"]] = [e4_target - 15.0, e4_target + 8.0, e4_target - 25.0, e4_target - 10.0]
+    df4_pb["EMA50"] = df4_pb["close"].ewm(span=50, adjust=False).mean()
+    df4_pb["ATR14"] = st_mod.mtf_calc_atr(df4_pb, 14)
+
+    c1_pb = [e4_target - 5.0] * n_1h
+    c1_pb[-2] = e4_target + 6.0  # prior 1H closed above 1H 50 EMA
+    c1_pb[-1] = e4_target - 14.0  # current 1H closed cleanly below 1H 50 EMA (bearish body)
+    df1_pb = pd.DataFrame({
+        "timestamp": ts_1h,
+        "open": [x + 1.0 for x in c1_pb[:-1]] + [e4_target + 2.0],
+        "high": [x + 5.0 for x in c1_pb[:-1]] + [e4_target + 6.0],
+        "low": [x - 5.0 for x in c1_pb[:-1]] + [e4_target - 16.0],
+        "close": c1_pb,
+        "volume": [500.0] * n_1h,
+    })
+    df1_pb["EMA50"] = df1_pb["close"].ewm(span=50, adjust=False).mean()
+    df1_pb["ATR14"] = st_mod.mtf_calc_atr(df1_pb, 14)
+
+    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df_dn if iv == "1d" else (df4_pb if iv == "4h" else df1_pb)):
+        lv_pb = strat.compute_levels("B-ETH_USDT")
+        sig_pb = strat.evaluate_signal("B-ETH_USDT", lv_pb, margin_inr=30000.0, leverage=5, usd_inr=85.0)
+        assert sig_pb["signal"] == "SHORT" and sig_pb["mtf_split_exit"] is True, sig_pb
+        assert sig_pb["stop_loss"] > sig_pb["entry"], sig_pb
+        assert len(strat.chart_lines(lv_pb)) >= 5 and len(strat.metric_badges(lv_pb)) == 5
+
+    # 4. Step 4 Live/Paper Execution + Restart-Safe Split Trailing Exit Lifecycle (50% on 2x 4H + BE -> 50% on 1D close)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        t_mtf_state = os.path.join(tmpdir, "mtf_position_state.json")
+        closed_logs = []
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(sm, "MTF_POSITION_STATE_FILE", t_mtf_state), \
+             patch.dict(os.environ, {"APP_ENV": "staging"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+             patch.object(sl, "log_trade_closed", side_effect=lambda d, **kw: closed_logs.append(d) or True), \
+             patch.object(eng, "compute_market_bias", return_value={"bias": "BULLISH"}), \
+             patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=85.0):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+                "paper_autotrade_enabled": True,
+                "paper_wallet_inr": 30000.0,
+                "paper_starting_wallet_inr": 30000.0,
+                "single_trade_margin_inr": 30000.0,
+                "leverage": 5,
+                "active_trade_locks": {},
+            })
+            # Wide SL (8.5%) -> v2 Dynamic Leverage MUST step down to 3x!
+            sig_wide = {
+                "signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h",
+                "mtf_split_exit": True,
+                "entry": 1600.0, "stop_loss": 1736.0, "tp1": 1328.0, "tp2": 1040.0,
+                "levels": {"MTF_BIAS": "BEARISH"},
+            }
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1600.0, "bid": 1599.9, "ask": 1600.1}):
+                ok_w, msg_w, meta_w = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT", sig=sig_wide, single_trade_margin_inr=30000.0, leverage=5,
+                )
+                assert ok_w and int(meta_w["lock"]["leverage_used"]) == 3, (ok_w, msg_w, meta_w)
+            eng.clear_autotrade_active_lock("B-ETH_USDT")
+
+            # Non-ETH pair MUST be blocked by ETH Solo AutoTrade Universe Guard even when portfolio slot is free!
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.99, "ask": 100.01}):
+                ok_non_eth, msg_non_eth, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-SOL_USDT",
+                    sig={"signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h", "mtf_split_exit": True, "entry": 100.0, "stop_loss": 104.0, "tp1": 92.0, "tp2": 65.0, "levels": {"MTF_BIAS": "BEARISH"}},
+                    single_trade_margin_inr=30000.0, leverage=5,
+                )
+                assert ok_non_eth is False and "MTF AutoTrade Universe Guard" in msg_non_eth, (ok_non_eth, msg_non_eth)
+
+            # Normal SL (4.0%) -> 5x dynamic leverage + persistent JSON state check
+            sig_mtf = {
+                "signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h",
+                "mtf_split_exit": True,
+                "entry": 1600.0, "stop_loss": 1664.0, "tp1": 1472.0, "tp2": 1040.0,
+                "levels": {"MTF_BIAS": "BEARISH"},
+            }
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1600.0, "bid": 1599.9, "ask": 1600.1}):
+                ok_e, msg_e, meta_e = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT", sig=sig_mtf, single_trade_margin_inr=30000.0, leverage=5,
+                )
+                assert ok_e and meta_e.get("paper_mode") is True, (ok_e, msg_e)
+                lk_m = meta_e["lock"]
+                assert lk_m["tp1_order_id"] == "MTF_SPLIT_4H_1D" and abs(float(lk_m["stop_loss"]) - 1664.0) < 0.2, lk_m
+                assert int(lk_m["leverage_used"]) == 5 and abs(float(lk_m["initial_sl"]) - 1664.0) < 0.2, lk_m
+                # 2% risk of 30,000 = 600 INR / (4% SL + 0.218% realism cost) / 5x ~= 2,845 INR margin
+                assert 2200.0 <= float(lk_m["margin_inr"]) <= 3600.0, lk_m
+
+            # One-time idempotent migration helper sets MTF v2 ETH Solo 2% / 0.50x ATR and preserves active lock!
+            mig_ok1, mig_cfg = eng.migrate_mtf_ema50_v2_if_needed()
+            assert mig_ok1 is True and mig_cfg["autotrade_strategy_mode"] == "mtf_ema50_1d_4h_1h"
+            assert float(mig_cfg["strategy_tuning"]["mtf_risk_pct"]) == 2.0
+            assert float(mig_cfg["strategy_tuning"]["mtf_sl_atr_buf"]) == 0.50
+            assert mig_cfg["strategy_tuning"]["mtf_autotrade_universe"] == "eth_solo"
+            assert "B-ETH_USDT" in eng._get_active_locks_map()  # never clears open locks!
+            mig_ok2, _ = eng.migrate_mtf_ema50_v2_if_needed()
+            assert mig_ok2 is False  # idempotent!
+
+            lk_m = dict(eng._get_active_locks_map()["B-ETH_USDT"])
+            lk_m["opened_ts"] = time.time() - 7200
+            lk_m["entry_ts"] = lk_m["opened_ts"]
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": lk_m}})
+
+            # 4H 2-Consecutive-Close 50% Scale-Out -> locks 50% at $1480, moves SL to BE ($1595), persists to disk JSON
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1480.0}), \
+                 patch.object(st_mod, "live_mtf_ema50_exit_check", return_value={"scale_out_50": True, "full_exit_1d": False, "be_sl": 1595.0, "reason": "2x 4H close"}):
+                st_half = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert st_half["is_occupied"] is True
+                lk_after_half = eng._get_active_locks_map()["B-ETH_USDT"]
+                assert lk_after_half.get("scaled_out") is True and lk_after_half.get("tp1_hit") is True
+                assert abs(float(lk_after_half["runner_be_price"]) - 1595.0) < 0.1
+                assert abs(float(lk_after_half["initial_sl"]) - 1664.0) < 0.2  # initial_sl preserved!
+                disk_st = sm.get_mtf_position_state("B-ETH_USDT")
+                assert disk_st and disk_st["scaled_out"] is True and abs(disk_st["runner_be_price"] - 1595.0) < 0.1
+                assert abs(disk_st["initial_sl"] - 1664.0) < 0.2 and int(disk_st["leverage_used"]) == 5 and disk_st["entry_ts"] > 0
+
+            # Simulate FULL APP RESTART (wipe RAM caches + drop tp1_hit/scaled_out on lock) -> MUST restore scaled_out=True and NEVER double-scale!
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            lk_restarted = dict(eng._get_active_locks_map()["B-ETH_USDT"])
+            lk_restarted["tp1_hit"] = False
+            lk_restarted["scaled_out"] = False
+            lk_restarted["stop_loss"] = 1664.0
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": lk_restarted}})
+            observed_already_scaled = []
+            def _spy_exit_chk(pair, is_long, entry_px, opened_ts, already_scaled_out=False):
+                observed_already_scaled.append(already_scaled_out)
+                return {"scale_out_50": not already_scaled_out, "full_exit_1d": False, "be_sl": 1595.0, "reason": "2x 4H"}
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1470.0}), \
+                 patch.object(st_mod, "live_mtf_ema50_exit_check", side_effect=_spy_exit_chk):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert observed_already_scaled == [True], f"Restart failed to restore scaled_out=True: {observed_already_scaled}"
+                assert abs(float(eng._get_active_locks_map()["B-ETH_USDT"]["stop_loss"]) - 1595.0) < 0.1
+
+            # 1D Close Across 1D 50 EMA -> exits remaining 50% Runner at $1400 with blended 50/50 profit & clears disk state!
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1400.0}), \
+                 patch.object(st_mod, "live_mtf_ema50_exit_check", return_value={"scale_out_50": False, "full_exit_1d": True, "be_sl": 0.0, "reason": "1D 50 EMA cross"}):
+                st_done = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert st_done["is_occupied"] is False and len(closed_logs) == 1 and closed_logs[0]["net_pnl_inr"] > 0, closed_logs
+                assert sm.get_mtf_position_state("B-ETH_USDT") is None
+
+    # 5. End-to-End Backtest: Causality + Baseline/Realism/Severe Cost & Funding + Pessimistic SL-First Ordering + Liquidation Check
+    n_days_bt = 160
+    t0_bt = 1_700_006_400_000  # exact UTC 00:00:00 boundary (2023-11-15 00:00 UTC)
+    d_rows = []
+    h_rows = []
+    for d in range(n_days_bt):
+        if d < 60:
+            base_p = 100.0 + d * 0.4
+        elif d < 85:
+            base_p = 124.0 + (d - 60) * 1.2
+        elif d < 92:
+            base_p = 154.0 - (d - 85) * 1.8
+        elif d < 130:
+            base_p = 141.4 + (d - 92) * 1.6
+        else:
+            base_p = 202.2 - (d - 130) * 3.0
+        d_ts = t0_bt + d * 86400_000
+        d_rows.append({"timestamp": d_ts, "open": base_p - 0.5, "high": base_p + 2.0, "low": base_p - 2.0, "close": base_p, "volume": 10000.0})
+        for hr in range(24):
+            h_ts = d_ts + hr * 3600_000
+            wiggle = -0.8 if (d == 92 and hr < 6) else (0.6 if (d == 92 and hr >= 6) else (0.15 if hr % 2 == 0 else -0.15))
+            c_h = base_p + wiggle
+            o_h = c_h - 0.4 if (d == 92 and hr >= 6) else c_h - 0.1
+            h_rows.append({
+                "timestamp": h_ts, "open": o_h,
+                "high": max(o_h, c_h) + 0.6, "low": min(o_h, c_h) - 0.6,
+                "close": c_h, "volume": 500.0,
+            })
+    df_bt_1d = pd.DataFrame(d_rows)
+    df_bt_1h = pd.DataFrame(h_rows)
+
+    def _mock_hist(pair, interval, duration_days, progress_callback=None):
+        return df_bt_1d.copy() if interval == "1d" else (df_bt_1h.copy() if interval == "1h" else pd.DataFrame())
+
+    with patch.object(eng, "fetch_historical_candles_paginated", side_effect=_mock_hist):
+        # 5A. Strict Closed-Candle Causality Proof (+1 completed UTC day & closed 4H bar)
+        fr_chk = eng._load_mtf_coin_frames("B-ETH_USDT", duration_days=80, adx_min=18.0)
+        for idx_h in range(60, len(fr_chk["ts_1h"])):
+            ct_h = int(fr_chk["close_ts_1h"][idx_h])
+            di_h = int(fr_chk["d_ptr"][idx_h])
+            fi_h = int(fr_chk["f_ptr"][idx_h])
+            assert int(fr_chk["ts_1d"][di_h]) + 86400_000 <= ct_h, "1D lookahead violation!"
+            assert int(fr_chk["ts_4h"][fi_h]) + 14400_000 <= ct_h, "4H lookahead violation!"
+            # Intraday bars (hours 00..22 UTC of day D) MUST strictly point to UTC day D-1 (never developing day D)
+            if (int(fr_chk["ts_1h"][idx_h]) % 86400_000) < 23 * 3600_000:
+                day_floor = (int(fr_chk["ts_1h"][idx_h]) // 86400_000) * 86400_000
+                assert int(fr_chk["ts_1d"][di_h]) < day_floor, "Intraday bar peeked at developing 1D candle!"
+
+        # 5B. Cost & Funding Model Deduction Verification (Baseline vs Realism vs Severe)
+        r_base = eng.run_mtf_ema50_single_coin_backtest(pair="B-ETH_USDT", duration_days=80, wallet_inr=30000.0, cost_mode="baseline")
+        r_real = eng.run_mtf_ema50_single_coin_backtest(pair="B-ETH_USDT", duration_days=80, wallet_inr=30000.0, cost_mode="realism")
+        r_sev = eng.run_mtf_ema50_single_coin_backtest(pair="B-ETH_USDT", duration_days=80, wallet_inr=30000.0, cost_mode="severe")
+        assert r_base["total_trades"] >= 1 and r_base["liquidations"] == 0 and r_base["total_funding_paid_inr"] == 0.0, r_base
+        assert r_real["total_trades"] >= 1 and r_real["liquidations"] == 0, r_real
+        assert r_real["total_fees_paid_inr"] > r_base["total_fees_paid_inr"], (r_real["total_fees_paid_inr"], r_base["total_fees_paid_inr"])
+        assert r_real["total_funding_paid_inr"] > 0.0 and r_sev["total_funding_paid_inr"] > r_real["total_funding_paid_inr"], (r_real["total_funding_paid_inr"], r_sev["total_funding_paid_inr"])
+        assert r_base["net_profit_inr"] > r_real["net_profit_inr"] > r_sev["net_profit_inr"]
+
+        # 5C. Correlated max_same_dir_slots=1 Portfolio Cap Verification
+        r_port_2 = eng.run_portfolio_single_slot_backtest(
+            pairs=["B-ETH_USDT", "B-SOL_USDT"], duration_days=80, margin_inr=30000.0,
+            leverage=5, usd_inr=85.0, strategy_id="mtf_ema50_1d_4h_1h", wallet_inr=30000.0,
+            max_concurrent_trades=2, max_same_dir_slots=1, cost_mode="realism",
+        )
+        assert r_port_2["guards_audit"]["blocked_by_same_dir"] >= 1 and r_port_2["liquidations"] == 0, r_port_2["guards_audit"]
+
+        # 5D. Pessimistic Intra-Bar SL-First Ordering Proof:
+        # Force the 2nd consecutive 4H close below 4H 50 EMA to trigger on the EXACT SAME 1H bar that pierces initial SL!
+        first_tr = r_base["trades_df"].iloc[0]
+        ent_idx = int(fr_chk["idx_by_close_ts"][int(first_tr["entry_ts"])])
+        fr_pess = {k: (v.copy() if isinstance(v, np.ndarray) else (dict(v) if isinstance(v, dict) else v)) for k, v in fr_chk.items()}
+        # Find the first 1H bar after entry where a new 4H bar closes (`fi > f_ptr[idx-1]`) and a 2nd 4H bar has elapsed
+        new_4h_bars = [idx for idx in range(ent_idx + 1, min(len(fr_pess["ts_1h"]), ent_idx + 12)) if int(fr_pess["f_ptr"][idx]) > int(fr_pess["f_ptr"][idx - 1])]
+        target_bar = new_4h_bars[1]
+        fi_t = int(fr_pess["f_ptr"][target_bar])
+        # Keep fi_t - 2 above 4H 50 EMA so fi_t - 1 alone is only 1 close below; fi_t is the EXACT 2nd consecutive close below!
+        fr_pess["cl_4h"][fi_t - 2] = fr_pess["e50_4h"][fi_t - 2] * 1.05
+        fr_pess["cl_4h"][fi_t - 1] = fr_pess["e50_4h"][fi_t - 1] * 0.90
+        fr_pess["cl_4h"][fi_t] = fr_pess["e50_4h"][fi_t] * 0.90
+        # On `target_bar`, pierce initial SL intra-bar while closing +15% favorably -> SL MUST trigger FIRST!
+        fr_pess["lo_1h"][target_bar] = float(first_tr["stop_loss"]) * 0.98
+        fr_pess["cl_1h"][target_bar] = float(first_tr["entry_price"]) * 1.15
+        sim_pess = eng._simulate_mtf_sync_portfolio(
+            loaded_frames={"B-ETH_USDT": fr_pess}, universe=["B-ETH_USDT"], duration_days=80,
+            wallet_start=30000.0, leverage=5, usd_inr=85.0, max_slots=1, cost_mode="realism",
+        )
+        assert sim_pess["trades"][0]["exit_reason"] == "Initial 4H Swing SL" and sim_pess["trades"][0]["scaled_out"] is False, sim_pess["trades"][0]
+
+        # 5E. Isolated Liquidation Detection Sanity Check (when open gaps straight through liq_px)
+        fr_liq = {k: (v.copy() if isinstance(v, np.ndarray) else (dict(v) if isinstance(v, dict) else v)) for k, v in fr_chk.items()}
+        fr_liq["op_1h"][ent_idx + 1] = float(first_tr["entry_price"]) * 0.50
+        fr_liq["lo_1h"][ent_idx + 1] = float(first_tr["entry_price"]) * 0.45
+        sim_liq = eng._simulate_mtf_sync_portfolio(
+            loaded_frames={"B-ETH_USDT": fr_liq}, universe=["B-ETH_USDT"], duration_days=80,
+            wallet_start=30000.0, leverage=5, usd_inr=85.0, max_slots=1, cost_mode="realism",
+        )
+        assert sim_liq["liquidations"] == 1 and sim_liq["trades"][0]["liquidated"] is True, sim_liq["trades"][0]
+
+    print("  -> PASS: MTF 50 EMA v2 (Causality, Dynamic Lev 5x/3x/2x, Realism Costs/Funding, Pessimistic SL-First, Zero-Liq, Restart Persistence) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -3511,6 +3849,7 @@ if __name__ == "__main__":
     test_27_futures_conversion_rate_and_400_proxy_error_handling()
     test_28_main_box_fixed_rr_strategy1_live_and_backtest()
     test_29_recommended_autotrade_v3_migration()
+    test_30_mtf_ema50_1d_4h_1h_strategy()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

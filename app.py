@@ -220,7 +220,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 36
+_DAEMON_VERSION = 37
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 @st.cache_resource
@@ -252,6 +252,7 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                         coindcx_engine.migrate_main_row2_1coin_5x_if_needed()
                         coindcx_engine.migrate_main_box_fixed_rr_if_needed()
                     coindcx_engine.migrate_recommended_autotrade_v3_if_needed()
+                    coindcx_engine.migrate_mtf_ema50_v2_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -259,14 +260,18 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                     m_inr = float(auto_cfg.get("single_trade_margin_inr") or rot.get("margin_inr", _fallback_m_w))
                     lev = int(auto_cfg.get("leverage") or _def_lev_w)
                     u_inr = float(coindcx_engine.get_coindcx_live_usdt_inr_rate())
-                    watch_pairs = coindcx_engine.get_high_volatility_watchlist(top_n=12)
+                    _auto_mode_w = strategy_registry.resolve_autotrade_mode(auto_cfg.get("autotrade_strategy_mode"))
+                    watch_pairs = (
+                        list(strategy_registry.mtf_allowed_autotrade_pairs())
+                        if _auto_mode_w == "mtf_ema50_1d_4h_1h"
+                        else coindcx_engine.get_high_volatility_watchlist(top_n=12)
+                    )
                     _auto_flag = (
                         bool(auto_cfg.get("paper_autotrade_enabled", True))
                         if _is_stg_worker
                         else bool(auto_cfg.get("enabled", False))
                     )
                     _send_flag = bool(auto_cfg.get("email_alerts_enabled", False if _is_stg_worker else True))
-                    _auto_mode_w = strategy_registry.resolve_autotrade_mode(auto_cfg.get("autotrade_strategy_mode"))
                     _safe_scan_and_alert(
                         pairs=watch_pairs,
                         margin_inr=m_inr,
@@ -931,9 +936,11 @@ wallet_data = dict(get_cached_balance() or {})
 if _is_staging_env:
     _stg_migrated, _ = coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
     _stg_rec_migrated, _ = coindcx_engine.migrate_recommended_autotrade_v3_if_needed()
-    if _stg_rec_migrated:
+    _stg_mtf_migrated, _ = coindcx_engine.migrate_mtf_ema50_v2_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated:
         st.session_state.pop("sidebar_autotrade_strategy_mode", None)
         st.session_state.pop("monitor_strategies", None)
+        st.session_state.pop("bt_multi_strat_mode", None)
     if _stg_migrated:
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_leverage_slider", None)
@@ -943,7 +950,8 @@ elif not _is_experiment_env:
     _main_migrated, _ = coindcx_engine.migrate_main_row2_1coin_5x_if_needed(wallet_data)
     _box_fx_migrated, _ = coindcx_engine.migrate_main_box_fixed_rr_if_needed()
     _rec_migrated, _ = coindcx_engine.migrate_recommended_autotrade_v3_if_needed()
-    if _main_migrated or _box_fx_migrated or _rec_migrated:
+    _mtf_migrated, _ = coindcx_engine.migrate_mtf_ema50_v2_if_needed()
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
@@ -1142,7 +1150,32 @@ def _render_strategy_tuning_inputs(prefix: str, base: dict) -> dict:
         if isinstance(_dv, bool):
             _out[_k] = _col.checkbox(_lbls.get(_k, _k), value=bool(_cur), key=f"{prefix}_{_k}")
         elif isinstance(_dv, float):
-            _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=10.0, value=float(_cur), step=0.25, key=f"{prefix}_{_k}"))
+            if _k == "mtf_adx_min":
+                _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=50.0, value=float(_cur), step=1.0, key=f"{prefix}_{_k}"))
+            elif _k == "mtf_risk_pct":
+                _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.5, max_value=5.0, value=min(5.0, max(0.5, float(_cur))), step=0.5, key=f"{prefix}_{_k}"))
+            elif _k == "mtf_sl_atr_buf":
+                _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=2.0, value=min(2.0, max(0.0, float(_cur))), step=0.25, key=f"{prefix}_{_k}"))
+            else:
+                _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=10.0, value=float(_cur), step=0.25, key=f"{prefix}_{_k}"))
+        elif _k == "mtf_exit_mode":
+            _mopts = list(getattr(strategy_registry, "MTF_EXIT_MODE_CHOICES", {}).keys()) or ["split_4h_1d_be", "split_4h_1d", "pure_1d", "pure_4h"]
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _mopts, index=_mopts.index(_cur) if _cur in _mopts else 0,
+                format_func=lambda v: getattr(strategy_registry, "MTF_EXIT_MODE_CHOICES", {}).get(v, v), key=f"{prefix}_{_k}",
+            )
+        elif _k == "mtf_cost_mode":
+            _copts = list(getattr(strategy_registry, "MTF_COST_MODE_CHOICES", {}).keys()) or ["realism", "baseline", "severe"]
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _copts, index=_copts.index(_cur) if _cur in _copts else 0,
+                format_func=lambda v: getattr(strategy_registry, "MTF_COST_MODE_CHOICES", {}).get(v, v), key=f"{prefix}_{_k}",
+            )
+        elif _k == "mtf_autotrade_universe":
+            _uopts = list(getattr(strategy_registry, "MTF_AUTOTRADE_UNIVERSE_CHOICES", {}).keys()) or ["eth_solo", "top4_highbeta", "top5_majors", "all_12"]
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _uopts, index=_uopts.index(_cur) if _cur in _uopts else 0,
+                format_func=lambda v: getattr(strategy_registry, "MTF_AUTOTRADE_UNIVERSE_CHOICES", {}).get(v, v), key=f"{prefix}_{_k}",
+            )
         elif _k == "trade_window_utc":
             _wopts = list(strategy_registry.TRADE_WINDOW_CHOICES.keys())
             _out[_k] = _col.selectbox(
@@ -2767,8 +2800,13 @@ if active_section == "⚡ Signals":
                     _sid_r = str(sig.get("strategy_id") or r.get("strategy_id"))
                     _is_ema_sig = _sid_r == "ema50_200"
                     _is_trail_sig = bool(sig.get("trail_ema200")) or _sid_r == "ema_cross_trend"
+                    _is_mtf_sig = bool(sig.get("mtf_split_exit")) or _sid_r == "mtf_ema50_1d_4h_1h"
                     m1.metric("Entry (100% Limit)", fmt_px(sig["entry"]))
-                    if _is_trail_sig:
+                    if _is_mtf_sig:
+                        m2.metric("50% Scale-Out", "2x 4H 50 EMA", "-> Move SL to BE")
+                        m3.metric("50% Runner", "1D 50 EMA Close", "Macro Trend Trail")
+                        m4.metric("4H Swing SL", fmt_px(sig["stop_loss"]), f"-{sig['roe_sl']}% ROE")
+                    elif _is_trail_sig:
                         m2.metric("Exit", "Trailing SL", "200 EMA ±10 ticks")
                         m3.metric("Fixed TP", "None", "runner rides the trend")
                         m4.metric("Initial SL (200 EMA)", fmt_px(sig["stop_loss"]), f"-{sig['roe_sl']}% ROE")
@@ -4432,14 +4470,19 @@ elif active_section == "📈 Chart & Levels":
         )
 
         _ch_strat_opts = {
-            "box_fixed_rr": "Box Fixed 1:3 R:R (Main AutoTrade)",
+            "mtf_ema50_1d_4h_1h": "MTF 50 EMA (1D/4H/1H)",
+            "box_fixed_rr": "Box Fixed 1:3 R:R",
             "box_theory": "Box Theory Sweep (+ Shifted Flip)",
             "ema50_200": "15m 50/200 EMA Pullback",
             "ema9_vwap_15m": "15m 21 EMA + VWAP (Manual)",
         }
         _ch_strat_key = f"chart_strategy_{selected_pair}"
         if st.session_state.get(_ch_strat_key) not in _ch_strat_opts:
-            st.session_state[_ch_strat_key] = "box_fixed_rr" if selected_autotrade_mode == "box_fixed_rr" else "box_theory"
+            st.session_state[_ch_strat_key] = (
+                "mtf_ema50_1d_4h_1h"
+                if selected_autotrade_mode == "mtf_ema50_1d_4h_1h"
+                else ("box_fixed_rr" if selected_autotrade_mode == "box_fixed_rr" else "box_theory")
+            )
 
         pair_col, cs_col, tf_col, overlay_col, slider_col, live_col, reload_col = st.columns([1.15, 1.6, 0.78, 1.25, 0.85, 0.85, 0.82], vertical_alignment="center")
         with pair_col:
@@ -5229,18 +5272,66 @@ elif active_section == "🧪 Backtest":
             format_func=lambda v: "Full margin (no risk sizing)" if v <= 0 else f"{v * float(bt_sl_threshold_pct):.2f}% of wallet ({v:.0%} of loss limit)", key="bt_session_risk",
         )
 
+    _sc1, _sc2 = st.columns([1.6, 1.2])
+    _bt_scope_opts = [
+        "Single Coin (Independent Test)",
+        "Top-4 High-Beta (ETH, SOL, DOGE, XRP)",
+        "Top-5 High-Volume Majors (BTC, ETH, SOL, XRP, DOGE)",
+        "All 12 High-Vol Movers",
+    ]
+    _def_scope_idx = 0 if bt_strat_mode == "mtf_ema50_1d_4h_1h" else 3
+    bt_coin_scope = _sc1.selectbox(
+        "Coin Universe / Test Scope",
+        _bt_scope_opts,
+        index=_def_scope_idx,
+        key="bt_coin_scope",
+        help="Run on a single coin (e.g. ETH Solo), Top-4 High-Beta, Top-5 Majors, or all 12 High-Vol Movers.",
+    )
+    _single_pool = list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE)
+    _eth_idx = _single_pool.index("B-ETH_USDT") if "B-ETH_USDT" in _single_pool else 0
+    _bt_same_dir_cap = None
+    if bt_coin_scope == "Single Coin (Independent Test)":
+        bt_single_coin = _sc2.selectbox(
+            "Single Coin to Backtest",
+            _single_pool,
+            index=_eth_idx,
+            format_func=lambda p: f"{clean_sym(p)}/USDT ({p})",
+            key="bt_single_coin_pair",
+        )
+        _bt_pairs = [bt_single_coin]
+        _bt_scope_lbl = f"{clean_sym(bt_single_coin)} Solo"
+    else:
+        _sd_choice = _sc2.selectbox(
+            "Max Same-Direction Slots (Correlated Cap)",
+            [None, 2, 1],
+            index=0,
+            format_func=lambda v: "No Cap" if v is None else f"Max {v} Same-Direction",
+            key="bt_max_same_dir_slots",
+        )
+        _bt_same_dir_cap = _sd_choice
+        if bt_coin_scope.startswith("Top-5"):
+            _bt_pairs = list(getattr(coindcx_engine, "MTF_TOP5_MAJORS", ["B-BTC_USDT", "B-ETH_USDT", "B-SOL_USDT", "B-XRP_USDT", "B-DOGE_USDT"]))
+            _bt_scope_lbl = "Top-5 High-Vol Majors"
+        elif bt_coin_scope.startswith("Top-4"):
+            _bt_pairs = list(getattr(coindcx_engine, "MTF_TOP4_HIGHBETA", ["B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT"]))
+            _bt_scope_lbl = "Top-4 High-Beta"
+        else:
+            _bt_pairs = list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE)
+            _bt_scope_lbl = "All 12 High-Vol Movers"
+
     st.caption(
         f"**Selected Mode:** `{_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)}` • "
+        f"**Universe:** `{_bt_scope_lbl}` ({len(_bt_pairs)} pair{'s' if len(_bt_pairs) != 1 else ''}) • "
         f"**Funds:** `₹{bt_wallet_inr:,.2f}` | **Margin/Trade:** `₹{bt_capital:,.0f}` @ `{bt_lev}x` | "
         f"**SL Threshold Lock:** `{bt_sl_threshold_pct:.1f}%/day` (`₹{bt_wallet_inr * bt_sl_threshold_pct / 100.0:,.0f}`) | "
-        f"**Slots:** `{bt_max_slots}` (Max 2 EMA Slots). *Backtest results use historical CoinDCX data and are hypothetical.*"
+        f"**Slots:** `{bt_max_slots}`. *Backtest results use historical CoinDCX data and are hypothetical.*"
     )
 
-    if st.button("Run Main-Parity Portfolio Backtest (All 12 High-Vol Movers)", icon=":material/emoji_events:", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
+    if st.button(f"Run Main-Parity Portfolio Backtest ({_bt_scope_lbl})", icon=":material/emoji_events:", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
         days_p = int(bt_dur_label.split()[0])
-        with st.spinner(f"Simulating {_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)} across 12 High-Vol pairs ({bt_dur_label} @ {bt_lev}x, {selected_box_risk_pct:.1f}% risk)..."):
+        with st.spinner(f"Simulating {_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)} across {_bt_scope_lbl} ({bt_dur_label} @ {bt_lev}x)..."):
             port_res = coindcx_engine.run_portfolio_single_slot_backtest(
-                pairs=list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE),
+                pairs=_bt_pairs,
                 duration_days=days_p,
                 margin_inr=float(bt_capital),
                 leverage=bt_lev,
@@ -5255,6 +5346,7 @@ elif active_section == "🧪 Backtest":
                 session_risk_frac=float(bt_session_risk) if bt_session_on else 0.0,
                 one_trade_per_day=False,
                 box_fixed_risk_pct=float(selected_box_risk_pct),
+                max_same_dir_slots=_bt_same_dir_cap,
             )
             st.session_state["bt_portfolio_1slot"] = port_res
 
