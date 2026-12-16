@@ -608,7 +608,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
         return results
 
 
-MANUAL_SIGNAL_STRATEGIES: tuple[str, ...] = ("box_theory", "ema50_200", "ema9_vwap_15m")
+MANUAL_SIGNAL_STRATEGIES: tuple[str, ...] = ("box_theory",)
 _LAST_MANUAL_SCAN_CACHE = {"ts": 0.0, "results": []}
 
 
@@ -622,18 +622,18 @@ def scan_manual_trade_signals(
     bypass_cache: bool = False,
 ) -> list:
     """
-    Scans all watchlist pairs for confirmed Manual Trade Signals across:
-      1. Box Theory Sweep (including Manual Shifted-Box Polarity Flip when box is broken)
-      2. 15m 50/200 EMA Pullback (both Bull & Bear)
-      3. 15m 21 EMA + Weekly/Daily VWAP Breakout & Pullback (strictly Manual Only)
+    Scans watchlist pairs for confirmed Manual Trade Signals strictly under exact `v23` Box Theory Sweep
+    (Daily 50/200 EMA bias + Broken-Level Guard + Setup 0 Breakout/Breakdown-Retest Continuation +
+    Shifted-Box Polarity Flip + Single-Slot Entry & 50% TP1 SL Lock).
 
-    NEVER auto-executes trades. Tags every signal as either `🤖 AB-3 AutoTrade + Manual` or
-    `✋ Manual Only (No AutoTrade)`. When `send_emails=True` and `email_alerts_enabled` is ON,
-    sends deduplicated 1-click-execute emails (with Execute & Chart deep-links) for manual-only
-    signals (plus any Box Flip / 21 EMA + VWAP / regime-paused setup not already emailed by AutoTrade).
+    NEVER auto-executes trades. When called from the 24/7 background daemon thread while
+    `manual_trade_enabled` is OFF, skips scanning and email alerts cleanly.
     """
     auto_cfg = eng.get_autotrade_config()
     auto_mode = strat_registry.resolve_autotrade_mode(auto_cfg.get("autotrade_strategy_mode"))
+    is_daemon_thread = threading.current_thread().name.startswith("CryptoTradeAssistantDaemon")
+    if is_daemon_thread and not bool(auto_cfg.get("manual_trade_enabled", False)):
+        return []
     if margin_inr is None or margin_inr <= 0:
         margin_inr = float(auto_cfg.get("single_trade_margin_inr", 100000.0))
     if leverage is None or leverage <= 0:
@@ -649,7 +649,6 @@ def scan_manual_trade_signals(
         pairs = list(pairs)
 
     sids = tuple(strategy_ids) if strategy_ids else MANUAL_SIGNAL_STRATEGIES
-    is_daemon_thread = threading.current_thread().name.startswith("CryptoTradeAssistantDaemon")
 
     if not bypass_cache and not do_send and not is_daemon_thread and _LAST_MANUAL_SCAN_CACHE.get("results"):
         if (time.time() - float(_LAST_MANUAL_SCAN_CACHE.get("ts", 0.0))) < 45.0:
@@ -687,15 +686,18 @@ def scan_manual_trade_signals(
                 continue
 
             is_flip = bool(sig.get("is_box_flip", False))
+            is_brk_cont = str(sig.get("signal_kind") or "") == "BREAKOUT_CONTINUATION"
             is_manual_strat = bool(sig.get("manual_only", False)) or bool(getattr(s, "manual_only", False)) or is_flip
             at_elig = (not is_manual_strat) and _autotrade_signal_eligible(sid, sig.get("signal"), auto_mode, pair)
-            exec_tag = "🤖 AB-3 AutoTrade + Manual" if at_elig else "✋ Manual Only (No AutoTrade)"
-            if is_flip:
-                exec_tag = "🔄 Manual Shifted-Box Flip (No AutoTrade)"
+            exec_tag = "🤖 AutoTrade + Manual" if at_elig else "✋ Manual Only — v23 Box Sweep (No AutoTrade)"
+            if is_brk_cont:
+                exec_tag = "🔄 v23 Breakout-Retest Continuation (Manual Only)"
+            elif is_flip:
+                exec_tag = "🔄 v23 Shifted-Box Polarity Flip (Manual Only)"
             elif sid == "ema9_vwap_15m":
-                exec_tag = "✋ 15m 21 EMA + VWAP Manual Only (No AutoTrade)"
+                exec_tag = "✋ Manual Only (No AutoTrade)"
             elif not at_elig:
-                exec_tag = f"✋ Manual Only — Paused by AB-3 ({cur_reg_lbl})"
+                exec_tag = "✋ v23 Box Sweep — Manual Only (No AutoTrade)"
 
             emailed = False
             email_msg = ""

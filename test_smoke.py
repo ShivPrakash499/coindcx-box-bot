@@ -2206,19 +2206,15 @@ def test_19_ab3_regime_guards_and_manual_9ema_vwap_execution():
             assert "Manual Signal" in subj and "MANUAL SIGNAL ONLY" in html_b
             assert "tab=execute&strategy=ema9_vwap_15m" in html_b and "tab=chart&strategy=ema9_vwap_15m" in html_b
 
-    # 5. UI markers in app.py (Signals manual feed, Chart 9 EMA + VWAP + Quick-Execute, Execute plan)
+    # 5. UI markers in app.py (clean v37 AutoTrade + v23 Manual Box Sweep UI — legacy strategies removed from UI)
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
         app_src = f_app.read()
     assert "ema9_21_cross" not in app_src, "Stale ema9_21_cross found in app.py"
+    assert "ema9_vwap_15m" not in app_src, "Legacy ema9_vwap_15m UI controls must be removed from app.py"
     for marker in (
         "Manual Trade Signals",
         "Manual Quick-Execute from Chart",
-        "EMA21_CALC",
-        "VWAP_CALC",
-        "VWAP_U05",
-        "21/VWAP Bull Cross",
-        "ema9_vwap_15m",
-        "15m 21 EMA + VWAP",
+        "Enable Manual Trade (v23 Box Sweep)",
         "get_cached_manual_signals_scan",
         "_render_live_chart_fragment",
         "chart_auto_refresh_",
@@ -3811,6 +3807,150 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     print("  -> PASS: MTF 50 EMA v2 (Causality, Dynamic Lev 5x/3x/2x, Realism Costs/Funding, Pessimistic SL-First, Zero-Liq, Restart Persistence) verified!")
 
 
+def test_31_v37_only_autotrade_and_v23_manual_toggle():
+    print("[31/31] Verifying All-Weather v37 AutoTrade, Sidebar Manual Toggle (OFF default), Exact v23 Manual Box Sweep & Clean UI...")
+    import tempfile
+    import threading
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as st_mod
+    import signal_monitor as sm
+
+    # 1. Persistent `manual_trade_enabled` default OFF + durable sheet key + v37 clean UI migration
+    assert "manual_trade_enabled" in eng._DURABLE_AUTOTRADE_KEYS
+    assert "v37_clean_ui_migrated" in eng._DURABLE_AUTOTRADE_KEYS
+    assert sm.MANUAL_SIGNAL_STRATEGIES == ("box_theory",), sm.MANUAL_SIGNAL_STRATEGIES
+    assert list(st_mod.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES.keys()) == ["eth_solo", "top4_highbeta"]
+    assert [k for k, _ in st_mod.UI_BACKTEST_MODE_CHOICES] == ["mtf_ema50_1d_4h_1h", "box_theory"]
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=False), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(eng, "_persist_autotrade_state_bg", return_value=None):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            cfg0 = eng.get_autotrade_config()
+            assert cfg0["manual_trade_enabled"] is False, cfg0
+
+            # Seed pre-existing enabled=True + legacy mode + open lock -> migration locks v37 & manual=False without touching enabled/locks
+            eng.save_autotrade_config({
+                "enabled": True,
+                "autotrade_strategy_mode": "box_fixed_rr",
+                "strategy_tuning": {"mtf_autotrade_universe": "all_12"},
+                "active_trade_locks": {"B-ETH_USDT": {"pair": "B-ETH_USDT", "direction": "SHORT", "opened_ts": 1000.0}},
+            })
+            ran1, cfg1 = eng.migrate_v37_clean_ui_if_needed()
+            assert ran1 is True
+            assert cfg1["autotrade_strategy_mode"] == "mtf_ema50_1d_4h_1h"
+            assert cfg1["manual_trade_enabled"] is False
+            assert cfg1["enabled"] is True
+            assert cfg1["strategy_tuning"]["mtf_autotrade_universe"] == "eth_solo"
+            assert "B-ETH_USDT" in cfg1["active_trade_locks"]
+            ran2, _ = eng.migrate_v37_clean_ui_if_needed()
+            assert ran2 is False  # idempotent!
+
+            # Toggling manual_trade_enabled ON persists cleanly
+            cfg_on = eng.save_autotrade_config({"manual_trade_enabled": True})
+            assert cfg_on["manual_trade_enabled"] is True
+
+            # Daemon thread skips manual scanning completely when manual_trade_enabled is False
+            eng.save_autotrade_config({"manual_trade_enabled": False})
+            daemon_res = []
+            def _run_as_daemon():
+                daemon_res.append(sm.scan_manual_trade_signals(pairs=["B-ETH_USDT"], send_emails=False, bypass_cache=True))
+            th = threading.Thread(target=_run_as_daemon, name=f"CryptoTradeAssistantDaemon_v{eng._REQUIRED_DAEMON_VERSION}")
+            th.start()
+            th.join()
+            assert daemon_res == [[]], daemon_res
+
+            # Live_Trades Sheet logger maps `mtf_ema50_1d_4h_1h` -> "MTF 50 EMA Trend (1D/4H/1H)" (not Box Theory Sweep!)
+            logged_rows = []
+            with patch("sheets_logger.log_trade_to_google_sheet", side_effect=lambda rec, **kw: logged_rows.append(dict(rec)) or True):
+                eng.register_app_trade_lock(
+                    pair="B-ETH_USDT", direction="SHORT", entry=1600.0, stop_loss=1660.0,
+                    tp1=1480.0, tp2=1200.0, entry2_sweep=0.0, margin_inr=3000.0, leverage=5,
+                    qty1=0.1, mode="AutoTrade Live Execution", is_live_exchange=True,
+                    strategy_id="mtf_ema50_1d_4h_1h",
+                )
+                time.sleep(0.15)
+            assert logged_rows, "Expected register_app_trade_lock to log live MTF trade to Google Sheet"
+            assert "MTF 50 EMA Trend (1D/4H/1H)" in logged_rows[0]["strategy_name"], logged_rows[0]
+            assert "Box Theory Sweep" not in logged_rows[0]["strategy_name"], logged_rows[0]
+
+    # 2. Exact v23 Box Theory Sweep Setup 0 (Breakout-Retest Continuation) + Single-Slot + Manual-Only Guard
+    s_box = st_mod.BoxTheorySweep()
+    brk_box = {
+        "RH": 1.580, "RL": 1.471, "MID": 1.5255, "SH": 1.594, "SL": 1.448,
+        "EMA50": 1.6937, "EMA200": 1.7106, "daily_close": 1.550, "ATR": 0.1012,
+        "bias": "BEARISH", "trend_bias": "BEARISH",
+    }
+    brk_recs = [
+        {"open": 1.574, "high": 1.589, "low": 1.563, "close": 1.584, "EMA9": 1.556, "EMA50": 1.555, "timestamp": 1795600000000 + 0 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.584, "high": 1.626, "low": 1.581, "close": 1.613, "EMA9": 1.567, "EMA50": 1.557, "timestamp": 1795600000000 + 1 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.612, "high": 1.621, "low": 1.600, "close": 1.615, "EMA9": 1.577, "EMA50": 1.560, "timestamp": 1795600000000 + 2 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.615, "high": 1.617, "low": 1.603, "close": 1.604, "EMA9": 1.582, "EMA50": 1.561, "timestamp": 1795600000000 + 3 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.604, "high": 1.618, "low": 1.603, "close": 1.608, "EMA9": 1.587, "EMA50": 1.563, "timestamp": 1795600000000 + 4 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.607, "high": 1.614, "low": 1.597, "close": 1.610, "EMA9": 1.592, "EMA50": 1.565, "timestamp": 1795600000000 + 5 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.610, "high": 1.616, "low": 1.602, "close": 1.605, "EMA9": 1.595, "EMA50": 1.567, "timestamp": 1795600000000 + 6 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.605, "high": 1.607, "low": 1.591, "close": 1.594, "EMA9": 1.594, "EMA50": 1.568, "timestamp": 1795600000000 + 7 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.593, "high": 1.601, "low": 1.591, "close": 1.597, "EMA9": 1.595, "EMA50": 1.569, "timestamp": 1795600000000 + 8 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.597, "high": 1.599, "low": 1.584, "close": 1.589, "EMA9": 1.594, "EMA50": 1.570, "timestamp": 1795600000000 + 9 * 900000, "date_str": "2026-11-09"},
+        {"open": 1.589, "high": 1.604, "low": 1.589, "close": 1.597, "EMA9": 1.595, "EMA50": 1.574, "timestamp": 1795600000000 + 10 * 900000, "date_str": "2026-11-09"},
+    ]
+    df_brk_v23 = pd.DataFrame(brk_recs)
+    with patch.object(st_mod, "_closed_15m", return_value=df_brk_v23):
+        # AutoTrade safety (`allow_box_flip=False`): stays NEUTRAL
+        sig_at_safe = s_box.evaluate_signal("B-RENDER_USDT", brk_box, 10000.0, 5, 90.0, allow_box_flip=False)
+        assert sig_at_safe["signal"] == "NEUTRAL", sig_at_safe
+        # Manual v23 mode (`allow_box_flip=True`): emits Setup 0 BREAKOUT_CONTINUATION with Single-Slot (entry2_sweep=0.0) & manual_only=True
+        sig_v23_man = s_box.evaluate_signal("B-RENDER_USDT", brk_box, 10000.0, 5, 90.0, allow_box_flip=True)
+        assert sig_v23_man["signal"] == "LONG" and sig_v23_man["signal_kind"] == "BREAKOUT_CONTINUATION", sig_v23_man
+        assert sig_v23_man["manual_only"] is True and sig_v23_man["is_box_flip"] is True
+        assert float(sig_v23_man["entry2_sweep"]) == 0.0, sig_v23_man
+
+    # AutoTrade strictly rejects `box_theory` under v37 mode AND hard-blocks `manual_only=True`
+    assert sm._autotrade_signal_eligible("box_theory", "LONG", "mtf_ema50_1d_4h_1h", "B-ETH_USDT") is False
+    ok_blk_v23, msg_blk_v23, _ = eng.execute_autotrade_two_entry_signal(
+        pair="B-RENDER_USDT", sig=sig_v23_man, single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
+    )
+    assert (not ok_blk_v23) and ("Manual-Only" in msg_blk_v23), (ok_blk_v23, msg_blk_v23)
+
+    # v23 Manual Backtest mode (`box_v23_manual_mode=True`) fires Setup 0 cleanly with Single-Slot entry2_sweep=0.0
+    brk_ctx = {"boxes": {"2026-11-09": brk_box}, "ema50_15m": [x["EMA50"] for x in brk_recs], "ema9_15m": [x["EMA9"] for x in brk_recs]}
+    with st_mod.strategy_tuning_override({"box_v23_manual_mode": True}):
+        bt_v23 = s_box.backtest_entry(10, brk_recs[10], brk_ctx, brk_recs)
+        assert bt_v23 is not None and bt_v23["direction"] == "LONG" and float(bt_v23["entry2_sweep"]) == 0.0, bt_v23
+
+    # 3. Decluttered UI audit in app.py: v37 AutoTrade + v23 Manual toggle present; all legacy UI strategies removed!
+    with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
+        app_src = f_app.read()
+    for must_have in (
+        "Enable Manual Trade (v23 Box Sweep)",
+        "UI_MTF_AUTOTRADE_UNIVERSE_CHOICES",
+        "UI_BACKTEST_MODE_CHOICES",
+        "Manual Trade is Currently OFF",
+        "v37 MTF 50 EMA Watchlist Matrix",
+        "v23 Box Theory Sweep",
+        "migrate_v37_clean_ui_if_needed",
+    ):
+        assert must_have in app_src, f"Missing expected v37/v23 UI marker in app.py: {must_have}"
+    for must_not_have in (
+        "15m 21 EMA + VWAP",
+        "All 3 Strategies",
+        "Box Fixed 1:3 R:R",
+        "Daily Session",
+        "Strategy Filters (opt-in)",
+        "EMA21_CALC",
+        "VWAP_CALC",
+        "Scanner Strategies (Signals Tab)",
+        "Combo: Box + Bear",
+    ):
+        assert must_not_have not in app_src, f"Legacy strategy UI clutter '{must_not_have}' still present in app.py!"
+
+    print("  -> PASS: All-Weather v37 AutoTrade, Sidebar Manual Toggle (OFF default), Exact v23 Manual Box Sweep & Clean UI verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -3850,6 +3990,7 @@ if __name__ == "__main__":
     test_28_main_box_fixed_rr_strategy1_live_and_backtest()
     test_29_recommended_autotrade_v3_migration()
     test_30_mtf_ema50_1d_4h_1h_strategy()
+    test_31_v37_only_autotrade_and_v23_manual_toggle()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

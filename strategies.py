@@ -185,6 +185,7 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "box_disable_daily_ema50_touch": False,  # True: drop Daily 50 EMA touch entries (often mid-box)
     "box_sweep_candle_sl": False,            # True: SL just beyond the sweep candles' extreme instead of beyond SH/SL
     "box_min_tp1_r": 0.0,                    # >0: skip Box setups whose TP1 distance < X x SL distance
+    "box_v23_manual_mode": False,            # True: exact v23 Manual Box Sweep rules (Setup 0 + 15m wick confirm, Single-Slot)
     "btc_1h_trend_gate": False,              # True: block trades against BTC 1H close/EMA50/EMA200 trend
     "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
@@ -203,6 +204,24 @@ MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
     "top5_majors": "Top-5 High-Vol Majors (BTC, ETH, SOL, XRP, DOGE)",
     "all_12": "All 12 High-Vol Watchlist Coins",
 }
+UI_AUTOTRADE_MODE = "mtf_ema50_1d_4h_1h"
+UI_MANUAL_STRATEGY_ID = "box_theory"
+UI_MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
+    "eth_solo": "ETH Solo (B-ETH_USDT — Recommended)",
+    "top4_highbeta": "Top-4 High-Beta (ETH, SOL, DOGE, XRP)",
+}
+UI_MTF_TUNING_KEYS: tuple[str, ...] = (
+    "mtf_risk_pct",
+    "mtf_sl_atr_buf",
+    "mtf_adx_min",
+    "mtf_exit_mode",
+    "mtf_scale_out_profit_only",
+    "mtf_cost_mode",
+)
+UI_BACKTEST_MODE_CHOICES: list[tuple[str, str]] = [
+    ("mtf_ema50_1d_4h_1h", "v37 MTF 50 EMA Trend (1D/4H/1H — AutoTrade All-Weather)"),
+    ("box_theory", "v23 Box Theory Sweep (Manual Only • Single-Slot)"),
+]
 MTF_EXIT_MODE_CHOICES: dict = {
     "split_4h_1d_be": "Split 4H+1D + BE Lock (50% on 2x4H Cross + 50% on 1D Cross)",
     "pure_1d": "Pure 1D 50 EMA Trail (100% Runner to 1D Cross)",
@@ -658,11 +677,17 @@ def _check_box_breakout_state(
         Execute, and Signals tabs ONLY (never AutoTraded).
     """
     cur = recs_15m[idx]
+    prev = recs_15m[idx - 1] if idx >= 1 else cur
     prior = recs_15m[max(0, idx - lookback):idx]
 
+    c_open = float(cur.get("open", cur["close"]))
     c_high = float(cur["high"])
     c_low = float(cur["low"])
     c_close = float(cur["close"])
+    p_open = float(prev.get("open", prev["close"]))
+    p_high = float(prev["high"])
+    p_low = float(prev["low"])
+    p_close = float(prev["close"])
     ema9_15m = float(cur.get("EMA9", c_close) or c_close)
 
     max_prior_high = max((float(x["high"]) for x in prior), default=c_high)
@@ -752,6 +777,68 @@ def _check_box_breakout_state(
                 "old_SL": sl,
             }
 
+    # Exact v23 Setup 0: Box Breakout & Retest Continuation (Manual Only — NEVER AutoTraded)
+    c_range = c_high - c_low
+    lower_wick = min(c_open, c_close) - c_low
+    upper_wick = c_high - max(c_open, c_close)
+    has_bull_confirm_v23 = (c_close > c_open and c_close > p_close) or (
+        c_close > c_open and c_range > 0 and (lower_wick / c_range) >= 0.30
+    )
+    has_bear_confirm_v23 = (c_close < c_open and c_close < p_close) or (
+        c_close < c_open and c_range > 0 and (upper_wick / c_range) >= 0.30
+    )
+    prior6 = recs_15m[max(0, idx - 6):idx]
+    max_prior6_high = max((float(x["high"]) for x in prior6), default=c_high)
+    min_prior6_low = min((float(x["low"]) for x in prior6), default=c_low)
+    closes_below_sh_6 = sum(1 for x in prior6 if sh > 0 and float(x["close"]) < sh)
+    closes_above_sl_6 = sum(1 for x in prior6 if sl > 0 and float(x["close"]) > sl)
+
+    retest_low = min(c_low, p_low)
+    pullback_tested_rh_sh = (
+        rh > 0
+        and sh > 0
+        and retest_low >= rh * 0.998
+        and retest_low <= sh * 1.002
+        and c_close >= sh
+        and p_close >= rh * 0.998
+    )
+    pullback_step = (p_close <= p_open) or (p_low <= sh * 1.002) or (c_low <= sh * 1.002)
+    bull_breakout_retest = bool(
+        upper_box_broken
+        and max_prior6_high >= sh * 1.008
+        and closes_below_sh_6 <= 1
+        and c_close >= ema50_15m
+        and c_close >= ema9_15m * 0.9985
+        and c_close <= sh * 1.006
+        and c_close <= max_prior6_high * 0.992
+        and pullback_tested_rh_sh
+        and pullback_step
+        and has_bull_confirm_v23
+    )
+
+    retest_high = max(c_high, p_high)
+    pullback_tested_rl_sl = (
+        rl > 0
+        and sl > 0
+        and retest_high <= rl * 1.002
+        and retest_high >= sl * 0.998
+        and c_close <= sl
+        and p_close <= rl * 1.002
+    )
+    pullback_step_s = (p_close >= p_open) or (p_high >= sl * 0.998) or (c_high >= sl * 0.998)
+    bear_breakdown_retest = bool(
+        lower_box_broken
+        and min_prior6_low <= sl * 0.992
+        and closes_above_sl_6 <= 1
+        and c_close <= ema50_15m
+        and c_close <= ema9_15m * 1.0015
+        and c_close >= sl * 0.994
+        and c_close >= min_prior6_low * 1.008
+        and pullback_tested_rl_sl
+        and pullback_step_s
+        and has_bear_confirm_v23
+    )
+
     return {
         "upper_box_broken": upper_box_broken,
         "lower_box_broken": lower_box_broken,
@@ -760,12 +847,12 @@ def _check_box_breakout_state(
         "rh_accepted": rh_accepted,
         "rl_accepted": rl_accepted,
         "reconfig": reconfig,
-        "bull_breakout_retest": False,
-        "bear_breakdown_retest": False,
+        "bull_breakout_retest": bull_breakout_retest,
+        "bear_breakdown_retest": bear_breakdown_retest,
         "max_prior_high": max_prior_high,
         "min_prior_low": min_prior_low,
-        "retest_low": c_low,
-        "retest_high": c_high,
+        "retest_low": retest_low,
+        "retest_high": retest_high,
     }
 
 
@@ -952,13 +1039,82 @@ class BoxTheorySweep(Strategy):
         out["shifted_box"] = brk_state.get("reconfig")
 
         # ------------------------------------------------------------------
-        # 1. SHORT SETUPS (ARM_1 2-Candle Confirmation, only when Upper Box is NOT already broken):
-        #    A: Prior 15m candle swept RH or SH + Current 15m candle confirms RED & closes < prev close inside RH
+        # 0. EXACT v23 SETUP 0: BOX BREAKOUT & RETEST CONTINUATION (Manual Only, Single-Slot)
+        #    Enabled strictly when `allow_box_flip=True` (Manual Signals / Execute / Chart).
+        #    Always stamped `manual_only=True, is_box_flip=True, entry2_sweep=0.0` so AutoTrade never trades it.
+        # ------------------------------------------------------------------
+        if allow_box_flip and brk_state.get("bull_breakout_retest"):
+            entry = eng.round_asset_price(c15_close, rh)
+            scale_in_lvl = min(rh, float(brk_state["retest_low"]), entry * 0.992)
+            struct_tp1 = max(float(brk_state["max_prior_high"]), entry * 1.010)
+            box_exp_tp2 = rh + max(0.618 * (rh - rl), entry * 0.025)
+            struct_tp2 = daily_ema50 if (daily_ema50 > struct_tp1 * 1.008) else box_exp_tp2
+            plan = build_two_entry_runner_plan(
+                "LONG", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name="Breakout High"
+            )
+            if plan and plan["stop"] < entry < plan["tp1"]:
+                stop = eng.round_asset_price(plan["stop"], rh)
+                tp1 = eng.round_asset_price(plan["tp1"], rh)
+                tp2 = eng.round_asset_price(plan["tp2"], rh)
+                reason = (
+                    f"v23 Box Breakout & Retest Continuation | Broke above RH (${rh:,.4f}) / SH (${sh:,.4f}) to ${brk_state['max_prior_high']:,.4f}, "
+                    f"held RH-SH support flip & confirmed 15m bounce (100% Single-Slot @ ${entry:,.4f} | SL ${stop:,.4f} • Manual Only)"
+                )
+                out.update({
+                    "signal": "LONG", "signal_kind": "BREAKOUT_CONTINUATION",
+                    "is_box_flip": True, "manual_only": True,
+                    "trigger_zone": "Breakout Support Flip RH-SH", "trigger_reason": reason,
+                    "setup": f"BUY (v23 Long Continuation): Box RH-SH Breakout & Support Retest ({session['name']})",
+                    "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
+                    "candle_ts": int(c15["timestamp"]),
+                })
+                out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+                return self._stamp(out)
+
+        if allow_box_flip and brk_state.get("bear_breakdown_retest"):
+            entry = eng.round_asset_price(c15_close, rl)
+            scale_in_lvl = max(rl, float(brk_state["retest_high"]), entry * 1.008)
+            struct_tp1 = min(float(brk_state["min_prior_low"]), entry * 0.990)
+            box_exp_tp2 = rl - max(0.618 * (rh - rl), entry * 0.025)
+            struct_tp2 = daily_ema50 if (0 < daily_ema50 < struct_tp1 * 0.992) else box_exp_tp2
+            plan = build_two_entry_runner_plan(
+                "SHORT", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name="Breakdown Low"
+            )
+            if plan and plan["stop"] > entry > plan["tp1"]:
+                stop = eng.round_asset_price(plan["stop"], rl)
+                tp1 = eng.round_asset_price(plan["tp1"], rl)
+                tp2 = eng.round_asset_price(plan["tp2"], rl)
+                reason = (
+                    f"v23 Box Breakdown & Retest Continuation | Broke below RL (${rl:,.4f}) / SL (${sl:,.4f}) to ${brk_state['min_prior_low']:,.4f}, "
+                    f"rejected SL-RL resistance flip on 15m (100% Single-Slot @ ${entry:,.4f} | SL ${stop:,.4f} • Manual Only)"
+                )
+                out.update({
+                    "signal": "SHORT", "signal_kind": "BREAKOUT_CONTINUATION",
+                    "is_box_flip": True, "manual_only": True,
+                    "trigger_zone": "Breakdown Resistance Flip SL-RL", "trigger_reason": reason,
+                    "setup": f"SELL (v23 Short Continuation): Box RL-SL Breakdown & Resistance Retest ({session['name']})",
+                    "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
+                    "candle_ts": int(c15["timestamp"]),
+                })
+                out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+                return self._stamp(out)
+
+        # ------------------------------------------------------------------
+        # 1. SHORT SETUPS (only when Upper Box is NOT already broken):
+        #    A: Outer Box RH or SH Liquidity Sweep + 15m Rejection (exact v23 wick confirm when Manual mode)
         #    B: Daily 50 EMA Touch + 15m Bearish Rejection (in BEARISH, no 65% box filter)
         # ------------------------------------------------------------------
-        has_bear_confirm_15m = (c15_close < c15_open) and (c15_close < prev_c15_close)
-        swept_rh_15m = (not upper_box_broken) and (prev_c15_high >= rh) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
-        swept_sh_15m = (not upper_box_broken) and (prev_c15_high >= sh) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
+        upper_wick_15m = c15_high - max(c15_open, c15_close)
+        if allow_box_flip:
+            has_bear_confirm_15m = (c15_close < c15_open and c15_close < prev_c15_close) or (
+                c15_close < c15_open and c15_range > 0 and (upper_wick_15m / c15_range) >= 0.30
+            )
+            swept_rh_15m = (not upper_box_broken) and (prev_c15_high >= rh or c15_high >= rh) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
+            swept_sh_15m = (not upper_box_broken) and (prev_c15_high >= sh or c15_high >= sh) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
+        else:
+            has_bear_confirm_15m = (c15_close < c15_open) and (c15_close < prev_c15_close)
+            swept_rh_15m = (not upper_box_broken) and (prev_c15_high >= rh) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
+            swept_sh_15m = (not upper_box_broken) and (prev_c15_high >= sh) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
 
         rejected_rh_15m = (trend_bias in ("BEARISH", "NEUTRAL")) and swept_rh_15m and has_bear_confirm_15m
         rejected_sh_15m = (trend_bias in ("BEARISH", "NEUTRAL")) and swept_sh_15m and has_bear_confirm_15m
@@ -1036,13 +1192,21 @@ class BoxTheorySweep(Strategy):
                         return self._stamp(out)
 
         # ------------------------------------------------------------------
-        # 2. LONG SETUPS (ARM_1 2-Candle Confirmation):
-        #    C: Prior 15m candle swept RL or SL + Current 15m candle confirms GREEN & closes > prev close inside RL
+        # 2. LONG SETUPS (only when Lower Box is NOT already broken):
+        #    C: Outer Box RL or SL Liquidity Sweep + 15m Rejection (exact v23 wick confirm when Manual mode)
         #    D: Daily 50 EMA Touch + 15m Bullish Rejection (in BULLISH, no 65% box filter)
         # ------------------------------------------------------------------
-        has_bull_confirm_15m = (c15_close > c15_open) and (c15_close > prev_c15_close)
-        swept_rl_15m = (not lower_box_broken) and (prev_c15_low <= rl) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
-        swept_sl_15m = (not lower_box_broken) and (prev_c15_low <= sl) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
+        lower_wick_15m = min(c15_open, c15_close) - c15_low
+        if allow_box_flip:
+            has_bull_confirm_15m = (c15_close > c15_open and c15_close > prev_c15_close) or (
+                c15_close > c15_open and c15_range > 0 and (lower_wick_15m / c15_range) >= 0.30
+            )
+            swept_rl_15m = (not lower_box_broken) and (prev_c15_low <= rl or c15_low <= rl) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
+            swept_sl_15m = (not lower_box_broken) and (prev_c15_low <= sl or c15_low <= sl) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
+        else:
+            has_bull_confirm_15m = (c15_close > c15_open) and (c15_close > prev_c15_close)
+            swept_rl_15m = (not lower_box_broken) and (prev_c15_low <= rl) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
+            swept_sl_15m = (not lower_box_broken) and (prev_c15_low <= sl) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
 
         rejected_rl_15m = (trend_bias in ("BULLISH", "NEUTRAL")) and swept_rl_15m and has_bull_confirm_15m
         rejected_sl_15m = (trend_bias in ("BULLISH", "NEUTRAL")) and swept_sl_15m and has_bull_confirm_15m
@@ -1191,7 +1355,7 @@ class BoxTheorySweep(Strategy):
     def plan_setups(self, pair, levels, live_price, margin_inr, leverage, usd_inr):
         if not levels:
             return {"BUY": None, "SELL": None, "note": "Box levels unavailable."}
-        sig = self.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr)
+        sig = self.evaluate_signal(pair, levels, margin_inr, leverage, usd_inr, allow_box_flip=True)
         brk = (sig or {}).get("box_breakout_state") or get_live_shifted_box_state(pair, levels)
         reconfig = (brk or {}).get("reconfig")
         trend_bias = levels.get("trend_bias") or classify_daily_ema_bias(
@@ -1373,12 +1537,57 @@ class BoxTheorySweep(Strategy):
         brk_bt = _check_box_breakout_state(records, idx, rh, rl, sh, sl, ema50_15m)
         upper_box_broken = brk_bt["upper_box_broken"]
         lower_box_broken = brk_bt["lower_box_broken"]
+        _v23_manual = bool(tuning.get("box_v23_manual_mode", False))
 
-        # 1. SHORT SETUPS (ARM_1 2-Candle Confirmation, only when Upper Box is NOT already broken):
-        #    A: Prior 15m candle swept RH or SH + Current 15m candle confirms RED & closes < prev close inside RH
-        has_bear_confirm = (c_close < c_open) and (c_close < p_close)
-        swept_rh_seq = (not upper_box_broken) and (p_high >= rh) and (c_close < rh) and (max(p_high, c_high) <= sh * 1.005)
-        swept_sh_seq = (not upper_box_broken) and (p_high >= sh) and (c_close < sh) and (c_close <= rh * 1.001) and (max(p_high, c_high) <= sh * 1.012)
+        # 0. EXACT v23 Setup 0 (Breakout/Breakdown-Retest Continuation — Single-Slot, opt-in for v23 Manual Backtest)
+        if _v23_manual and brk_bt.get("bull_breakout_retest"):
+            scale_in_lvl = min(rh, float(brk_bt["retest_low"]), c_close * 0.992)
+            struct_tp1 = max(float(brk_bt["max_prior_high"]), c_close * 1.010)
+            box_exp_tp2 = rh + max(0.618 * (rh - rl), c_close * 0.025)
+            struct_tp2 = daily_ema50 if (daily_ema50 > struct_tp1 * 1.008) else box_exp_tp2
+            plan = build_two_entry_runner_plan(
+                "LONG", c_close, scale_in_lvl, struct_tp1, struct_tp2,
+                leverage=DEFAULT_LEVERAGE, tp1_ref_name="Breakout High",
+            )
+            if plan and plan["stop"] < c_close < plan["tp1"]:
+                return {
+                    "direction": "LONG", "entry": c_close, "entry2_sweep": 0.0,
+                    "stop": plan["stop"], "tp1": plan["tp1"], "tp2": plan["tp2"],
+                    "tp1_label": plan["tp1_label"], "tp2_label": plan["tp2_label"],
+                    "reason": "v23 Box Breakout & Retest Continuation (RH-SH Flip)",
+                    "strategy_tag": "v23 Box Sweep (Manual)",
+                }
+        if _v23_manual and brk_bt.get("bear_breakdown_retest"):
+            scale_in_lvl = max(rl, float(brk_bt["retest_high"]), c_close * 1.008)
+            struct_tp1 = min(float(brk_bt["min_prior_low"]), c_close * 0.990)
+            box_exp_tp2 = rl - max(0.618 * (rh - rl), c_close * 0.025)
+            struct_tp2 = daily_ema50 if (0 < daily_ema50 < struct_tp1 * 0.992) else box_exp_tp2
+            plan = build_two_entry_runner_plan(
+                "SHORT", c_close, scale_in_lvl, struct_tp1, struct_tp2,
+                leverage=DEFAULT_LEVERAGE, tp1_ref_name="Breakdown Low",
+            )
+            if plan and plan["stop"] > c_close > plan["tp1"]:
+                return {
+                    "direction": "SHORT", "entry": c_close, "entry2_sweep": 0.0,
+                    "stop": plan["stop"], "tp1": plan["tp1"], "tp2": plan["tp2"],
+                    "tp1_label": plan["tp1_label"], "tp2_label": plan["tp2_label"],
+                    "reason": "v23 Box Breakdown & Retest Continuation (SL-RL Flip)",
+                    "strategy_tag": "v23 Box Sweep (Manual)",
+                }
+
+        # 1. SHORT SETUPS (only when Upper Box is NOT already broken):
+        #    A: Outer Box RH or SH Liquidity Sweep + 15m Rejection
+        upper_wick_bt = c_high - max(c_open, c_close)
+        if _v23_manual:
+            has_bear_confirm = (c_close < c_open and c_close < p_close) or (
+                c_close < c_open and candle_range > 0 and (upper_wick_bt / candle_range) >= 0.30
+            )
+            swept_rh_seq = (not upper_box_broken) and (p_high >= rh or c_high >= rh) and (c_close < rh) and (max(p_high, c_high) <= sh * 1.005)
+            swept_sh_seq = (not upper_box_broken) and (p_high >= sh or c_high >= sh) and (c_close < sh) and (c_close <= rh * 1.001) and (max(p_high, c_high) <= sh * 1.012)
+        else:
+            has_bear_confirm = (c_close < c_open) and (c_close < p_close)
+            swept_rh_seq = (not upper_box_broken) and (p_high >= rh) and (c_close < rh) and (max(p_high, c_high) <= sh * 1.005)
+            swept_sh_seq = (not upper_box_broken) and (p_high >= sh) and (c_close < sh) and (c_close <= rh * 1.001) and (max(p_high, c_high) <= sh * 1.012)
 
         swept_rh_rej = (bias in ("BEARISH", "NEUTRAL")) and swept_rh_seq and has_bear_confirm
         swept_sh_rej = (bias in ("BEARISH", "NEUTRAL")) and swept_sh_seq and has_bear_confirm
@@ -1426,11 +1635,19 @@ class BoxTheorySweep(Strategy):
                         "strategy_tag": "Strategy 1 (Box)",
                     }
 
-        # 2. LONG SETUPS (ARM_1 2-Candle Confirmation):
-        #    C: Prior 15m candle swept RL or SL + Current 15m candle confirms GREEN & closes > prev close inside RL
-        has_bull_confirm = (c_close > c_open) and (c_close > p_close)
-        swept_rl_seq = (not lower_box_broken) and (p_low <= rl) and (c_close > rl) and (min(p_low, c_low) >= sl * 0.995)
-        swept_sl_seq = (not lower_box_broken) and (p_low <= sl) and (c_close > sl) and (c_close >= rl * 0.999) and (min(p_low, c_low) >= sl * 0.988)
+        # 2. LONG SETUPS (only when Lower Box is NOT already broken):
+        #    C: Outer Box RL or SL Liquidity Sweep + 15m Rejection
+        lower_wick_bt = min(c_open, c_close) - c_low
+        if _v23_manual:
+            has_bull_confirm = (c_close > c_open and c_close > p_close) or (
+                c_close > c_open and candle_range > 0 and (lower_wick_bt / candle_range) >= 0.30
+            )
+            swept_rl_seq = (not lower_box_broken) and (p_low <= rl or c_low <= rl) and (c_close > rl) and (min(p_low, c_low) >= sl * 0.995)
+            swept_sl_seq = (not lower_box_broken) and (p_low <= sl or c_low <= sl) and (c_close > sl) and (c_close >= rl * 0.999) and (min(p_low, c_low) >= sl * 0.988)
+        else:
+            has_bull_confirm = (c_close > c_open) and (c_close > p_close)
+            swept_rl_seq = (not lower_box_broken) and (p_low <= rl) and (c_close > rl) and (min(p_low, c_low) >= sl * 0.995)
+            swept_sl_seq = (not lower_box_broken) and (p_low <= sl) and (c_close > sl) and (c_close >= rl * 0.999) and (min(p_low, c_low) >= sl * 0.988)
 
         swept_rl_rej = (bias in ("BULLISH", "NEUTRAL")) and swept_rl_seq and has_bull_confirm
         swept_sl_rej = (bias in ("BULLISH", "NEUTRAL")) and swept_sl_seq and has_bull_confirm

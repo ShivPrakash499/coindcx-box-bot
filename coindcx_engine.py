@@ -4846,8 +4846,10 @@ _AUTOTRADE_CFG_MEM_CACHE = _PERSIST.setdefault("autotrade_cfg_cache", {"mtime": 
 # Keys that must survive a Streamlit Cloud restart (persisted per deployment to the Google Sheet)
 _DURABLE_AUTOTRADE_KEYS = (
     "enabled",
+    "manual_trade_enabled",
     "recommended_autotrade_v3_migrated",
     "mtf_ema50_v2_eth_solo_migrated",
+    "v37_clean_ui_migrated",
     "strategy_tuning",
     "one_trade_per_day",
     "daily_session_enabled",
@@ -5145,11 +5147,36 @@ def migrate_mtf_ema50_v2_if_needed() -> tuple[bool, dict]:
     })
     updates = {
         "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+        "manual_trade_enabled": bool(cfg.get("manual_trade_enabled", False)),
         "leverage": DEFAULT_LEVERAGE,
         "daily_session_enabled": False,
         "one_trade_per_day": False,
         "strategy_tuning": cur_tuning,
         "mtf_ema50_v2_eth_solo_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
+def migrate_v37_clean_ui_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent migration for `staging` and `main` enforcing the clean dual-mode layout:
+      - AutoTrade strictly locked to All-Weather `v37` (`mtf_ema50_1d_4h_1h`), coin scope in (`eth_solo`, `top4_highbeta`)
+      - Manual Trade (`v23` Box Theory Sweep ONLY) defaults OFF (`manual_trade_enabled=False`)
+      - Strictly preserves `enabled` / `paper_autotrade_enabled`, custom margin, and all open live/paper locks.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v37_clean_ui_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    if str(cur_tuning.get("mtf_autotrade_universe", "eth_solo")).strip().lower() not in ("eth_solo", "top4_highbeta"):
+        cur_tuning["mtf_autotrade_universe"] = "eth_solo"
+    updates = {
+        "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+        "manual_trade_enabled": False,
+        "strategy_tuning": cur_tuning,
+        "v37_clean_ui_migrated": True,
     }
     return True, save_autotrade_config(updates, sync_sheet=True)
 
@@ -5388,6 +5415,7 @@ def get_autotrade_config() -> dict:
     _eff_alloc = get_effective_allocation_fraction()
     default_cfg = {
         "enabled": False,
+        "manual_trade_enabled": False,
         "paper_autotrade_enabled": True if _is_stg else False,
         "email_alerts_enabled": False if (_is_stg or _is_exp) else True,
         "paper_only": (_is_stg or _is_exp),
@@ -6005,12 +6033,13 @@ def register_app_trade_lock(
 
     if should_log_sheet:
         _strat_map = {
-            "box_theory": "Strategy 1: Box Theory Sweep",
+            "mtf_ema50_1d_4h_1h": "MTF 50 EMA Trend (1D/4H/1H)",
+            "box_theory": "Box Theory Sweep (v23 Manual)",
             "atr_reversal": "Strategy 2: 1-Candle 25% ATR Reversal",
             "ema9_retest": "Strategy 3: 9 EMA Touch & Confirm",
             "ema50_200": "Strategy 4: 15m 50/200 EMA Pullback",
         }
-        _base_strat = _strat_map.get(str(strategy_id or "box_theory"), "Box Theory Sweep")
+        _base_strat = _strat_map.get(str(strategy_id or "mtf_ema50_1d_4h_1h"), "MTF 50 EMA Trend (1D/4H/1H)")
         _tag_suffix = "Staging Paper AutoTrade" if not is_live_exchange else "App Live Order"
         _sheet_strat_name = f"{_base_strat} ({_tag_suffix})"
         _sheet_status = "PAPER_AUTOTRADE_OPEN" if not is_live_exchange else "LOGGED_PENDING"
@@ -10342,6 +10371,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "migrate_main_box_fixed_rr_if_needed": migrate_main_box_fixed_rr_if_needed,
             "migrate_recommended_autotrade_v3_if_needed": migrate_recommended_autotrade_v3_if_needed,
             "migrate_mtf_ema50_v2_if_needed": migrate_mtf_ema50_v2_if_needed,
+            "migrate_v37_clean_ui_if_needed": migrate_v37_clean_ui_if_needed,
             "run_mtf_ema50_single_coin_backtest": run_mtf_ema50_single_coin_backtest,
             "run_mtf_ema50_portfolio_backtest": run_mtf_ema50_portfolio_backtest,
             "compute_fixed_rr_risk_margin_inr": compute_fixed_rr_risk_margin_inr,
