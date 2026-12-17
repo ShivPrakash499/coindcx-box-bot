@@ -5547,6 +5547,17 @@ def clear_autotrade_active_lock(pair: str = None, sync_sheet: bool = False) -> d
     return save_autotrade_config({"active_trade_lock": None, "active_trade_locks": {}}, sync_sheet=bool(sync_sheet))
 
 
+_CANCEL_SENTINEL_OIDS = {
+    "",
+    "CONFIRMED",
+    "DAEMON_50PCT_REDUCE_AT_TP1",
+    "MTF_SPLIT_4H_1D",
+    "FIXED_RR_FULL_TP2",
+    "STRATEGY3_FULL_RUNNER_SL_RATCHET",
+    "FULL_RUNNER_SL_RATCHET_AT_TP1",
+}
+
+
 def cancel_coindcx_open_entry_orders(
     pair: str,
     order_id: str = None,
@@ -5554,21 +5565,41 @@ def cancel_coindcx_open_entry_orders(
     cancel_all_for_pair: bool = False,
 ) -> int:
     """
-    Cancels any unfilled resting limit orders (and optionally all open orders when `cancel_all_for_pair=True`)
-    for `pair` once TP1 is reached, Entry 1 expires, or the trade closes.
-    If `side` ('buy' or 'sell') is provided, only cancels limit orders on that side.
+    Cancels CoinDCX resting order(s) for `pair` WITHOUT accidentally sweeping unrelated manual orders:
+      - If `order_id` is explicitly provided (not None) and `cancel_all_for_pair=False`:
+          * Empty string or daemon sentinel (e.g. unused `entry2_order_id == ""`) -> safe NO-OP (returns 0).
+          * Real CoinDCX order ID -> cancels ONLY that exact `order_id` (NEVER sweeps other open limit orders!).
+      - Only sweeps open limit orders on `pair` when `cancel_all_for_pair=True` (e.g. position exit)
+        or `order_id is None` (explicit AutoTrade sweep).
     """
     cancelled = 0
     side_filter = str(side).lower().strip() if side else None
     try:
-        if order_id and order_id not in ("CONFIRMED", "DAEMON_50PCT_REDUCE_AT_TP1"):
+        if order_id is not None and not cancel_all_for_pair:
+            oid_clean = str(order_id).strip()
+            if oid_clean in _CANCEL_SENTINEL_OIDS:
+                return 0
             res, _ = _send_coindcx_signed_request(
                 "POST",
                 "https://api.coindcx.com/exchange/v1/derivatives/futures/orders/cancel",
-                {"id": str(order_id), "timestamp": int(round(time.time() * 1000))},
+                {"id": oid_clean, "timestamp": int(round(time.time() * 1000))},
             )
             if res is not None and res.status_code == 200:
                 cancelled += 1
+                _bump_open_orders_version()
+            return cancelled
+
+        if order_id is not None:
+            oid_clean = str(order_id).strip()
+            if oid_clean and oid_clean not in _CANCEL_SENTINEL_OIDS:
+                res, _ = _send_coindcx_signed_request(
+                    "POST",
+                    "https://api.coindcx.com/exchange/v1/derivatives/futures/orders/cancel",
+                    {"id": oid_clean, "timestamp": int(round(time.time() * 1000))},
+                )
+                if res is not None and res.status_code == 200:
+                    cancelled += 1
+
         open_orders = fetch_coindcx_open_orders() or []
         for o in open_orders:
             o_id = o.get("id")
@@ -5699,6 +5730,8 @@ def sync_full_2entry_runner_to_position(
     usd_inr: float = None,
     strategy_id: str = "box_theory",
     set_sl: bool = True,
+    is_manual: bool = False,
+    register_lock: bool = True,
 ) -> tuple[bool, str, dict]:
     """
     Synchronizes all components of the Smart Hybrid setup onto an active CoinDCX position:
@@ -5887,29 +5920,33 @@ def sync_full_2entry_runner_to_position(
         else:
             status_parts.append(f"Entry 2 Notice: {msg_e2}")
 
-    # 4. Register/Update App Trade Lock so the 24/7 daemon monitors TP1 -> Cancel Entry 2 -> Ratchet SL -> TP2
-    lock_info = register_app_trade_lock(
-        pair=pair,
-        direction="LONG" if is_long else "SHORT",
-        entry=e1_val,
-        stop_loss=sl_val,
-        tp1=tp1_val,
-        tp2=tp2_val,
-        entry2_sweep=e2_val,
-        margin_inr=float(total_margin_inr or (tranche_m_inr * 2.0 if has_second_entry else tranche_m_inr)),
-        leverage=pos_lev,
-        qty1=pos_qty,
-        qty2=qty2,
-        mode="App/API Live Execution (TP1/TP2/SL Synced)",
-        is_live_exchange=True,
-        entry2_order_id=e2_order_id,
-        tp1_order_id=tp1_order_id or "DAEMON_50PCT_REDUCE_AT_TP1",
-        strategy_id=strat_id,
-        entry1_pending=False,
-        entry2_filled=already_full_2entry_sized,
-        initial_sl_set=bool(not set_sl or tpsl_ok or matched_pos.get("stop_loss") is not None),
-    )
-    details["lock"] = lock_info
+    # 4. Register/Update App Trade Lock ONLY for AutoTrade-managed trades (never hijack manual orders!)
+    if register_lock and not is_manual:
+        lock_info = register_app_trade_lock(
+            pair=pair,
+            direction="LONG" if is_long else "SHORT",
+            entry=e1_val,
+            stop_loss=sl_val,
+            tp1=tp1_val,
+            tp2=tp2_val,
+            entry2_sweep=e2_val,
+            margin_inr=float(total_margin_inr or (tranche_m_inr * 2.0 if has_second_entry else tranche_m_inr)),
+            leverage=pos_lev,
+            qty1=pos_qty,
+            qty2=qty2,
+            mode="App/API Live Execution (TP1/TP2/SL Synced)",
+            is_live_exchange=True,
+            entry2_order_id=e2_order_id,
+            tp1_order_id=tp1_order_id or "DAEMON_50PCT_REDUCE_AT_TP1",
+            strategy_id=strat_id,
+            entry1_pending=False,
+            entry2_filled=already_full_2entry_sized,
+            initial_sl_set=bool(not set_sl or tpsl_ok or matched_pos.get("stop_loss") is not None),
+            is_manual=False,
+        )
+        details["lock"] = lock_info
+    else:
+        details["lock"] = None
     _invalidate_active_positions_cache()
     return True, " | ".join(status_parts), details
 
@@ -5935,18 +5972,21 @@ def register_app_trade_lock(
     entry1_pending: bool = False,
     entry2_filled: bool = False,
     initial_sl_set: bool | None = None,
+    is_manual: bool = False,
 ) -> dict:
     """
     Registers an active 1-Crypto-at-a-Time lock strictly for trades executed via our App/API.
-    Manual trades placed directly on CoinDCX outside our App/API do NOT trigger this lock.
+    Manual trades (`is_manual=True` or placed outside AutoTrade) are NEVER auto-cancelled or modified by the daemon.
     """
     now_str = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
     _init_sl_flag = (not bool(entry1_pending)) if initial_sl_set is None else bool(initial_sl_set)
+    _is_manual_flag = bool(is_manual) or ("manual" in str(mode or "").lower())
     now_ts_reg = time.time()
     lock_info = {
         "pair": pair,
         "direction": str(direction).upper(),
         "strategy_id": str(strategy_id or "box_theory"),
+        "is_manual": _is_manual_flag,
         "entry": float(entry or 0.0),
         "entry1_order_id": str(entry1_order_id or ""),
         "entry1_pending": bool(entry1_pending),
@@ -6289,12 +6329,16 @@ def _find_matching_app_trade_record(pos: dict) -> dict | None:
     locks_map = _get_active_locks_map(cfg)
     lock = locks_map.get(pair)
     if isinstance(lock, dict) and lock.get("pair") == pair:
+        if bool(lock.get("is_manual", False)) or ("manual" in str(lock.get("mode") or "").lower()):
+            return None
         l_dir = str(lock.get("direction", "LONG")).upper()
         if (l_dir in ("LONG", "BUY")) == is_long:
             return lock
 
     for h in (cfg.get("history") or [])[:15]:
         if not isinstance(h, dict) or h.get("pair") != pair:
+            continue
+        if bool(h.get("is_manual", False)) or ("manual" in str(h.get("mode") or "").lower()):
             continue
         if h.get("closed") or not bool(h.get("is_live_exchange", False)):
             continue
@@ -6384,7 +6428,7 @@ def _auto_protect_live_position_tp1_sl(pos: dict) -> None:
         wicked_tp1, prev_h, prev_l = _check_recent_15m_tp1_touch_and_prev_hl(pair, is_long, eff_tp1_px, opened_ts=opened_ts)
         if hit_tp1 or wicked_tp1:
             entry_side = "buy" if is_long else "sell"
-            cancel_coindcx_open_entry_orders(pair, side=entry_side)
+            cancel_coindcx_open_entry_orders(pair, str(app_rec.get("entry2_order_id", "") or ""), side=entry_side)
             base_sl = compute_tp1_profit_lock_sl(
                 pair=pair,
                 direction=direction,
@@ -6566,6 +6610,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                 tp1_already_hit = bool(lock.get("tp1_hit", False))
                 e1_pending = bool(lock.get("entry1_pending", False))
                 e1_oid = str(lock.get("entry1_order_id", "") or "")
+                is_manual_lock = bool(lock.get("is_manual", False)) or ("manual" in str(lock.get("mode") or "").lower())
                 is_fixed_rr_lock = (
                     str(lock.get("strategy_id", "")) == "box_fixed_rr"
                     or str(lock.get("tp1_order_id", "")) == "FIXED_RR_FULL_TP2"
@@ -6580,11 +6625,33 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                 if is_live_ex and live_positions is not None:
                     matched_live_pos = next((p for p in live_positions if p.get("pair") == l_pair), None)
 
+                # MANUAL-TRADE IMMUNITY: Daemon must NEVER cancel, expire, rewrite TP/SL, or auto-close a manual lock!
+                if is_manual_lock:
+                    if is_live_ex and live_positions is not None and matched_live_pos is None and l_ts > 0 and (time.time() - l_ts) >= 90:
+                        if cached_open_orders is None:
+                            cached_open_orders = fetch_coindcx_open_orders() or []
+                        _has_manual_open = any(o.get("pair") == l_pair for o in cached_open_orders)
+                        if not _has_manual_open:
+                            miss_cnt = int(lock.get("missing_count", 0)) + 1
+                            if miss_cnt >= 2:
+                                clear_autotrade_active_lock(l_pair)
+                                closed_notes.append(f"{l_pair} manual lock cleared (no live pos/orders)")
+                                continue
+                            lock["missing_count"] = miss_cnt
+                            save_autotrade_config({"active_trade_lock": lock})
+                        elif lock.get("missing_count", 0) > 0:
+                            lock["missing_count"] = 0
+                            save_autotrade_config({"active_trade_lock": lock})
+                    managed_locks[l_pair] = lock
+                    continue
+
                 # Never silently evict an open filled paper trade (or verified open live position) after 8h!
                 if l_ts > 0 and (time.time() - l_ts) > 8 * 3600:
                     if is_live_ex:
                         if live_positions is not None and matched_live_pos is None:
-                            cancel_coindcx_open_entry_orders(l_pair, cancel_all_for_pair=True)
+                            for _exp_oid in (e1_oid, str(lock.get("entry2_order_id", "") or ""), str(lock.get("tp1_order_id", "") or "")):
+                                if _exp_oid:
+                                    cancel_coindcx_open_entry_orders(l_pair, _exp_oid)
                             if _day_lock_after_trade and not e1_pending:
                                 _exp_px = float((fetch_live_ticker(l_pair) or {}).get("last_price", 0.0) or 0.0)
                                 _exp_win = (_exp_px >= l_entry) if (l_dir in ("LONG", "BUY") and _exp_px > 0 and l_entry > 0) else ((_exp_px <= l_entry) if (_exp_px > 0 and l_entry > 0) else False)
@@ -6716,7 +6783,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                         _broke_sl = (_pend_px <= l_sl) if (_is_long_p and _pend_px > 0 and l_sl > 0) else ((_pend_px >= l_sl) if (not _is_long_p and _pend_px > 0 and l_sl > 0) else False)
                         _expired_e1 = (l_ts > 0 and (time.time() - l_ts) >= ENTRY1_LIMIT_EXPIRY_SEC)
                         if _ran_to_tp1 or _broke_sl or _expired_e1:
-                            cancel_coindcx_open_entry_orders(l_pair)
+                            cancel_coindcx_open_entry_orders(l_pair, e1_oid or None)
                             clear_autotrade_active_lock(l_pair)
                             _why_c = "TP1 Reached Before Fill" if _ran_to_tp1 else ("SL Breached" if _broke_sl else "45m Limit Expired")
                             closed_notes.append(f"{l_pair} cancelled ({_why_c})")
@@ -6739,7 +6806,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             else:
                                 miss_cnt = int(lock.get("missing_count", 0)) + 1
                                 if miss_cnt >= 2:
-                                    cancel_coindcx_open_entry_orders(l_pair)
+                                    cancel_coindcx_open_entry_orders(l_pair, e1_oid or "")
                                     clear_autotrade_active_lock(l_pair)
                                     closed_notes.append(f"{l_pair} Entry 1 Limit cancelled on exchange")
                                     continue
@@ -10350,6 +10417,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "get_coindcx_live_usdt_inr_rate": get_coindcx_live_usdt_inr_rate,
             "_send_coindcx_signed_request": _send_coindcx_signed_request,
             "place_coindcx_futures_order": place_coindcx_futures_order,
+            "cancel_coindcx_open_entry_orders": cancel_coindcx_open_entry_orders,
             "compute_maker_limit_entry_price": compute_maker_limit_entry_price,
             "sync_full_2entry_runner_to_position": sync_full_2entry_runner_to_position,
             "execute_autotrade_two_entry_signal": execute_autotrade_two_entry_signal,

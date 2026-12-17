@@ -3951,6 +3951,102 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     print("  -> PASS: All-Weather v37 AutoTrade, Sidebar Manual Toggle (OFF default), Exact v23 Manual Box Sweep & Clean UI verified!")
 
 
+def test_32_manual_orders_never_cancelled_by_daemon():
+    print("[32/32] Verifying Manual Orders Are NEVER Cancelled by Daemon (No Blanket Sweep, No 90s/45m/8h Auto-Cancel)...")
+    import tempfile
+    import coindcx_engine as eng
+
+    # 1. cancel_coindcx_open_entry_orders precision: empty/sentinel order_id -> NO-OP; explicit order_id -> ONLY that order!
+    sent_cancels = []
+    class _OkResp:
+        status_code = 200
+    def _fake_signed(method, url, payload=None, **kw):
+        sent_cancels.append((url, dict(payload or {})))
+        return _OkResp(), None
+
+    fake_open_orders = [
+        {"id": "oid_manual_sol_1", "pair": "B-SOL_USDT", "side": "buy", "order_type": "limit_order", "stage": "entry"},
+        {"id": "oid_target_at_2", "pair": "B-SOL_USDT", "side": "buy", "order_type": "limit_order", "stage": "entry"},
+    ]
+    with patch.object(eng, "_send_coindcx_signed_request", side_effect=_fake_signed), \
+         patch.object(eng, "fetch_coindcx_open_orders", return_value=fake_open_orders):
+        # Empty entry2_order_id ("") must NEVER sweep manual open limit orders!
+        assert eng.cancel_coindcx_open_entry_orders("B-SOL_USDT", "") == 0
+        assert eng.cancel_coindcx_open_entry_orders("B-SOL_USDT", "DAEMON_50PCT_REDUCE_AT_TP1") == 0
+        assert eng.cancel_coindcx_open_entry_orders("B-SOL_USDT", "MTF_SPLIT_4H_1D") == 0
+        assert len(sent_cancels) == 0, f"Empty/sentinel order_id must NOT cancel any orders, got {sent_cancels}"
+
+        # Explicit real order_id cancels ONLY that single order, leaving oid_manual_sol_1 untouched!
+        c_one = eng.cancel_coindcx_open_entry_orders("B-SOL_USDT", "oid_target_at_2")
+        assert c_one == 1 and len(sent_cancels) == 1 and sent_cancels[0][1]["id"] == "oid_target_at_2", sent_cancels
+
+    # 2. Manual lock immunity in get_active_portfolio_trade_status (>90s, >45m, >8h with resting manual order)
+    #    AND _find_matching_app_trade_record / _auto_protect_live_position_tp1_sl returns None for manual trades!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=False), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(eng, "_persist_autotrade_state_bg", return_value=None), \
+             patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": True, "total_inr": 13500.0, "available_inr": 8500.0}), \
+             patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.register_app_trade_lock(
+                pair="B-SOL_USDT", direction="BUY", entry=56.93, stop_loss=51.48,
+                tp1=58.07, tp2=59.96, entry2_sweep=0.0, margin_inr=10000.0, leverage=5,
+                qty1=8.28, mode="Chart Manual Live Execution", is_live_exchange=True,
+                strategy_id="box_theory", is_manual=True,
+            )
+            # Age the manual lock to 10 hours old (past 90s, 45m, AND 8h thresholds!)
+            lk_man = dict(eng._get_active_locks_map()["B-SOL_USDT"])
+            assert lk_man["is_manual"] is True
+            lk_man["opened_ts"] = time.time() - 10 * 3600
+            eng.save_autotrade_config({"active_trade_locks": {"B-SOL_USDT": lk_man}})
+
+            # Daemon ticks with no filled position yet + resting manual limit order -> ZERO cancel calls!
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[fake_open_orders[0]]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 58.50}), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders") as mock_canc_man:
+                for _ in range(3):
+                    eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_canc_man.call_count == 0, f"Daemon must NEVER cancel a manual order! calls={mock_canc_man.call_args_list}"
+
+            # _find_matching_app_trade_record ignores manual locks & history -> _auto_protect_live_position_tp1_sl is a no-op
+            sol_pos = {
+                "id": "pos_sol_man", "pair": "B-SOL_USDT", "direction": "LONG", "quantity": 8.28,
+                "entry_price": 56.93, "mark_price": 58.50, "stop_loss": None, "take_profit": 59.96,
+            }
+            assert eng._find_matching_app_trade_record(sol_pos) is None
+            with patch.object(eng, "cancel_coindcx_open_entry_orders") as mock_c_ap, \
+                 patch.object(eng, "update_coindcx_position_tpsl") as mock_tpsl_ap:
+                eng._auto_protect_live_position_tp1_sl(sol_pos)
+                assert mock_c_ap.call_count == 0 and mock_tpsl_ap.call_count == 0
+
+            # sync_full_2entry_runner_to_position(is_manual=True, register_lock=False) syncs TP/SL without adding an AutoTrade lock
+            eng.clear_autotrade_active_lock()
+            with patch.object(eng, "fetch_coindcx_active_positions", return_value=[sol_pos]), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")), \
+                 patch.object(eng, "place_coindcx_futures_order", return_value=(True, "OK", {"order_id": "tp1_man_1"})):
+                ok_ms, _, det_ms = eng.sync_full_2entry_runner_to_position(
+                    pair="B-SOL_USDT", direction="LONG", entry1_px=56.93, entry2_px=0.0,
+                    tp1_px=58.07, tp2_px=59.96, sl_px=51.48, total_margin_inr=10000.0,
+                    leverage=5, usd_inr=106.0, strategy_id="box_theory",
+                    is_manual=True, register_lock=False,
+                )
+                assert ok_ms is True and det_ms.get("lock") is None
+                assert eng._get_active_locks_map() == {}, "Manual sync must NOT hijack AutoTrade active_trade_locks!"
+
+    # 3. Verify app.py Execute & Chart Quick-Execute pass is_manual=True, register_lock=False
+    with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
+        app_src = f_app.read()
+    assert app_src.count("register_lock=False") >= 3, "Execute & Chart Quick-Execute must pass register_lock=False for manual orders"
+    assert "NEVER register Manual Live CoinDCX orders into AutoTrade" in app_src
+
+    print("  -> PASS: Manual Orders Are 100% Protected From Daemon Cancellation, Expiry & Blanket Sweeps!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -3991,6 +4087,7 @@ if __name__ == "__main__":
     test_29_recommended_autotrade_v3_migration()
     test_30_mtf_ema50_1d_4h_1h_strategy()
     test_31_v37_only_autotrade_and_v23_manual_toggle()
+    test_32_manual_orders_never_cancelled_by_daemon()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

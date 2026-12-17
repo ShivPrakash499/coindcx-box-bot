@@ -3469,6 +3469,8 @@ elif active_section == "🎯 Execute":
                             leverage=trade_leverage,
                             usd_inr=trade_usd_inr,
                             strategy_id=_sig_sid,
+                            is_manual=True,
+                            register_lock=False,
                         )
                         get_cached_positions.clear()
                         get_cached_open_orders.clear()
@@ -3553,6 +3555,8 @@ elif active_section == "🎯 Execute":
                                     leverage=trade_leverage,
                                     usd_inr=trade_usd_inr,
                                     strategy_id=_sig_sid,
+                                    is_manual=True,
+                                    register_lock=False,
                                 )
                                 if s_ok:
                                     _synced_live_lock = True
@@ -3594,17 +3598,20 @@ elif active_section == "🎯 Execute":
                     already_reached = (cur_market_px <= limit_entry_px) if is_buy_dir else (cur_market_px >= limit_entry_px) if cur_market_px > 0 else True
                     order_status = "LIVE_FILLED" if is_live else ("PAPER_FILLED" if already_reached else "PAPER_PENDING")
 
-                    if not (is_live and _synced_live_lock):
+                    # NEVER register Manual Live CoinDCX orders into AutoTrade `active_trade_locks`
+                    # so the 24/7 daemon never cancels, expires, rewrites TP/SL, or blocks v37 AutoTrade slots!
+                    if not is_live:
                         coindcx_engine.register_app_trade_lock(
                             pair=selected_pair, direction=trade_dir, entry=limit_entry_px,
                             stop_loss=rec_sl, tp1=rec_tp1, tp2=rec_tp2,
                             entry2_sweep=rec_e2,
-                            margin_inr=trade_margin_inr, leverage=trade_leverage, qty1=_e1_qty if is_live else active_trade["crypto_qty"],
-                            mode="App/API Live Execution" if is_live else "App/API Paper Execution",
-                            is_live_exchange=is_live,
-                            entry2_order_id=_e2_order_id if is_live else "",
-                            tp1_order_id=_tp1_order_id if is_live else ("FULL_RUNNER_SL_RATCHET_AT_TP1" if _is_full_runner else "DAEMON_50PCT_REDUCE_AT_TP1"),
+                            margin_inr=trade_margin_inr, leverage=trade_leverage, qty1=active_trade["crypto_qty"],
+                            mode="Manual Paper Execution",
+                            is_live_exchange=False,
+                            entry2_order_id="",
+                            tp1_order_id="FULL_RUNNER_SL_RATCHET_AT_TP1" if _is_full_runner else "DAEMON_50PCT_REDUCE_AT_TP1",
                             strategy_id=_sig_sid,
+                            is_manual=True,
                         )
 
                     _sig_strat_obj = strategy_registry.get_strategy(_sig_sid)
@@ -3869,6 +3876,9 @@ elif active_section == "📊 Positions":
                     args=(pr, "📈 Chart & Levels", None),
                 ):
                     st.rerun(scope="app")
+                _pos_is_autotrade = bool(pair_lock) and not (
+                    bool(pair_lock.get("is_manual", False)) or ("manual" in str(pair_lock.get("mode") or "").lower())
+                )
                 if b2.button("Sync TP1+TP2+SL", icon=":material/shield:", key=f"lt_sync_all_{pid}", use_container_width=True):
                     with st.spinner(f"Syncing TP1, TP2 & SL on CoinDCX for {sym_p}..."):
                         s_ok, s_msg, _ = coindcx_engine.sync_full_2entry_runner_to_position(
@@ -3883,6 +3893,8 @@ elif active_section == "📊 Positions":
                             leverage=int(round(float(p.get("leverage") or leverage))),
                             usd_inr=float(usd_inr),
                             strategy_id=_pos_strat_id,
+                            is_manual=not _pos_is_autotrade,
+                            register_lock=_pos_is_autotrade,
                         )
                         get_cached_positions.clear()
                         get_cached_open_orders.clear()
@@ -3930,6 +3942,8 @@ elif active_section == "📊 Positions":
                             leverage=int(round(float(p.get("leverage") or leverage))),
                             usd_inr=float(usd_inr),
                             strategy_id=_pos_strat_id,
+                            is_manual=not _pos_is_autotrade,
+                            register_lock=_pos_is_autotrade,
                         )
                         get_cached_positions.clear()
                         get_cached_open_orders.clear()
@@ -4923,6 +4937,8 @@ elif active_section == "📈 Chart & Levels":
                                             leverage=int(_cq_lev),
                                             usd_inr=float(usd_inr),
                                             strategy_id=chart_strat_id,
+                                            is_manual=True,
+                                            register_lock=False,
                                         )
                                         if _s_ok_c:
                                             _cq_synced_lock = True
@@ -4934,7 +4950,7 @@ elif active_section == "📈 Chart & Levels":
 
                         if _cq_ok:
                             _cq_ts = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
-                            if not (_cq_is_live and _cq_synced_lock):
+                            if not _cq_is_live:
                                 coindcx_engine.register_app_trade_lock(
                                     pair=selected_pair,
                                     direction=_cq_dir,
@@ -4946,9 +4962,10 @@ elif active_section == "📈 Chart & Levels":
                                     margin_inr=float(_cq_margin),
                                     leverage=int(_cq_lev),
                                     qty1=_cq_qty,
-                                    mode="Chart Manual Live Execution" if _cq_is_live else "Chart Manual Paper Execution",
-                                    is_live_exchange=_cq_is_live,
+                                    mode="Chart Manual Paper Execution",
+                                    is_live_exchange=False,
                                     strategy_id=chart_strat_id,
+                                    is_manual=True,
                                 )
                             _cq_rec = {
                                 "timestamp": _cq_ts,
