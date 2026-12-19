@@ -124,6 +124,62 @@ def _closed_15m(pair: str, limit: int) -> pd.DataFrame:
     return closed.iloc[-limit:].reset_index(drop=True) if len(closed) > limit else closed
 
 
+def _resample_15m_to_30m(df_15m: pd.DataFrame) -> pd.DataFrame:
+    """Resamples strictly closed 15m candles into complete UTC 30-minute buckets (2 x 15m bars)."""
+    if df_15m is None or df_15m.empty:
+        return pd.DataFrame()
+    rows = []
+    buckets: dict[int, list[dict]] = {}
+    for rec in df_15m.to_dict("records"):
+        ts = int(rec.get("timestamp", 0) or 0)
+        b_ts = (ts // 1800000) * 1800000
+        buckets.setdefault(b_ts, []).append(rec)
+    for b_ts in sorted(buckets.keys()):
+        grp = sorted(buckets[b_ts], key=lambda x: int(x.get("timestamp", 0) or 0))
+        if len(grp) < 2:
+            continue  # Skip partial 30m bucket
+        rows.append({
+            "timestamp": b_ts,
+            "open": float(grp[0].get("open", grp[0]["close"])),
+            "high": max(float(g["high"]) for g in grp),
+            "low": min(float(g["low"]) for g in grp),
+            "close": float(grp[-1]["close"]),
+            "volume": sum(float(g.get("volume", 0.0) or 0.0) for g in grp),
+        })
+    return pd.DataFrame(rows)
+
+
+def _closed_30m(pair: str, limit: int = 24, fallback_df_15m: pd.DataFrame | None = None) -> pd.DataFrame:
+    """Fetches strictly closed 30m candles (with complete 2x15m UTC bucket resample fallback).
+    If `fallback_df_15m` ends >6h in the past (e.g. deterministic unit tests), resamples it directly
+    instead of mixing historical 15m bars with live exchange 30m bars."""
+    now_ms = int(time.time() * 1000)
+    if fallback_df_15m is not None and not fallback_df_15m.empty and "timestamp" in fallback_df_15m.columns:
+        try:
+            _last_ts = int(fallback_df_15m["timestamp"].iloc[-1])
+            if _last_ts > 0 and abs(now_ms - _last_ts) > 6 * 3600 * 1000:
+                res_hist = _resample_15m_to_30m(fallback_df_15m)
+                if not res_hist.empty:
+                    return res_hist.iloc[-limit:].reset_index(drop=True) if len(res_hist) > limit else res_hist
+        except Exception:
+            pass
+    try:
+        df = eng.fetch_coindcx_candles(pair=pair, interval="30m", limit=max(int(limit) + 3, 12), sync_live_price=False)
+        if df is not None and not df.empty:
+            closed = df[df["timestamp"] + 1800000 <= now_ms].reset_index(drop=True)
+            if closed.empty and len(df) >= 2:
+                closed = df.iloc[:-1].reset_index(drop=True)
+            if not closed.empty:
+                return closed.iloc[-limit:].reset_index(drop=True) if len(closed) > limit else closed
+    except Exception:
+        pass
+    if fallback_df_15m is not None and not fallback_df_15m.empty:
+        res = _resample_15m_to_30m(fallback_df_15m)
+        if not res.empty:
+            return res.iloc[-limit:].reset_index(drop=True) if len(res) > limit else res
+    return pd.DataFrame()
+
+
 def _closed_5m(pair: str, limit: int) -> pd.DataFrame:
     df = eng.fetch_coindcx_candles(pair=pair, interval="5m", limit=limit + 5, sync_live_price=False)
     if df.empty:
@@ -182,7 +238,7 @@ DAILY_WIN_ROE_LOCK_PCT = 9999.0     # Legacy daily win-lock removed per discipli
 # ----------------------------------------------------------------------------------------------
 STRATEGY_TUNING_DEFAULTS: dict = {
     "box_max_sweep_atr15": 0.0,             # >0: skip Box sweeps deeper than X x 15m ATR14 beyond the swept level
-    "box_disable_daily_ema50_touch": False,  # True: drop Daily 50 EMA touch entries (often mid-box)
+    "box_disable_daily_ema50_touch": True,   # Rule 1 (v39): Daily 50 EMA Pullback Reversal (2.2) permanently disabled for AutoTrade
     "box_sweep_candle_sl": False,            # True: SL just beyond the sweep candles' extreme instead of beyond SH/SL
     "box_min_tp1_r": 0.0,                    # >0: skip Box setups whose TP1 distance < X x SL distance
     "box_v23_manual_mode": False,            # True: exact v23 Manual Box Sweep rules (Setup 0 + 15m wick confirm, Single-Slot)
@@ -204,7 +260,7 @@ MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
     "top5_majors": "Top-5 High-Vol Majors (BTC, ETH, SOL, XRP, DOGE)",
     "all_12": "All 12 High-Vol Watchlist Coins",
 }
-UI_AUTOTRADE_MODE = "mtf_ema50_1d_4h_1h"
+UI_AUTOTRADE_MODE = "box_theory"
 UI_MANUAL_STRATEGY_ID = "box_theory"
 UI_MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
     "eth_solo": "ETH Solo (B-ETH_USDT — Recommended)",
@@ -219,8 +275,8 @@ UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_cost_mode",
 )
 UI_BACKTEST_MODE_CHOICES: list[tuple[str, str]] = [
-    ("mtf_ema50_1d_4h_1h", "v37 MTF 50 EMA Trend (1D/4H/1H — AutoTrade All-Weather)"),
-    ("box_theory", "v23 Box Theory Sweep (Manual Only • Single-Slot)"),
+    ("box_theory", "v39 Box Theory Sweep (30m Broken-Box + 30d Single TP — AutoTrade)"),
+    ("mtf_ema50_1d_4h_1h", "v37 MTF 50 EMA Trend (1D/4H/1H — Archived on backup/mtf-v38)"),
 ]
 MTF_EXIT_MODE_CHOICES: dict = {
     "split_4h_1d_be": "Split 4H+1D + BE Lock (50% on 2x4H Cross + 50% on 1D Cross)",
@@ -657,6 +713,30 @@ class Strategy:
 # ----------------------------------------------------------------------------------------------
 # Strategy 1: Box Theory + 50/200 EMA Trend, 15m Rejection & Broken-Box Invalidation Guard
 # ----------------------------------------------------------------------------------------------
+def _check_30m_box_breakout(recs_30m: list, sh: float, sl: float, lookback: int = 8) -> tuple[bool, bool, int, int]:
+    """
+    Rule 2 (v39 Box Sweep Broken-Box Rule):
+    ONLY two consecutive closed 30m candles closing above SH (upper broken) or below SL (lower broken)
+    qualifies a box as broken. Returns `(sh_broken_30m, sl_broken_30m, consec_above_sh, consec_below_sl)`.
+    """
+    window = list(recs_30m or [])[-max(2, int(lookback)):]
+
+    def _max_consec(seq, pred):
+        best = run = 0
+        for x in seq:
+            if pred(x):
+                run += 1
+                if run > best:
+                    best = run
+            else:
+                run = 0
+        return best
+
+    c_up = _max_consec(window, lambda x: sh > 0 and float(x["close"]) > sh)
+    c_dn = _max_consec(window, lambda x: sl > 0 and float(x["close"]) < sl)
+    return bool(sh > 0 and c_up >= 2), bool(sl > 0 and c_dn >= 2), int(c_up), int(c_dn)
+
+
 def _check_box_breakout_state(
     recs_15m: list,
     idx: int,
@@ -666,15 +746,16 @@ def _check_box_breakout_state(
     sl: float,
     ema50_15m: float,
     lookback: int = 16,
+    recs_30m: list | None = None,
+    levels: dict | None = None,
 ) -> dict:
     """
-    Inspects the prior `lookback` closed 15m candles (default 16 candles = 4 hours) before `idx`:
-      - AutoTrade (`upper_box_broken` / `lower_box_broken`) uses exact Daemon v33 criteria:
-        >= 3 closed 15m candles beyond outer SH/SL + >= 0.8% extension + 15m EMA9/EMA50 alignment.
-        Trading inside [RH, SH] (Sell Zone) or [SL, RL] (Buy Zone) is normal zone activity, NOT broken.
-      - Manual-Only Shifted Box (`reconfig`: `SHIFTED_UP` / `SHIFTED_DOWN`) keeps Polarity Zone Flip +
-        Measured Move levels (`sh_broken`/`rh_accepted`, `sl_broken`/`rl_accepted`) for Manual Chart,
-        Execute, and Signals tabs ONLY (never AutoTraded).
+    Inspects closed candles to detect broken-box state:
+      - When `recs_30m` is provided (live v39 Box Sweep AutoTrade & UI):
+        STRICTLY Rule 2 — box is broken ONLY when >= 2 consecutive closed 30m candles close
+        above `SH` (upper broken / SHIFTED_UP) or below `SL` (lower broken / SHIFTED_DOWN).
+        RH/RL acceptance, 0.8% extension, and EMA9/50 alignment are NOT used.
+      - When `recs_30m is None` (legacy 15m-only unit test callers): retains prior 15m fallback.
     """
     cur = recs_15m[idx]
     prev = recs_15m[idx - 1] if idx >= 1 else cur
@@ -728,29 +809,41 @@ def _check_box_breakout_state(
     above_rh_8 = sum(1 for x in recent8 if rh > 0 and float(x["close"]) > rh)
     below_rl_8 = sum(1 for x in recent8 if rl > 0 and float(x["close"]) < rl)
 
-    sh_broken = bool(sh > 0 and (consec_above_sh >= 2 or closes_above_sh >= 3))
-    sl_broken = bool(sl > 0 and (consec_below_sl >= 2 or closes_below_sl >= 3))
-    rh_accepted = bool(rh > 0 and (consec_above_rh >= 4 or above_rh_8 >= 6))
-    rl_accepted = bool(rl > 0 and (consec_below_rl >= 4 or below_rl_8 >= 6))
+    use_strict_30m = recs_30m is not None
+    consec_30m_up, consec_30m_dn = 0, 0
+    if use_strict_30m:
+        sh_broken, sl_broken, consec_30m_up, consec_30m_dn = _check_30m_box_breakout(recs_30m, sh, sl, lookback=8)
+        upper_box_broken = sh_broken
+        lower_box_broken = sl_broken
+        rh_accepted = False
+        rl_accepted = False
+        manual_upper_broken = sh_broken
+        manual_lower_broken = sl_broken
+    else:
+        sh_broken = bool(sh > 0 and (consec_above_sh >= 2 or closes_above_sh >= 3))
+        sl_broken = bool(sl > 0 and (consec_below_sl >= 2 or closes_below_sl >= 3))
+        rh_accepted = bool(rh > 0 and (consec_above_rh >= 4 or above_rh_8 >= 6))
+        rl_accepted = bool(rl > 0 and (consec_below_rl >= 4 or below_rl_8 >= 6))
+        manual_upper_broken = bool(sh_broken or rh_accepted)
+        manual_lower_broken = bool(sl_broken or rl_accepted)
 
-    manual_upper_broken = bool(sh_broken or rh_accepted)
-    manual_lower_broken = bool(sl_broken or rl_accepted)
-
-    # Hybrid Reconfigured Box Levels (Polarity Zone Flip + Measured Move — Manual Only)
+    # Hybrid Reconfigured Box Levels (Polarity Zone Flip + 30d Next Sweep/Rejection Single TP)
     reconfig = None
     if rh > 0 and rl > 0 and rh > rl:
         box_h = max(rh - rl, rh * 0.020)
         up_band = min(max((sh - rh) if sh > rh else rh * 0.012, rh * 0.008), rh * 0.020)
         dn_band = min(max((rl - sl) if rl > sl > 0 else rl * 0.012, rl * 0.008), rl * 0.020)
+        _next_sh_lvl = float((levels or {}).get("NEXT_SH_30D", 0.0) or 0.0)
+        _next_sl_lvl = float((levels or {}).get("NEXT_SL_30D", 0.0) or 0.0)
         if manual_upper_broken and not manual_lower_broken:
             new_rl = sh if sh_broken else rh
             new_sl = rh if sh_broken else max(rl, rh - up_band)
-            new_rh = new_rl + box_h
+            new_rh = _next_sh_lvl if (use_strict_30m and _next_sh_lvl > sh) else (new_rl + box_h)
             new_mid = (new_rl + new_rh) / 2.0
             new_sh = new_rh + up_band
             reconfig = {
                 "state": "SHIFTED_UP",
-                "trigger": "SH Broken" if sh_broken else f"RH Accepted ({max(consec_above_rh, above_rh_8)} bars > RH)",
+                "trigger": f"2x 30m Closes > SH ({consec_30m_up} bars)" if use_strict_30m else ("SH Broken" if sh_broken else f"RH Accepted ({max(consec_above_rh, above_rh_8)} bars > RH)"),
                 "RL": eng.round_asset_price(new_rl, rh),
                 "SL": eng.round_asset_price(new_sl, rh),
                 "MID": eng.round_asset_price(new_mid, rh),
@@ -758,16 +851,20 @@ def _check_box_breakout_state(
                 "SH": eng.round_asset_price(new_sh, rh),
                 "old_RH": rh,
                 "old_SH": sh,
+                "pre_shift_RH": rh,
+                "pre_shift_SL_stop": eng.round_asset_price(rh * 0.995, rh),
+                "single_tp_30d": eng.round_asset_price(_next_sh_lvl if _next_sh_lvl > sh else (sh + box_h), rh),
+                "strict_30m": use_strict_30m,
             }
         elif manual_lower_broken and not manual_upper_broken:
             new_rh = sl if sl_broken else rl
             new_sh = rl if sl_broken else min(rh, rl + dn_band)
-            new_rl = max(new_rh * 0.50, new_rh - box_h)
+            new_rl = _next_sl_lvl if (use_strict_30m and 0 < _next_sl_lvl < sl) else max(new_rh * 0.50, new_rh - box_h)
             new_mid = (new_rl + new_rh) / 2.0
             new_sl = max(new_rl * 0.50, new_rl - dn_band)
             reconfig = {
                 "state": "SHIFTED_DOWN",
-                "trigger": "SL Broken" if sl_broken else f"RL Accepted ({max(consec_below_rl, below_rl_8)} bars < RL)",
+                "trigger": f"2x 30m Closes < SL ({consec_30m_dn} bars)" if use_strict_30m else ("SL Broken" if sl_broken else f"RL Accepted ({max(consec_below_rl, below_rl_8)} bars < RL)"),
                 "RL": eng.round_asset_price(new_rl, rl),
                 "SL": eng.round_asset_price(new_sl, rl),
                 "MID": eng.round_asset_price(new_mid, rl),
@@ -775,6 +872,10 @@ def _check_box_breakout_state(
                 "SH": eng.round_asset_price(new_sh, rl),
                 "old_RL": rl,
                 "old_SL": sl,
+                "pre_shift_RL": rl,
+                "pre_shift_SL_stop": eng.round_asset_price(rl * 1.005, rl),
+                "single_tp_30d": eng.round_asset_price(_next_sl_lvl if (0 < _next_sl_lvl < sl) else max(sl * 0.50, sl - box_h), rl),
+                "strict_30m": use_strict_30m,
             }
 
     # Exact v23 Setup 0: Box Breakout & Retest Continuation (Manual Only — NEVER AutoTraded)
@@ -853,13 +954,16 @@ def _check_box_breakout_state(
         "min_prior_low": min_prior_low,
         "retest_low": retest_low,
         "retest_high": retest_high,
+        "consec_30m_above_sh": consec_30m_up,
+        "consec_30m_below_sl": consec_30m_dn,
+        "strict_30m": use_strict_30m,
     }
 
 
 def get_live_shifted_box_state(pair: str, levels: dict | None = None) -> dict:
     """
     Canonical live broken-box / shifted-box state for Chart & Levels, Execute, and Signals tabs.
-    Uses closed 15m candles (identical to `BoxTheorySweep.evaluate_signal`).
+    Uses strictly two consecutive closed 30m candles beyond SH / SL (Rule 2, v39).
     """
     lv = levels or eng.calculate_daily_box_levels(pair)
     if not lv:
@@ -868,12 +972,16 @@ def get_live_shifted_box_state(pair: str, levels: dict | None = None) -> dict:
         df_15m = _closed_15m(pair, 40)
         if df_15m is None or df_15m.empty or len(df_15m) < 3:
             return {"upper_box_broken": False, "lower_box_broken": False, "reconfig": None}
+        df_30m = _closed_30m(pair, 24, fallback_df_15m=df_15m)
         recs = df_15m.to_dict("records")
+        recs_30m = df_30m.to_dict("records") if (df_30m is not None and not df_30m.empty) else []
         ema50_15m = float(recs[-1].get("EMA50", lv.get("MID", 0.0)) or lv.get("MID", 0.0))
         return _check_box_breakout_state(
             recs, len(recs) - 1,
             float(lv["RH"]), float(lv["RL"]), float(lv["SH"]), float(lv["SL"]),
             ema50_15m,
+            recs_30m=recs_30m,
+            levels=lv,
         )
     except Exception:
         return {"upper_box_broken": False, "lower_box_broken": False, "reconfig": None}
@@ -1032,83 +1140,109 @@ class BoxTheorySweep(Strategy):
         )
         out["daily_trend_summary"] = bias_label
 
-        brk_state = _check_box_breakout_state(recs_15m, len(recs_15m) - 1, rh, rl, sh, sl, ema50_15m)
+        df_30m = _closed_30m(pair, 24, fallback_df_15m=df_15m)
+        recs_30m = df_30m.to_dict("records") if (df_30m is not None and not df_30m.empty) else []
+        brk_state = _check_box_breakout_state(
+            recs_15m, len(recs_15m) - 1, rh, rl, sh, sl, ema50_15m,
+            recs_30m=recs_30m,
+            levels=levels,
+        )
         upper_box_broken = brk_state["upper_box_broken"]
         lower_box_broken = brk_state["lower_box_broken"]
         out["box_breakout_state"] = brk_state
         out["shifted_box"] = brk_state.get("reconfig")
 
-        # ------------------------------------------------------------------
-        # 0. EXACT v23 SETUP 0: BOX BREAKOUT & RETEST CONTINUATION (Manual Only, Single-Slot)
-        #    Enabled strictly when `allow_box_flip=True` (Manual Signals / Execute / Chart).
-        #    Always stamped `manual_only=True, is_box_flip=True, entry2_sweep=0.0` so AutoTrade never trades it.
-        # ------------------------------------------------------------------
-        if allow_box_flip and brk_state.get("bull_breakout_retest"):
-            entry = eng.round_asset_price(c15_close, rh)
-            scale_in_lvl = min(rh, float(brk_state["retest_low"]), entry * 0.992)
-            struct_tp1 = max(float(brk_state["max_prior_high"]), entry * 1.010)
-            box_exp_tp2 = rh + max(0.618 * (rh - rl), entry * 0.025)
-            struct_tp2 = daily_ema50 if (daily_ema50 > struct_tp1 * 1.008) else box_exp_tp2
-            plan = build_two_entry_runner_plan(
-                "LONG", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name="Breakout High"
-            )
-            if plan and plan["stop"] < entry < plan["tp1"]:
-                stop = eng.round_asset_price(plan["stop"], rh)
-                tp1 = eng.round_asset_price(plan["tp1"], rh)
-                tp2 = eng.round_asset_price(plan["tp2"], rh)
-                reason = (
-                    f"v23 Box Breakout & Retest Continuation | Broke above RH (${rh:,.4f}) / SH (${sh:,.4f}) to ${brk_state['max_prior_high']:,.4f}, "
-                    f"held RH-SH support flip & confirmed 15m bounce (100% Single-Slot @ ${entry:,.4f} | SL ${stop:,.4f} • Manual Only)"
-                )
-                out.update({
-                    "signal": "LONG", "signal_kind": "BREAKOUT_CONTINUATION",
-                    "is_box_flip": True, "manual_only": True,
-                    "trigger_zone": "Breakout Support Flip RH-SH", "trigger_reason": reason,
-                    "setup": f"BUY (v23 Long Continuation): Box RH-SH Breakout & Support Retest ({session['name']})",
-                    "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                    "candle_ts": int(c15["timestamp"]),
-                })
-                out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-                return self._stamp(out)
-
-        if allow_box_flip and brk_state.get("bear_breakdown_retest"):
-            entry = eng.round_asset_price(c15_close, rl)
-            scale_in_lvl = max(rl, float(brk_state["retest_high"]), entry * 1.008)
-            struct_tp1 = min(float(brk_state["min_prior_low"]), entry * 0.990)
-            box_exp_tp2 = rl - max(0.618 * (rh - rl), entry * 0.025)
-            struct_tp2 = daily_ema50 if (0 < daily_ema50 < struct_tp1 * 0.992) else box_exp_tp2
-            plan = build_two_entry_runner_plan(
-                "SHORT", entry, scale_in_lvl, struct_tp1, struct_tp2, leverage, tp1_ref_name="Breakdown Low"
-            )
-            if plan and plan["stop"] > entry > plan["tp1"]:
-                stop = eng.round_asset_price(plan["stop"], rl)
-                tp1 = eng.round_asset_price(plan["tp1"], rl)
-                tp2 = eng.round_asset_price(plan["tp2"], rl)
-                reason = (
-                    f"v23 Box Breakdown & Retest Continuation | Broke below RL (${rl:,.4f}) / SL (${sl:,.4f}) to ${brk_state['min_prior_low']:,.4f}, "
-                    f"rejected SL-RL resistance flip on 15m (100% Single-Slot @ ${entry:,.4f} | SL ${stop:,.4f} • Manual Only)"
-                )
-                out.update({
-                    "signal": "SHORT", "signal_kind": "BREAKOUT_CONTINUATION",
-                    "is_box_flip": True, "manual_only": True,
-                    "trigger_zone": "Breakdown Resistance Flip SL-RL", "trigger_reason": reason,
-                    "setup": f"SELL (v23 Short Continuation): Box RL-SL Breakdown & Resistance Retest ({session['name']})",
-                    "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                    "candle_ts": int(c15["timestamp"]),
-                })
-                out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-                return self._stamp(out)
-
-        # ------------------------------------------------------------------
-        # 1. SHORT SETUPS (only when Upper Box is NOT already broken):
-        #    A: Outer Box RH or SH Liquidity Sweep + 15m Rejection (exact v23 wick confirm when Manual mode)
-        #    B: Daily 50 EMA Touch + 15m Bearish Rejection (in BEARISH, no 65% box filter)
-        # ------------------------------------------------------------------
         upper_wick_15m = c15_high - max(c15_open, c15_close)
-        if allow_box_flip:
-            has_bear_confirm_15m = (c15_close < c15_open and c15_close < prev_c15_close) or (
-                c15_close < c15_open and c15_range > 0 and (upper_wick_15m / c15_range) >= 0.30
+        lower_wick_15m = min(c15_open, c15_close) - c15_low
+        has_bear_confirm_15m = (c15_close < c15_open and c15_close < prev_c15_close) or (
+            c15_close < c15_open and c15_range > 0 and (upper_wick_15m / c15_range) >= 0.30
+        )
+        has_bull_confirm_15m = (c15_close > c15_open and c15_close > prev_c15_close) or (
+            c15_close > c15_open and c15_range > 0 and (lower_wick_15m / c15_range) >= 0.30
+        )
+
+        # ------------------------------------------------------------------
+        # 0. v39 BROKEN-BOX EXECUTION (RULES 2 & 3 — AUTOTRADE ENABLED):
+        #    Triggered STRICTLY when >= 2 consecutive closed 30m candles close beyond SH or SL.
+        #      - Upper broken (> SH): New Buy Zone = [old_RH, old_SH]. On 15m bullish confirmation,
+        #        enter LONG with:
+        #          * Stop Loss = 0.5% below pre-shift RH (`old_RH * 0.995`)
+        #          * Single 100% TP = Next 30-day sweep/rejection high above SH (`NEXT_SH_30D`)
+        #      - Lower broken (< SL): New Sell Zone = [old_SL, old_RL]. On 15m bearish confirmation,
+        #        enter SHORT with:
+        #          * Stop Loss = 0.5% above pre-shift RL (`old_RL * 1.005`)
+        #          * Single 100% TP = Next 30-day sweep/rejection low below SL (`NEXT_SL_30D`)
+        # ------------------------------------------------------------------
+        box_h_brk = max(rh - rl, rh * 0.015)
+        if upper_box_broken and not lower_box_broken:
+            new_rl = sh
+            new_sl = rh
+            retested_new_buy = (
+                (prev_c15_low <= new_rl or c15_low <= new_rl)
+                and min(prev_c15_low, c15_low) >= new_sl * 0.995
+                and c15_close > new_rl
             )
+            if retested_new_buy and has_bull_confirm_15m:
+                entry = eng.round_asset_price(c15_close, rh)
+                stop = eng.round_asset_price(rh * 0.995, rh)
+                raw_next_tp = float(levels.get("NEXT_SH_30D", 0.0) or 0.0)
+                if raw_next_tp <= entry * 1.006:
+                    raw_next_tp = max(sh + box_h_brk, entry * 1.012)
+                single_tp = eng.round_asset_price(raw_next_tp, rh)
+                if stop < entry < single_tp:
+                    reason = (
+                        f"Broken Box (2x 30m Close > SH ${sh:,.4f}) | New Buy Zone [${new_sl:,.4f}–${new_rl:,.4f}] "
+                        f"15m confirmation | Pre-Shift RH -0.5% SL ${stop:,.4f} | Single 30d TP ${single_tp:,.4f}"
+                    )
+                    out.update({
+                        "signal": "LONG", "signal_kind": "BROKEN_BOX_RETEST",
+                        "single_tp_only": True, "is_box_flip": False, "manual_only": False,
+                        "trigger_zone": f"Shifted Buy Zone (New RL ${new_rl:,.4f} / Pre-Shift RH ${new_sl:,.4f})",
+                        "trigger_reason": reason,
+                        "setup": f"BUY (Broken Box Long): New Buy Zone Confirmation -> Single 30d TP ({session['name']})",
+                        "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": single_tp, "tp2": single_tp,
+                        "candle_ts": int(c15["timestamp"]),
+                    })
+                    out.update(position_metrics(pair, entry, stop, single_tp, single_tp, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+                    return self._stamp(out)
+
+        if lower_box_broken and not upper_box_broken:
+            new_rh = sl
+            new_sh = rl
+            retested_new_sell = (
+                (prev_c15_high >= new_rh or c15_high >= new_rh)
+                and max(prev_c15_high, c15_high) <= new_sh * 1.005
+                and c15_close < new_rh
+            )
+            if retested_new_sell and has_bear_confirm_15m:
+                entry = eng.round_asset_price(c15_close, rl)
+                stop = eng.round_asset_price(rl * 1.005, rl)
+                raw_next_tp = float(levels.get("NEXT_SL_30D", 0.0) or 0.0)
+                if raw_next_tp <= 0 or raw_next_tp >= entry * 0.994:
+                    raw_next_tp = max(sl * 0.50, min(sl - box_h_brk, entry * 0.988))
+                single_tp = eng.round_asset_price(raw_next_tp, rl)
+                if stop > entry > single_tp > 0:
+                    reason = (
+                        f"Broken Box (2x 30m Close < SL ${sl:,.4f}) | New Sell Zone [${new_rh:,.4f}–${new_sh:,.4f}] "
+                        f"15m confirmation | Pre-Shift RL +0.5% SL ${stop:,.4f} | Single 30d TP ${single_tp:,.4f}"
+                    )
+                    out.update({
+                        "signal": "SHORT", "signal_kind": "BROKEN_BOX_RETEST",
+                        "single_tp_only": True, "is_box_flip": False, "manual_only": False,
+                        "trigger_zone": f"Shifted Sell Zone (New RH ${new_rh:,.4f} / Pre-Shift RL ${new_sh:,.4f})",
+                        "trigger_reason": reason,
+                        "setup": f"SELL (Broken Box Short): New Sell Zone Confirmation -> Single 30d TP ({session['name']})",
+                        "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": single_tp, "tp2": single_tp,
+                        "candle_ts": int(c15["timestamp"]),
+                    })
+                    out.update(position_metrics(pair, entry, stop, single_tp, single_tp, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
+                    return self._stamp(out)
+
+        # ------------------------------------------------------------------
+        # 1. INTACT-BOX SHORT SETUP (only when Upper Box is NOT broken by 2x 30m closes > SH):
+        #    Rule 1 (v39): Daily 50 EMA Pullback Reversal (2.2) is DISABLED.
+        # ------------------------------------------------------------------
+        if allow_box_flip:
             swept_rh_15m = (not upper_box_broken) and (prev_c15_high >= rh or c15_high >= rh) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
             swept_sh_15m = (not upper_box_broken) and (prev_c15_high >= sh or c15_high >= sh) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
         else:
@@ -1149,58 +1283,11 @@ class BoxTheorySweep(Strategy):
                 out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                 return self._stamp(out)
 
-        if trend_bias == "BEARISH" and not tuning.get("box_disable_daily_ema50_touch"):
-            touched_daily_ema50 = (
-                (daily_close < daily_ema50)
-                and (
-                    (prev_c15_high >= daily_ema50 * 0.9995 and prev_c15_low <= daily_ema50 * 1.005)
-                    or (c15_high >= daily_ema50 * 0.9995 and c15_low <= daily_ema50 * 1.005)
-                )
-            )
-            rejected_d_ema50 = (
-                touched_daily_ema50
-                and (c15_close < daily_ema50)
-                and (c15_close < c15_open)
-                and (c15_close < prev_c15_close)
-            )
-            if rejected_d_ema50:
-                entry = eng.round_asset_price(c15_close, rh)
-                sweep_high = max(prev_c15_high, c15_high, daily_ema50, sh if entry >= rh * 0.985 else 0.0)
-                struct_tp1, tp1_ref = _nearest_box_tp1("SHORT", entry, mid, ema50_15m, rl)
-                struct_tp2 = rl if entry > rl * 1.012 else (sl if entry > sl * 1.012 else entry * 0.96)
-                plan = build_two_entry_runner_plan(
-                    "SHORT", entry, sweep_high, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
-                )
-                plan = _apply_box_tuning("SHORT", entry, plan, max(prev_c15_high, c15_high), daily_ema50, atr15, tuning)
-                if plan:
-                    stop = eng.round_asset_price(plan["stop"], rh)
-                    tp1 = eng.round_asset_price(plan["tp1"], rh)
-                    tp2 = eng.round_asset_price(plan["tp2"], rh)
-                    if stop > entry > tp1:
-                        reason = (
-                            f"{bias_label} | Touched Daily 50 EMA (${daily_ema50:,.2f}) + 15m "
-                            f"bearish rejection (100% Maker Limit @ ${entry:,.2f} | SL ${stop:,.2f} | {plan['tp1_label']} & {plan['tp2_label']})"
-                        )
-                        out.update({
-                            "signal": "SHORT", "signal_kind": "EMA50_REJECTION", "trigger_zone": "Daily 50 EMA Resistance",
-                            "trigger_reason": reason,
-                            "setup": f"SELL (Short): Daily 50 EMA Touch + 15m Rejection ({session['name']})",
-                            "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                            "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
-                        })
-                        out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-                        return self._stamp(out)
-
+        # Rule 1 (v39): Daily 50 EMA Pullback Reversal (2.2) is disabled for trade execution.
         # ------------------------------------------------------------------
-        # 2. LONG SETUPS (only when Lower Box is NOT already broken):
-        #    C: Outer Box RL or SL Liquidity Sweep + 15m Rejection (exact v23 wick confirm when Manual mode)
-        #    D: Daily 50 EMA Touch + 15m Bullish Rejection (in BULLISH, no 65% box filter)
+        # 2. INTACT-BOX LONG SETUP (only when Lower Box is NOT broken by 2x 30m closes < SL):
         # ------------------------------------------------------------------
-        lower_wick_15m = min(c15_open, c15_close) - c15_low
         if allow_box_flip:
-            has_bull_confirm_15m = (c15_close > c15_open and c15_close > prev_c15_close) or (
-                c15_close > c15_open and c15_range > 0 and (lower_wick_15m / c15_range) >= 0.30
-            )
             swept_rl_15m = (not lower_box_broken) and (prev_c15_low <= rl or c15_low <= rl) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
             swept_sl_15m = (not lower_box_broken) and (prev_c15_low <= sl or c15_low <= sl) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
         else:
@@ -1241,107 +1328,30 @@ class BoxTheorySweep(Strategy):
                 out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                 return self._stamp(out)
 
-        if trend_bias == "BULLISH" and not tuning.get("box_disable_daily_ema50_touch"):
-            touched_daily_ema50 = (
-                (daily_close > daily_ema50)
-                and (
-                    (prev_c15_low <= daily_ema50 * 1.0005 and prev_c15_high >= daily_ema50 * 0.995)
-                    or (c15_low <= daily_ema50 * 1.0005 and c15_high >= daily_ema50 * 0.995)
-                )
-            )
-            rejected_d_ema50 = (
-                touched_daily_ema50
-                and (c15_close > daily_ema50)
-                and (c15_close > c15_open)
-                and (c15_close > prev_c15_close)
-            )
-            if rejected_d_ema50:
-                entry = eng.round_asset_price(c15_close, rl)
-                sweep_low = min(prev_c15_low, c15_low, daily_ema50, sl if entry <= rl * 1.015 else entry)
-                struct_tp1, tp1_ref = _nearest_box_tp1("LONG", entry, mid, ema50_15m, rh)
-                struct_tp2 = rh if entry < rh * 0.988 else (sh if entry < sh * 0.988 else entry * 1.04)
-                plan = build_two_entry_runner_plan(
-                    "LONG", entry, sweep_low, struct_tp1, struct_tp2, leverage, tp1_ref_name=tp1_ref
-                )
-                plan = _apply_box_tuning("LONG", entry, plan, min(prev_c15_low, c15_low), daily_ema50, atr15, tuning)
-                if plan:
-                    stop = eng.round_asset_price(plan["stop"], rl)
-                    tp1 = eng.round_asset_price(plan["tp1"], rl)
-                    tp2 = eng.round_asset_price(plan["tp2"], rl)
-                    if stop < entry < tp1:
-                        reason = (
-                            f"{bias_label} | Touched Daily 50 EMA (${daily_ema50:,.2f}) + 15m "
-                            f"bullish rejection (100% Maker Limit @ ${entry:,.2f} | SL ${stop:,.2f} | {plan['tp1_label']} & {plan['tp2_label']})"
-                        )
-                        out.update({
-                            "signal": "LONG", "signal_kind": "EMA50_REJECTION", "trigger_zone": "Daily 50 EMA Support",
-                            "trigger_reason": reason,
-                            "setup": f"BUY (Long): Daily 50 EMA Touch + 15m Rejection ({session['name']})",
-                            "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                            "candle_ts": int(c15["timestamp"]), "sweep_candle_sl": bool(plan.get("sweep_candle_sl")),
-                        })
-                        out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-                        return self._stamp(out)
-
-        # ------------------------------------------------------------------
-        # 3. MANUAL-ONLY SHIFTED-BOX POLARITY FLIP (NEVER AutoTraded):
-        #    When `allow_box_flip=True` and the original box has broken via sustained acceptance
-        #    (`reconfig`: SHIFTED_UP / SHIFTED_DOWN), detect a 15m retest + rejection off the
-        #    flipped polarity zone:
-        #      - SHIFTED_UP: Old RH/SH becomes New Buy Support [New SL, New RL] -> TP1 New MID/EMA50, TP2 New RH
-        #      - SHIFTED_DOWN: Old RL/SL becomes New Sell Resistance [New RH, New SH] -> TP1 New MID/EMA50, TP2 New RL
-        # ------------------------------------------------------------------
+        # Rule 1 (v39): Daily 50 EMA Pullback Reversal (2.2) is disabled for trade execution.
         reconfig = brk_state.get("reconfig")
-        flip = _detect_box_flip_entry(
-            reconfig, c15_open, c15_high, c15_low, c15_close, prev_c15_high, prev_c15_low, prev_c15_close,
-            ema50_15m, rh if (isinstance(reconfig, dict) and reconfig.get("state") == "SHIFTED_UP") else rl, leverage,
-        ) if allow_box_flip else None
-        if flip:
-            entry, stop, tp1, tp2 = flip["entry"], flip["stop"], flip["tp1"], flip["tp2"]
-            if flip["direction"] == "LONG":
-                reason = (
-                    f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Resistance flipped to Support "
-                    f"(New RL ${flip['r_rl']:,.4f} / SL ${flip['r_sl']:,.4f}) + 15m bullish bounce "
-                    f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {flip['tp1_label']} & Shifted RH ${tp2:,.4f} • No AutoTrade)"
-                )
-                zone = f"Shifted Buy Zone (New RL ${flip['r_rl']:,.4f} / SL ${flip['r_sl']:,.4f})"
-                setup = f"BUY (Long — Shifted Box Flip): Old RH→New RL Bounce ({session['name']})"
-            else:
-                reason = (
-                    f"Manual Shifted-Box Flip ({reconfig['trigger']}) | Old Support flipped to Resistance "
-                    f"(New RH ${flip['r_rh']:,.4f} / SH ${flip['r_sh']:,.4f}) + 15m bearish rejection "
-                    f"(100% Maker Limit @ ${entry:,.4f} | SL ${stop:,.4f} | {flip['tp1_label']} & Shifted RL ${tp2:,.4f} • No AutoTrade)"
-                )
-                zone = f"Shifted Sell Zone (New RH ${flip['r_rh']:,.4f} / SH ${flip['r_sh']:,.4f})"
-                setup = f"SELL (Short — Shifted Box Flip): Old RL→New RH Rejection ({session['name']})"
-            out.update({
-                "signal": flip["direction"], "signal_kind": "BOX_FLIP",
-                "is_box_flip": True, "manual_only": True,
-                "trigger_zone": zone, "trigger_reason": reason, "setup": setup,
-                "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1, "tp2": tp2,
-                "candle_ts": int(c15["timestamp"]),
-            })
-            out.update(position_metrics(pair, entry, stop, tp1, tp2, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
-            return self._stamp(out)
-
         if isinstance(reconfig, dict):
             if reconfig.get("state") == "SHIFTED_UP":
+                _tp30 = float(reconfig.get("single_tp_30d") or levels.get("NEXT_SH_30D") or 0.0)
+                _sl_pre = float(reconfig.get("pre_shift_SL_stop") or round(rh * 0.995, 6))
                 out["setup"] = (
-                    f"WAIT / UPPER BOX BROKEN — SHIFTED UP ({reconfig['trigger']}: AutoTrade short fades blocked; "
-                    f"Manual Flip Support RL ${reconfig['RL']:,.4f} / SL ${reconfig['SL']:,.4f} -> New RH ${reconfig['RH']:,.4f})"
+                    f"WAIT / UPPER BOX BROKEN — SHIFTED UP ({reconfig['trigger']}: waiting 15m confirm in New Buy Zone "
+                    f"[${reconfig['SL']:,.4f}–${reconfig['RL']:,.4f}] | SL ${ _sl_pre:,.4f} | Single 30d TP ${_tp30:,.4f})"
                 )
                 out["trigger_reason"] = (
-                    f"Upper Box Broken ({reconfig['trigger']}): Old RH/SH fades blocked. "
-                    f"Manual Shifted Buy Zone: RL ${reconfig['RL']:,.4f} / SL ${reconfig['SL']:,.4f}"
+                    f"Upper Box Broken ({reconfig['trigger']}): Short fades blocked. "
+                    f"New Buy Zone [${reconfig['SL']:,.4f}–${reconfig['RL']:,.4f}] -> Single 30d TP ${_tp30:,.4f} | SL ${_sl_pre:,.4f}"
                 )
             else:
+                _tp30 = float(reconfig.get("single_tp_30d") or levels.get("NEXT_SL_30D") or 0.0)
+                _sl_pre = float(reconfig.get("pre_shift_SL_stop") or round(rl * 1.005, 6))
                 out["setup"] = (
-                    f"WAIT / LOWER BOX BROKEN — SHIFTED DOWN ({reconfig['trigger']}: AutoTrade long fades blocked; "
-                    f"Manual Flip Resistance RH ${reconfig['RH']:,.4f} / SH ${reconfig['SH']:,.4f} -> New RL ${reconfig['RL']:,.4f})"
+                    f"WAIT / LOWER BOX BROKEN — SHIFTED DOWN ({reconfig['trigger']}: waiting 15m confirm in New Sell Zone "
+                    f"[${reconfig['RH']:,.4f}–${reconfig['SH']:,.4f}] | SL ${_sl_pre:,.4f} | Single 30d TP ${_tp30:,.4f})"
                 )
                 out["trigger_reason"] = (
-                    f"Lower Box Broken ({reconfig['trigger']}): Old RL/SL fades blocked. "
-                    f"Manual Shifted Sell Zone: RH ${reconfig['RH']:,.4f} / SH ${reconfig['SH']:,.4f}"
+                    f"Lower Box Broken ({reconfig['trigger']}): Long fades blocked. "
+                    f"New Sell Zone [${reconfig['RH']:,.4f}–${reconfig['SH']:,.4f}] -> Single 30d TP ${_tp30:,.4f} | SL ${_sl_pre:,.4f}"
                 )
             return self._stamp(out)
 
@@ -1462,6 +1472,10 @@ class BoxTheorySweep(Strategy):
             lines.append({"label": "Daily 50 EMA", "price": levels["EMA50"], "color": "#8b5cf6", "dash": "dash"})
         if "EMA200" in levels:
             lines.append({"label": "Daily 200 EMA", "price": levels["EMA200"], "color": "#f59e0b", "dash": "dash"})
+        if float(levels.get("NEXT_SH_30D", 0.0) or 0.0) > float(levels.get("SH", 0.0) or 0.0):
+            lines.append({"label": "Next 30d High TP (Broken Up)", "price": levels["NEXT_SH_30D"], "color": "#f43f5e", "dash": "dot"})
+        if 0 < float(levels.get("NEXT_SL_30D", 0.0) or 0.0) < float(levels.get("SL", 0.0) or 0.0):
+            lines.append({"label": "Next 30d Low TP (Broken Down)", "price": levels["NEXT_SL_30D"], "color": "#22c55e", "dash": "dot"})
         return lines
 
     # ---- backtest: Daily 50 & 200 EMA Bias + 15m Box RH/SH/RL/SL or Daily 50 EMA Touch ----

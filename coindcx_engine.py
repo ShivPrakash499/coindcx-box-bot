@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 38
+_REQUIRED_DAEMON_VERSION = 39
 ENTRY1_LIMIT_EXPIRY_SEC = 45 * 60  # Auto-cancel unfilled AutoTrade Entry 1 limit orders after 45 mins (3 x 15m candles)
 MAX_EMA_CONCURRENT_TRADES = 2      # Cap 15m 50/200 EMA to max 2 of 3 slots so >=1 slot stays open for Box Theory Sweep
 
@@ -3194,8 +3194,43 @@ def compute_box_swing_levels(df_completed: pd.DataFrame) -> dict:
     else:
         sl = rl * 0.985
 
+    # Next sweep/rejection level within the same 30-day completed-daily window strictly beyond SH / SL
+    # (used as the SINGLE 100% Take Profit target when the Box breaks on two closed 30m candles beyond SH / SL).
+    highs_30 = [float(h) for h in df_hist["high"].tolist()]
+    lows_30 = [float(l) for l in df_hist["low"].tolist()]
+    box_h_ref = max(rh - rl, rh * 0.015)
+
+    pivot_highs_above = [
+        highs_30[i] for i in range(len(highs_30))
+        if highs_30[i] > sh * 1.001
+        and (i == 0 or highs_30[i] >= highs_30[i - 1])
+        and (i == len(highs_30) - 1 or highs_30[i] >= highs_30[i + 1])
+    ]
+    all_highs_above = [h for h in highs_30 if h > sh * 1.001]
+    if pivot_highs_above:
+        next_sh_30d = min(pivot_highs_above)
+    elif all_highs_above:
+        next_sh_30d = min(all_highs_above)
+    else:
+        next_sh_30d = sh + box_h_ref
+
+    pivot_lows_below = [
+        lows_30[i] for i in range(len(lows_30))
+        if lows_30[i] < sl * 0.999
+        and (i == 0 or lows_30[i] <= lows_30[i - 1])
+        and (i == len(lows_30) - 1 or lows_30[i] <= lows_30[i + 1])
+    ]
+    all_lows_below = [l for l in lows_30 if l < sl * 0.999]
+    if pivot_lows_below:
+        next_sl_30d = max(pivot_lows_below)
+    elif all_lows_below:
+        next_sl_30d = max(all_lows_below)
+    else:
+        next_sl_30d = max(sl * 0.50, sl - box_h_ref)
+
     return {
         "RH": rh, "RL": rl, "SH": sh, "SL": sl,
+        "NEXT_SH_30D": next_sh_30d, "NEXT_SL_30D": next_sl_30d,
         "avg_daily_rise": avg_daily_rise, "avg_daily_drop": avg_daily_drop,
     }
 
@@ -3238,6 +3273,8 @@ def calculate_daily_box_levels(pair="B-ETH_USDT"):
     # Shared SH/SL formula (identical in live and backtest — see compute_box_swing_levels)
     swing = compute_box_swing_levels(df_completed)
     sh, sl = swing["SH"], swing["SL"]
+    next_sh_30d = float(swing.get("NEXT_SH_30D", sh * 1.015) or (sh * 1.015))
+    next_sl_30d = float(swing.get("NEXT_SL_30D", sl * 0.985) or (sl * 0.985))
     avg_daily_rise, avg_daily_drop = swing["avg_daily_rise"], swing["avg_daily_drop"]
 
     return {
@@ -3245,6 +3282,8 @@ def calculate_daily_box_levels(pair="B-ETH_USDT"):
         "RL": round_asset_price(rl),
         "SH": round_asset_price(sh, rh),
         "SL": round_asset_price(sl, rl),
+        "NEXT_SH_30D": round_asset_price(next_sh_30d, rh),
+        "NEXT_SL_30D": round_asset_price(next_sl_30d, rl),
         "MID": round_asset_price(mid, rh),
         "EMA50": round_asset_price(ema50_val, rh),
         "EMA200": round_asset_price(ema200_val, rh),
@@ -4340,9 +4379,21 @@ STAGING_ALLOCATION_FRACTION = 1.0
 STAGING_DEFAULT_LEVERAGE = 5
 
 
-def get_effective_max_concurrent_trades() -> int:
-    """Returns 1 across Main LIVE & Staging PAPER (Variation C: 1-Coin Full Wallet @ 5x)."""
-    return STAGING_MAX_CONCURRENT_TRADES if is_staging_environment() else MAX_CONCURRENT_TRADES
+DEFAULT_DAILY_PROFIT_TARGET_PCT = 10.0  # Exit ALL AutoTrade trades & lock day when unrealized PnL >= +10% of day-start wallet
+DEFAULT_DAILY_LOSS_LIMIT_PCT = 5.0      # Close ALL AutoTrade trades & lock day when realized/wallet loss >= 5% of day-start wallet
+
+
+def get_effective_max_concurrent_trades(cfg: dict | None = None) -> int:
+    """Returns Sidebar-configured `max_concurrent_trades` (1..10), defaulting to 1 across Main LIVE & Staging PAPER."""
+    default_slots = STAGING_MAX_CONCURRENT_TRADES if is_staging_environment() else MAX_CONCURRENT_TRADES
+    try:
+        c = cfg if isinstance(cfg, dict) else get_autotrade_config()
+        raw = c.get("max_concurrent_trades")
+        if raw is not None and int(raw) > 0:
+            return max(1, min(10, int(raw)))
+    except Exception:
+        pass
+    return default_slots
 
 
 def get_effective_allocation_fraction() -> float:
@@ -4982,6 +5033,10 @@ _DURABLE_AUTOTRADE_KEYS = (
     "recommended_autotrade_v3_migrated",
     "mtf_ema50_v2_eth_solo_migrated",
     "v37_clean_ui_migrated",
+    "v39_box_auto_rules_migrated",
+    "max_concurrent_trades",
+    "daily_profit_target_pct",
+    "daily_loss_limit_pct",
     "strategy_tuning",
     "one_trade_per_day",
     "daily_session_enabled",
@@ -5313,6 +5368,37 @@ def migrate_v37_clean_ui_if_needed() -> tuple[bool, dict]:
     return True, save_autotrade_config(updates, sync_sheet=True)
 
 
+def migrate_v39_box_auto_rules_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent migration for `staging` and `main` activating the upgraded v23 Box Sweep AutoTrade:
+      - Switches `autotrade_strategy_mode` -> `box_theory` (Daily 50 EMA touch disabled, broken-box = 2x closed
+        30m closes beyond SH/SL, single TP at next 30d sweep/rejection level, SL 0.5% from pre-shift RH/RL).
+      - Initializes editable Sidebar controls (`max_concurrent_trades=1`, `daily_profit_target_pct=10.0`,
+        `daily_loss_limit_pct=5.0`) if unset.
+      - Strictly preserves `enabled` / `paper_autotrade_enabled`, `single_trade_margin_inr`, `leverage`,
+        `email_alerts_enabled`, and all open live/paper locks. (Previous MTF v38 preserved on `backup/mtf-v38`.)
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v39_box_auto_rules_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning["box_disable_daily_ema50_touch"] = True
+    updates = {
+        "autotrade_strategy_mode": "box_theory",
+        "strategy_tuning": cur_tuning,
+        "v39_box_auto_rules_migrated": True,
+    }
+    if not cfg.get("max_concurrent_trades"):
+        updates["max_concurrent_trades"] = 1
+    if not cfg.get("daily_profit_target_pct"):
+        updates["daily_profit_target_pct"] = DEFAULT_DAILY_PROFIT_TARGET_PCT
+    if not cfg.get("daily_loss_limit_pct"):
+        updates["daily_loss_limit_pct"] = DEFAULT_DAILY_LOSS_LIMIT_PCT
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
 def migrate_main_box_fixed_rr_if_needed() -> tuple[bool, dict]:
     """
     One-time LIVE Main migration to Strategy #1 ('Box Fixed 1:3 R:R'):
@@ -5537,6 +5623,9 @@ _UI_SYNCED_AUTOTRADE_KEYS = (
     "manual_trade_enabled",
     "email_alerts_enabled",
     "autotrade_strategy_mode",
+    "max_concurrent_trades",
+    "daily_profit_target_pct",
+    "daily_loss_limit_pct",
     "strategy_tuning",
     "one_trade_per_day",
     "daily_session_enabled",
@@ -5629,6 +5718,9 @@ def get_autotrade_config() -> dict:
         "box_fixed_risk_pct": DEFAULT_BOX_FIXED_RISK_PCT,
         "daily_session_locked_day": "",
         "daily_session_locked_reason": "",
+        "max_concurrent_trades": STAGING_MAX_CONCURRENT_TRADES if _is_stg else MAX_CONCURRENT_TRADES,
+        "daily_profit_target_pct": DEFAULT_DAILY_PROFIT_TARGET_PCT,
+        "daily_loss_limit_pct": DEFAULT_DAILY_LOSS_LIMIT_PCT,
         "box_time_stop_hours": DEFAULT_BOX_TIME_STOP_HOURS,
         "daily_session_enabled": False,
         "one_trade_per_day": False,
@@ -5755,6 +5847,7 @@ _CANCEL_SENTINEL_OIDS = {
     "",
     "CONFIRMED",
     "DAEMON_50PCT_REDUCE_AT_TP1",
+    "BOX_SINGLE_TP_ONLY",
     "MTF_SPLIT_4H_1D",
     "FIXED_RR_FULL_TP2",
     "STRATEGY3_FULL_RUNNER_SL_RATCHET",
@@ -5936,6 +6029,7 @@ def sync_full_2entry_runner_to_position(
     set_sl: bool = True,
     is_manual: bool = False,
     register_lock: bool = True,
+    single_tp_only: bool = False,
 ) -> tuple[bool, str, dict]:
     """
     Synchronizes all components of the Smart Hybrid setup onto an active CoinDCX position:
@@ -5965,22 +6059,23 @@ def sync_full_2entry_runner_to_position(
     strat_id = str(strategy_id or "box_theory").strip() or "box_theory"
     is_fixed_rr = (strat_id == "box_fixed_rr")
     is_mtf_split = (strat_id == "mtf_ema50_1d_4h_1h")
-    has_second_entry = (strat_id == "box_theory") and (entry2_px is not None and float(entry2_px or 0.0) > 0.0)
+    is_single_tp_box = bool(single_tp_only) and (not is_fixed_rr) and (not is_mtf_split)
+    has_second_entry = (strat_id == "box_theory") and (not is_single_tp_box) and (entry2_px is not None and float(entry2_px or 0.0) > 0.0)
     use_full_s3_runner = (strat_id == "ema9_retest")
 
     levels = None
-    if strat_id == "box_theory":
+    if strat_id == "box_theory" and not is_single_tp_box:
         try:
             levels = calculate_daily_box_levels(pair)
         except Exception:
             pass
 
-    if is_mtf_split and sl_px and float(sl_px) > 0 and (tp2_px or tp1_px):
+    if (is_mtf_split or is_single_tp_box) and sl_px and float(sl_px) > 0 and (tp2_px or tp1_px):
         e1_val = format_order_price(pair, pos_entry)
         e2_val = 0.0
         sl_val = format_order_price(pair, float(sl_px))
         tp2_val = format_order_price(pair, float(tp2_px or tp1_px))
-        tp1_val = format_order_price(pair, float(tp1_px or tp2_val))
+        tp1_val = tp2_val if is_single_tp_box else format_order_price(pair, float(tp1_px or tp2_val))
         norm = {"entry": e1_val, "entry2_sweep": 0.0, "tp1": tp1_val, "tp2": tp2_val, "stop_loss": sl_val}
     elif is_fixed_rr:
         e1_val = format_order_price(pair, pos_entry)
@@ -6047,9 +6142,9 @@ def sync_full_2entry_runner_to_position(
             elif o_side == opp_side and not existing_opp_side_limit:
                 existing_opp_side_limit = o
 
-    # 2. Place TP1 (50% Partial Book) opposite-side Limit Order if not already open (Strategy 3, Box Fixed 1:3 R:R & MTF Split managed dynamically)
+    # 2. Place TP1 (50% Partial Book) opposite-side Limit Order if not already open (Strategy 3, Box Fixed 1:3 R:R, Single-TP Broken Box & MTF Split managed dynamically)
     tp1_order_id = ""
-    _skip_tp1_lim = use_full_s3_runner or is_fixed_rr or is_mtf_split
+    _skip_tp1_lim = use_full_s3_runner or is_fixed_rr or is_mtf_split or is_single_tp_box
     tp1_qty = format_order_quantity(pair, pos_qty * 0.5) if (not _skip_tp1_lim) else 0.0
     if (not _skip_tp1_lim) and (tp1_qty * tp1_val * u_inr) < 2448.0 and (pos_qty * tp1_val * u_inr) >= 2448.0:
         tp1_qty = min(pos_qty, format_order_quantity(pair, (2500.0 / u_inr) / tp1_val))
@@ -6057,6 +6152,9 @@ def sync_full_2entry_runner_to_position(
     if is_mtf_split:
         tp1_order_id = "MTF_SPLIT_4H_1D"
         status_parts.append(f"MTF 4H/1D Split Exit Armed (50% on 2x4H 50 EMA Cross + BE -> 50% on 1D 50 EMA | 4H Swing SL ${sl_val})")
+    elif is_single_tp_box:
+        tp1_order_id = "BOX_SINGLE_TP_ONLY"
+        status_parts.append(f"Broken-Box Single 100% TP @ ${tp2_val} (Next 30d Level • Pre-Shift 0.5% SL @ ${sl_val}, No Partial TP1)")
     elif is_fixed_rr:
         tp1_order_id = "FIXED_RR_FULL_TP2"
         status_parts.append(f"Fixed 1:3 R:R 100% Bracket TP @ ${tp2_val} (No TP1 Partial • Fixed SL @ ${sl_val}, No BE Trail)")
@@ -6278,12 +6376,12 @@ def register_app_trade_lock(
     if should_log_sheet:
         _strat_map = {
             "mtf_ema50_1d_4h_1h": "MTF 50 EMA Trend (1D/4H/1H)",
-            "box_theory": "Box Theory Sweep (v23 Manual)",
+            "box_theory": "Box Theory Sweep (v39 AutoTrade)",
             "atr_reversal": "Strategy 2: 1-Candle 25% ATR Reversal",
             "ema9_retest": "Strategy 3: 9 EMA Touch & Confirm",
             "ema50_200": "Strategy 4: 15m 50/200 EMA Pullback",
         }
-        _base_strat = _strat_map.get(str(strategy_id or "mtf_ema50_1d_4h_1h"), "MTF 50 EMA Trend (1D/4H/1H)")
+        _base_strat = _strat_map.get(str(strategy_id or "box_theory"), "Box Theory Sweep (v39 AutoTrade)")
         _tag_suffix = "Staging Paper AutoTrade" if not is_live_exchange else "App Live Order"
         _sheet_strat_name = f"{_base_strat} ({_tag_suffix})"
         _sheet_status = "PAPER_AUTOTRADE_OPEN" if not is_live_exchange else "LOGGED_PENDING"
@@ -6797,6 +6895,41 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
             except Exception:
                 live_positions = None
 
+        # Daily +10% Unrealized Profit Exit & -5% Realized/Overall Wallet Loss Exit Guard:
+        # Runs every daemon tick (`manage_exchange=True`) and closes ALL non-manual AutoTrade positions
+        # immediately when triggered, locking AutoTrade for the remainder of the UTC Box day (05:30 IST reset).
+        try:
+            _dl_w_mgr = (
+                get_paper_wallet_snapshot(cfg)
+                if _is_stg_env
+                else fetch_coindcx_futures_balance(force_refresh=False)
+            )
+            _dg_hit, _dg_msg, _dg_info = check_live_daily_loss_stop(_dl_w_mgr, live_positions=live_positions)
+            if _dg_hit and (_dg_info.get("daily_profit_target_hit") or _dg_info.get("daily_loss_hit")):
+                _has_auto_lock = any(
+                    not (bool(lk.get("is_manual", False)) or ("manual" in str(lk.get("mode") or "").lower()))
+                    for _, lk in sorted_locks
+                )
+                if _has_auto_lock:
+                    _dg_type = "TP" if _dg_info.get("daily_profit_target_hit") else "SL"
+                    close_all_autotrade_positions_for_daily_guard(
+                        reason=_dg_msg,
+                        lock_type=_dg_type,
+                        wallet=_dl_w_mgr,
+                        live_positions=live_positions,
+                    )
+                    return {
+                        "is_occupied": True,
+                        "has_active_trade": False,
+                        "active_pair": None,
+                        "active_pairs": [],
+                        "count": 0,
+                        "max_slots": _max_slots_eff,
+                        "source": f"Daily {_dg_type} Guard Closed All AutoTrade Trades ({_dg_msg[:80]})",
+                    }
+        except Exception as _dg_e:
+            print(f"[Daily Profit/Loss Exit Guard Notice]: {_dg_e}")
+
         cached_open_orders = None
         managed_locks: dict[str, dict] = {}
         closed_notes: list[str] = []
@@ -6819,6 +6952,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                     str(lock.get("strategy_id", "")) == "box_fixed_rr"
                     or str(lock.get("tp1_order_id", "")) == "FIXED_RR_FULL_TP2"
                 )
+                is_single_tp_lock = str(lock.get("tp1_order_id", "")) == "BOX_SINGLE_TP_ONLY"
                 # Daily Session ON: the day stops only at the -loss% / +target% wallet limits (unlimited trade count)
                 _day_lock_after_trade = (not get_daily_session_settings(cfg)["enabled"]) and (
                     is_fixed_rr_lock or bool(cfg.get("one_trade_per_day"))
@@ -6896,6 +7030,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     leverage=int(lock.get("leverage", 10) or 10),
                                     strategy_id=str(lock.get("strategy_id", "box_theory") or "box_theory"),
                                     set_sl=not bool(lock.get("initial_sl_set")),
+                                    single_tp_only=is_single_tp_lock,
                                 )
                                 if _sync_ok_p and isinstance((_sync_det_p or {}).get("lock"), dict):
                                     lock = _sync_det_p["lock"]
@@ -6931,15 +7066,16 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             save_autotrade_config({"active_trade_lock": lock})
 
                         # Auto-heal too-near TP1 (<0.59% from Entry 1) OR attach resting TP1 limit order once a Limit Entry 1 fills
-                        # (NEVER runs for Box Fixed 1:3 R:R or MTF 1D/4H/1H Split Exit, which manage exits dynamically!)
+                        # (NEVER runs for Box Fixed 1:3 R:R, Single-TP Broken Box, or MTF 1D/4H/1H Split Exit!)
                         _cur_tp1_oid = str(lock.get("tp1_order_id", "") or "")
                         _is_mtf_lock_early = (
                             str(lock.get("strategy_id", "")) == "mtf_ema50_1d_4h_1h"
                             or _cur_tp1_oid == "MTF_SPLIT_4H_1D"
                         )
-                        _needs_tp1_limit_attach = (_cur_tp1_oid in ("", "DAEMON_50PCT_REDUCE_AT_TP1")) and (str(lock.get("strategy_id", "box_theory")) != "ema9_retest") and (not is_fixed_rr_lock) and (not _is_mtf_lock_early)
-                        _tp1_too_near = (not is_fixed_rr_lock) and (not _is_mtf_lock_early) and (l_entry > 0 and abs(l_tp1 - l_entry) / l_entry < 0.0059)
-                        if not is_fixed_rr_lock and not _is_mtf_lock_early and not tp1_already_hit and (_tp1_too_near or _needs_tp1_limit_attach):
+                        _skip_tp1_auto_heal = is_fixed_rr_lock or _is_mtf_lock_early or is_single_tp_lock
+                        _needs_tp1_limit_attach = (_cur_tp1_oid in ("", "DAEMON_50PCT_REDUCE_AT_TP1")) and (str(lock.get("strategy_id", "box_theory")) != "ema9_retest") and (not _skip_tp1_auto_heal)
+                        _tp1_too_near = (not _skip_tp1_auto_heal) and (l_entry > 0 and abs(l_tp1 - l_entry) / l_entry < 0.0059)
+                        if not _skip_tp1_auto_heal and not tp1_already_hit and (_tp1_too_near or _needs_tp1_limit_attach):
                             try:
                                 _box_lvls = calculate_daily_box_levels(l_pair)
                             except Exception:
@@ -7240,9 +7376,9 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
                                 continue
 
-                        # Box Fixed 1:3 R:R: STRICTLY NO TP1 50% partial book, NO breakeven trail,
-                        # NO runner SL ratchet, and NO 6h time-stop — hold untouched until fixed TP2 or fixed SL!
-                        if is_fixed_rr_lock:
+                        # Box Fixed 1:3 R:R & Broken-Box Single-TP: STRICTLY NO TP1 50% partial book, NO breakeven trail,
+                        # NO runner SL ratchet, and NO 6h time-stop — hold untouched until fixed TP or SL (or daily +10%/-5% exit)!
+                        if is_fixed_rr_lock or is_single_tp_lock:
                             managed_locks[l_pair] = lock
                             continue
 
@@ -7733,20 +7869,208 @@ def compute_session_risk_margin_inr(
     )
 
 
-def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, dict]:
+def _compute_autotrade_unrealized_pnl_inr(
+    cfg: dict,
+    live_positions: list | None = None,
+    is_paper: bool = False,
+) -> float:
+    """Sums current unrealized PnL (INR) strictly across open non-manual AutoTrade positions."""
+    locks_map = _get_active_locks_map(cfg)
+    auto_locks = {
+        p: lk for p, lk in locks_map.items()
+        if isinstance(lk, dict)
+        and not (bool(lk.get("is_manual", False)) or ("manual" in str(lk.get("mode") or "").lower()))
+        and not bool(lk.get("entry1_pending", False))
+    }
+    if is_paper:
+        total_u = 0.0
+        for p_k, lk in auto_locks.items():
+            if lk.get("is_live_exchange"):
+                continue
+            entry_p = float(lk.get("entry", 0.0) or 0.0)
+            margin_v = float(lk.get("margin_inr", 0.0) or 0.0)
+            lev_v = int(lk.get("leverage", 5) or 5)
+            if entry_p <= 0 or margin_v <= 0:
+                continue
+            tk = fetch_live_ticker(p_k) or {}
+            px = float(tk.get("last_price", 0.0) or 0.0)
+            if px <= 0:
+                continue
+            is_l = str(lk.get("direction", "LONG")).upper() in ("LONG", "BUY")
+            raw_pct = ((px - entry_p) / entry_p) if is_l else ((entry_p - px) / entry_p)
+            total_u += margin_v * raw_pct * lev_v
+        return round(total_u, 2)
+
+    pos_list = live_positions if isinstance(live_positions, list) else (_ACTIVE_POSITIONS_CACHE.get("data") or [])
+    if not pos_list:
+        return 0.0
+    total_u = 0.0
+    live_auto_pairs = {p for p, lk in auto_locks.items() if lk.get("is_live_exchange")}
+    for pos in pos_list:
+        if not isinstance(pos, dict):
+            continue
+        p_pair = str(pos.get("pair") or "")
+        # Count positions belonging to non-manual AutoTrade locks (if locks exist), never manual-only trades
+        if live_auto_pairs and p_pair not in live_auto_pairs:
+            continue
+        if p_pair in locks_map:
+            lk_p = locks_map[p_pair]
+            if bool(lk_p.get("is_manual", False)) or ("manual" in str(lk_p.get("mode") or "").lower()):
+                continue
+        if not live_auto_pairs:
+            continue
+        total_u += float(pos.get("pnl_inr", 0.0) or 0.0)
+    return round(total_u, 2)
+
+
+def close_all_autotrade_positions_for_daily_guard(
+    reason: str,
+    lock_type: str = "TP",
+    wallet: dict | None = None,
+    live_positions: list | None = None,
+) -> tuple[int, list[str]]:
+    """
+    Exits ALL open non-manual AutoTrade positions (live CoinDCX or Staging Paper), cancels any
+    pending non-manual AutoTrade entry orders, sets the daily lock for the UTC Box day (resets 05:30 IST),
+    and sends a summary email if `email_alerts_enabled` is ON. NEVER touches manual trades/orders.
+    """
+    cfg = get_autotrade_config()
+    is_stg = is_staging_environment()
+    today = get_box_trading_day_str()
+    locks_map = _get_active_locks_map(cfg)
+    closed_pairs: list[str] = []
+
+    auto_locks = {
+        p: lk for p, lk in locks_map.items()
+        if isinstance(lk, dict)
+        and not (bool(lk.get("is_manual", False)) or ("manual" in str(lk.get("mode") or "").lower()))
+    }
+
+    if is_stg:
+        total_net_pnl = 0.0
+        for p_k, lk in list(auto_locks.items()):
+            if lk.get("is_live_exchange"):
+                continue
+            if lk.get("entry1_pending"):
+                clear_autotrade_active_lock(p_k, sync_sheet=True)
+                closed_pairs.append(p_k)
+                continue
+            entry_p = float(lk.get("entry", 0.0) or 0.0)
+            margin_v = float(lk.get("margin_inr", 0.0) or 0.0)
+            lev_v = int(lk.get("leverage", 5) or 5)
+            is_l = str(lk.get("direction", "LONG")).upper() in ("LONG", "BUY")
+            tk = fetch_live_ticker(p_k) or {}
+            px = float(tk.get("last_price", entry_p) or entry_p)
+            raw_pct = ((px - entry_p) / entry_p) if (is_l and entry_p > 0) else (((entry_p - px) / entry_p) if entry_p > 0 else 0.0)
+            fee_rt = (0.0002 + 0.0005) * 1.18
+            roe_v = round((raw_pct - fee_rt) * lev_v * 100.0, 2)
+            net_inr = round(margin_v * (roe_v / 100.0), 2)
+            total_net_pnl += net_inr
+            try:
+                import sheets_logger as _sl
+                _sl.log_trade_closed({
+                    "entry_time": lk.get("opened_at", ""),
+                    "exit_time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+                    "pair": p_k,
+                    "direction": str(lk.get("direction", "LONG")).upper(),
+                    "entry_price": entry_p,
+                    "exit_price": px,
+                    "net_pnl_inr": net_inr,
+                    "roe_pct": roe_v,
+                    "exit_reason": f"[STAGING PAPER | v{_REQUIRED_DAEMON_VERSION}] Daily {lock_type} Guard: {reason[:120]}",
+                    "is_staging_paper": True,
+                })
+            except Exception:
+                pass
+            clear_autotrade_active_lock(p_k, sync_sheet=True)
+            closed_pairs.append(p_k)
+        if total_net_pnl != 0.0:
+            cur_cfg = get_autotrade_config()
+            pw_now = float(cur_cfg.get("paper_wallet_inr", STAGING_DAILY_RESET_WALLET_INR) or STAGING_DAILY_RESET_WALLET_INR)
+            r_pnl = float(cur_cfg.get("paper_realized_pnl_inr", 0.0) or 0.0)
+            save_autotrade_config({
+                "paper_wallet_inr": round(max(0.0, pw_now + total_net_pnl), 2),
+                "paper_realized_pnl_inr": round(r_pnl + total_net_pnl, 2),
+            }, sync_sheet=True)
+        try:
+            rebalance_staging_paper_wallet_if_due()
+        except Exception:
+            pass
+    else:
+        pos_list = live_positions if isinstance(live_positions, list) else (_fetch_coindcx_active_positions_sync(return_none_on_error=True) or [])
+        pos_by_pair = {str(p.get("pair")): p for p in pos_list if isinstance(p, dict) and p.get("pair")}
+        for p_k, lk in list(auto_locks.items()):
+            if not lk.get("is_live_exchange"):
+                continue
+            if lk.get("entry1_pending"):
+                for _oid in (lk.get("entry1_order_id"), lk.get("entry2_order_id")):
+                    if _oid:
+                        cancel_coindcx_open_entry_orders(p_k, str(_oid))
+                clear_autotrade_active_lock(p_k, sync_sheet=True)
+                closed_pairs.append(p_k)
+                continue
+            m_pos = pos_by_pair.get(p_k)
+            if m_pos and m_pos.get("id"):
+                ok_x, _ = exit_coindcx_position(str(m_pos["id"]), pair=p_k)
+                if ok_x:
+                    closed_pairs.append(p_k)
+            else:
+                clear_autotrade_active_lock(p_k, sync_sheet=True)
+                closed_pairs.append(p_k)
+
+    # Lock AutoTrade for the rest of the UTC Box trading day (resets automatically at 05:30 AM IST)
+    upd = {
+        "daily_session_locked_day": today,
+        "daily_session_locked_reason": str(reason)[:240],
+    }
+    if str(lock_type).upper() == "SL":
+        upd["daily_loss_stop_hit"] = today
+    save_autotrade_config(upd, sync_sheet=True)
+
+    # Best-effort email alert summary when 24/7 Email Alerts are enabled
+    if bool(cfg.get("email_alerts_enabled", False if is_stg else True)):
+        try:
+            import email_notifier as _en
+            _en.send_trade_email(
+                pair=closed_pairs[0] if closed_pairs else "PORTFOLIO",
+                direction="EXIT",
+                entry=0.0, stop_loss=0.0, tp1=0.0, tp2=0.0,
+                margin_inr=0.0, leverage=1,
+                zone=f"Daily {lock_type} Guard",
+                kind="DAILY_LOCK",
+                note=f"Closed {len(closed_pairs)} AutoTrade position(s): {', '.join(closed_pairs) or 'none'}. {reason}",
+                strategy_name=f"Box Theory Sweep (v{_REQUIRED_DAEMON_VERSION} AutoTrade)",
+                strategy_id="box_theory",
+                trigger_reason=reason,
+            )
+        except Exception:
+            pass
+    return len(closed_pairs), closed_pairs
+
+
+def check_live_daily_loss_stop(wallet: dict | None = None, live_positions: list | None = None) -> tuple[bool, str, dict]:
     """
     Live & Staging-Paper Daily Discipline Guard (Box trading day 05:30 AM IST -> 05:30 AM IST / 00:00 UTC):
-      1. Strategy #1 (`box_fixed_rr`) Daily TP/SL Lock: once 1 trade resolves (TP hit OR SL hit), locks
-         new AutoTrades until 05:30 AM IST Box refresh (00:00 UTC) (or manual Sidebar Unlock).
-      2. Hard 5% Daily Wallet Loss Stop safety floor on both Main Live Wallet and Staging Paper Wallet.
+      1. Daily Profit Target (`daily_profit_target_pct`, default 10.0%): exits ALL AutoTrade positions &
+         locks AutoTrade for the day when unrealized PnL >= +X% of day's Futures wallet.
+      2. Daily Loss Stop (`daily_loss_limit_pct`, default 5.0%): closes ALL AutoTrade positions &
+         locks AutoTrade for the day when realized/overall wallet loss >= X% of day's Futures wallet.
+      3. Strategy #1 (`box_fixed_rr`) & `box_theory` Daily Lock: blocks new AutoTrades until 05:30 AM IST
+         (or manual Sidebar Unlock) once locked for the day.
     """
     import strategies as _strategies
-    pct = float(getattr(_strategies, "DAILY_WALLET_LOSS_STOP_PCT", 5.0) or 5.0)
     today = get_box_trading_day_str()
     cfg = get_autotrade_config()
     session = get_daily_session_settings(cfg)
+    _default_loss_pct = float(getattr(_strategies, "DAILY_WALLET_LOSS_STOP_PCT", DEFAULT_DAILY_LOSS_LIMIT_PCT) or DEFAULT_DAILY_LOSS_LIMIT_PCT)
+    _raw_loss_p = cfg.get("daily_loss_limit_pct")
+    loss_pct = float(_default_loss_pct if _raw_loss_p is None else _raw_loss_p)
+    loss_pct = max(0.0, min(50.0, loss_pct))
+    _raw_prof_p = cfg.get("daily_profit_target_pct")
+    profit_pct = float(DEFAULT_DAILY_PROFIT_TARGET_PCT if _raw_prof_p is None else _raw_prof_p)
+    profit_pct = max(0.0, min(100.0, profit_pct))
     if session["enabled"]:
-        pct = session["loss_pct"]
+        loss_pct = session["loss_pct"]
 
     auto_mode = _strategies.resolve_autotrade_mode(cfg.get("autotrade_strategy_mode"))
     sess_locked_day = str(cfg.get("daily_session_locked_day") or "")
@@ -7754,19 +8078,22 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
         save_autotrade_config({"daily_session_locked_day": "", "daily_session_locked_reason": ""})
         sess_locked_day = ""
     _day_lock_mode = (not session["enabled"]) and (
-        auto_mode in ("box_fixed_rr", getattr(_strategies, "ROUTER_MODE_ID", "weekly_auto_router")) or bool(cfg.get("one_trade_per_day"))
+        auto_mode in ("box_theory", "box_fixed_rr", getattr(_strategies, "ROUTER_MODE_ID", "weekly_auto_router")) or bool(cfg.get("one_trade_per_day"))
     )
     if _day_lock_mode and sess_locked_day == today:
-        lock_reason = str(cfg.get("daily_session_locked_reason") or "Daily TP/SL Trade Completed")
-        is_tp_lock = ("TP" in lock_reason.upper()) or ("TARGET" in lock_reason.upper())
+        lock_reason = str(cfg.get("daily_session_locked_reason") or "Daily TP/SL Limit Hit")
+        is_tp_lock = ("TP" in lock_reason.upper()) or ("PROFIT" in lock_reason.upper()) or ("TARGET" in lock_reason.upper())
+        _hdr = "Daily Profit Target Lock" if is_tp_lock else "Daily Loss Stop Lock"
         return True, (
-            f"Box Fixed 1:3 R:R Daily Lock ({lock_reason}): 1 resolved trade completed for {today}. "
-            f"AutoTrade is locked until 05:30 AM IST Box refresh (00:00 UTC) (or click 'Unlock AutoTrade' in sidebar)."
+            f"{_hdr} ({lock_reason}): AutoTrade is locked for {today} until 05:30 AM IST Box refresh (00:00 UTC) "
+            f"(or click 'Unlock AutoTrade' in sidebar)."
         ), {
             "date": today,
             "daily_session_locked": True,
             "lock_type": "TP" if is_tp_lock else "SL",
             "lock_reason": lock_reason,
+            "profit_pct": profit_pct,
+            "loss_pct": loss_pct,
         }
     is_stg_paper = (
         isinstance(wallet, dict) and bool(wallet.get("is_paper_wallet"))
@@ -7787,25 +8114,34 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
             save_autotrade_config({"paper_daily_start_wallet": ds, "daily_loss_stop_hit": ""})
         start = float(ds["inr"])
         loss = start - cur
-        limit = start * pct / 100.0
+        limit = start * loss_pct / 100.0
+        profit_limit = start * profit_pct / 100.0
+        unreal_pnl = _compute_autotrade_unrealized_pnl_inr(cfg, live_positions=None, is_paper=True)
         info = {
             "date": today, "day_start_inr": start, "current_inr": cur,
-            "loss_inr": round(loss, 2), "limit_inr": round(limit, 2), "is_paper_wallet": True,
+            "loss_inr": round(loss, 2), "limit_inr": round(limit, 2),
+            "unrealized_pnl_inr": unreal_pnl, "profit_limit_inr": round(profit_limit, 2),
+            "loss_pct": loss_pct, "profit_pct": profit_pct, "is_paper_wallet": True,
         }
         _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Staging Paper")
         if _tgt_hit:
-            return True, _tgt_msg, {**info, "daily_target_hit": True}
-        if loss >= limit:
+            return True, _tgt_msg, {**info, "daily_target_hit": True, "lock_type": "TP"}
+        if profit_pct > 0 and profit_limit > 0 and (unreal_pnl >= profit_limit or (auto_mode == "box_theory" and (cur - start) >= profit_limit)):
+            return True, (
+                f"Daily Profit Target Hit (+{profit_pct:.1f}% Staging Paper): Unrealized PnL ₹{unreal_pnl:,.2f} "
+                f"(target ₹{profit_limit:,.2f} of day-start ₹{start:,.2f}). Exiting all AutoTrade positions for {today}."
+            ), {**info, "daily_profit_target_hit": True, "daily_session_locked": True, "lock_type": "TP"}
+        if loss_pct > 0 and loss >= limit:
             if cfg.get("daily_loss_stop_hit") != today:
                 save_autotrade_config({"daily_loss_stop_hit": today})
             return True, (
-                f"5% Daily Loss Stop (Staging Paper): paper wallet down ₹{loss:,.2f} today "
+                f"{loss_pct:g}% Daily Loss Stop (Staging Paper): paper wallet down ₹{loss:,.2f} today "
                 f"(start ₹{start:,.2f} -> now ₹{cur:,.2f}, limit ₹{limit:,.2f}). "
-                f"Paper AutoTrade is locked until 05:30 AM IST Box refresh (00:00 UTC) (or click 'Unlock AutoTrade' in sidebar)."
-            ), info
+                f"Closing all AutoTrade trades & locked until 05:30 AM IST Box refresh (00:00 UTC) (or click 'Unlock AutoTrade' in sidebar)."
+            ), {**info, "daily_loss_hit": True, "lock_type": "SL"}
         if cfg.get("daily_loss_stop_hit") == today:
             save_autotrade_config({"daily_loss_stop_hit": ""})
-        return False, f"Staging paper daily loss ₹{max(loss, 0):,.2f} / limit ₹{limit:,.2f}", info
+        return False, f"Staging paper daily loss ₹{max(loss, 0):,.2f}/₹{limit:,.2f} | unreal ₹{unreal_pnl:+,.2f}/₹{profit_limit:,.2f}", info
 
     w = wallet if isinstance(wallet, dict) else fetch_coindcx_futures_balance()
     if not (isinstance(w, dict) and w.get("is_live_api")):
@@ -7819,21 +8155,33 @@ def check_live_daily_loss_stop(wallet: dict | None = None) -> tuple[bool, str, d
         save_autotrade_config({"daily_start_wallet": ds, "daily_loss_stop_hit": ""})
     start = float(ds["inr"])
     loss = start - cur
-    limit = start * pct / 100.0
-    info = {"date": today, "day_start_inr": start, "current_inr": cur, "loss_inr": round(loss, 2), "limit_inr": round(limit, 2)}
+    limit = start * loss_pct / 100.0
+    profit_limit = start * profit_pct / 100.0
+    unreal_pnl = _compute_autotrade_unrealized_pnl_inr(cfg, live_positions=live_positions, is_paper=False)
+    info = {
+        "date": today, "day_start_inr": start, "current_inr": cur,
+        "loss_inr": round(loss, 2), "limit_inr": round(limit, 2),
+        "unrealized_pnl_inr": unreal_pnl, "profit_limit_inr": round(profit_limit, 2),
+        "loss_pct": loss_pct, "profit_pct": profit_pct,
+    }
     _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Live")
     if _tgt_hit:
-        return True, _tgt_msg, {**info, "daily_target_hit": True}
-    if loss >= limit:
+        return True, _tgt_msg, {**info, "daily_target_hit": True, "lock_type": "TP"}
+    if profit_pct > 0 and profit_limit > 0 and (unreal_pnl >= profit_limit or (auto_mode == "box_theory" and (cur - start) >= profit_limit)):
+        return True, (
+            f"Daily Profit Target Hit (+{profit_pct:.1f}%): Unrealized PnL ₹{unreal_pnl:,.2f} "
+            f"(target ₹{profit_limit:,.2f} of day-start ₹{start:,.2f}). Exiting all AutoTrade positions for {today}."
+        ), {**info, "daily_profit_target_hit": True, "daily_session_locked": True, "lock_type": "TP"}
+    if loss_pct > 0 and loss >= limit:
         if cfg.get("daily_loss_stop_hit") != today:
             save_autotrade_config({"daily_loss_stop_hit": today})
         return True, (
-            f"5% Daily Loss Stop: wallet down ₹{loss:,.2f} today (start ₹{start:,.2f} -> now ₹{cur:,.2f}, "
-            f"limit ₹{limit:,.2f}). Locked until 05:30 AM IST Box refresh (00:00 UTC) — click 'Unlock AutoTrade' in the sidebar if you transferred funds out."
-        ), info
+            f"{loss_pct:g}% Daily Loss Stop: wallet down ₹{loss:,.2f} today (start ₹{start:,.2f} -> now ₹{cur:,.2f}, "
+            f"limit ₹{limit:,.2f}). Closing all AutoTrade trades & locked until 05:30 AM IST Box refresh (00:00 UTC) — click 'Unlock AutoTrade' in the sidebar if you transferred funds out."
+        ), {**info, "daily_loss_hit": True, "lock_type": "SL"}
     if cfg.get("daily_loss_stop_hit") == today:
         save_autotrade_config({"daily_loss_stop_hit": ""})
-    return False, f"Daily loss ₹{max(loss, 0):,.2f} / limit ₹{limit:,.2f}", info
+    return False, f"Daily loss ₹{max(loss, 0):,.2f}/₹{limit:,.2f} | unreal ₹{unreal_pnl:+,.2f}/₹{profit_limit:,.2f}", info
 
 
 def compute_wallet_capped_margin(
@@ -8116,7 +8464,8 @@ def execute_autotrade_two_entry_signal(
                     f"Reserving final portfolio slot for Box Theory Sweep; skipping correlated EMA trade on {pair}."
                 ), {"strategy_id": sig_strat_id, "open_ema_slots": open_ema_cnt}
     _is_mtf_split_sig = sig_strat_id in getattr(_strat_mod, "MTF_EMA50_STRATEGIES", ("mtf_ema50_1d_4h_1h",))
-    if (not _is_mtf_split_sig) and ((daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG")):
+    _is_single_tp_sig = bool(sig.get("single_tp_only")) or str(sig.get("signal_kind") or "") == "BROKEN_BOX_RETEST"
+    if (not _is_mtf_split_sig) and (not _is_single_tp_sig) and ((daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG")):
         return False, (
             f"Daily Bias Guard: {pair} Daily Bias is {daily_bias}, blocking counter-trend {norm_dir} AutoTrade."
         ), {"daily_bias": daily_bias, "direction": norm_dir}
@@ -8157,7 +8506,7 @@ def execute_autotrade_two_entry_signal(
 
     raw_e2 = float(sig.get("entry2_sweep") or 0.0)
     has_second_entry = False  # Entry 2 removed: 100% Single-Slot Maker Limit sizing on Entry 1
-    if is_fixed_rr_strat or _is_mtf_split_sig:
+    if is_fixed_rr_strat or _is_mtf_split_sig or _is_single_tp_sig:
         entry1_px = format_order_price(pair, float(sig["entry"]))
         entry2_px = 0.0
         sl_px = format_order_price(pair, float(sig["stop_loss"]))
@@ -8304,14 +8653,18 @@ def execute_autotrade_two_entry_signal(
         qty1 = format_order_quantity(pair, ((margin_inr * lev) / u_inr) / entry1_px)
 
     # 50% of Entry 1 quantity to book at TP1 (remaining 50% of Entry 1 rides to TP2)
-    qty1_tp1_half = 0.0 if (is_fixed_rr_strat or _is_mtf_split_sig) else format_order_quantity(pair, qty1 * 0.5)
+    qty1_tp1_half = 0.0 if (is_fixed_rr_strat or _is_mtf_split_sig or _is_single_tp_sig) else format_order_quantity(pair, qty1 * 0.5)
     _default_tp1_oid = (
         "MTF_SPLIT_4H_1D"
         if _is_mtf_split_sig
         else (
-            "FIXED_RR_FULL_TP2"
-            if is_fixed_rr_strat
-            else ("STRATEGY3_FULL_RUNNER_SL_RATCHET" if sig_strat_id == "ema9_retest" else "DAEMON_50PCT_REDUCE_AT_TP1")
+            "BOX_SINGLE_TP_ONLY"
+            if _is_single_tp_sig
+            else (
+                "FIXED_RR_FULL_TP2"
+                if is_fixed_rr_strat
+                else ("STRATEGY3_FULL_RUNNER_SL_RATCHET" if sig_strat_id == "ema9_retest" else "DAEMON_50PCT_REDUCE_AT_TP1")
+            )
         )
     )
 
@@ -8421,6 +8774,7 @@ def execute_autotrade_two_entry_signal(
                 leverage=lev,
                 usd_inr=u_inr,
                 strategy_id=sig_strat_id,
+                single_tp_only=_is_single_tp_sig,
             )
             if not sync_ok:
                 time.sleep(0.6)
@@ -8436,6 +8790,7 @@ def execute_autotrade_two_entry_signal(
                     leverage=lev,
                     usd_inr=u_inr,
                     strategy_id=sig_strat_id,
+                    single_tp_only=_is_single_tp_sig,
                 )
             lock_obj = (sync_details or {}).get("lock")
             if not lock_obj:

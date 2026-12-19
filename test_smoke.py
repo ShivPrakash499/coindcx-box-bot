@@ -1814,17 +1814,17 @@ def test_16_three_tier_main_staging_experiment_parity():
 
 
 def test_17_paper_trading_journal_fixes():
-    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v38 Tag)...")
+    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v39 Tag)...")
     import tempfile
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 38, f"Expected v38, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 39, f"Expected v39, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
         list(sl.STAGING_TRADES_HEADERS),
-        ["2026-11-26 06:01:07 IST", "B-APT_USDT", "SHORT", "0.376", "0.3883", "0.3679", "0.3484", "200", "802.47", "10x", "", "", "PAPER_AUTOTRADE_OPEN", "Strategy 1", "[v38] open", "", "", "", "", "18499.48", ""],
+        ["2026-11-26 06:01:07 IST", "B-APT_USDT", "SHORT", "0.376", "0.3883", "0.3679", "0.3484", "200", "802.47", "10x", "", "", "PAPER_AUTOTRADE_OPEN", "Strategy 1", "[v39] open", "", "", "", "", "18499.48", ""],
     ]
     updated_cells = []
     appended_rows = []
@@ -1897,7 +1897,7 @@ def test_17_paper_trading_journal_fixes():
                 "active_trade_lock": None,
             })
 
-            # Open 2 paper trades via register_app_trade_lock -> verify [v38] tag stamped
+            # Open 2 paper trades via register_app_trade_lock -> verify [v39] tag stamped
             eng.register_app_trade_lock(
                 pair="B-ETH_USDT", direction="SHORT", entry=1700.0, tp1=1680.0, tp2=1650.0, stop_loss=1750.0,
                 margin_inr=5000.0, leverage=10, qty1=0.3, mode="Staging Paper AutoTrade (Live Market)",
@@ -1908,7 +1908,7 @@ def test_17_paper_trading_journal_fixes():
                 margin_inr=5000.0, leverage=10, qty1=160.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="ema50_200",
             )
-            assert len(opened_payloads) == 2 and all("[v38]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
+            assert len(opened_payloads) == 2 and all("[v39]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
 
             # Age BOTH filled paper locks to 10 hours old (> 8h) -> MUST NOT be silently evicted!
             cfg_now = eng.get_autotrade_config()
@@ -1935,7 +1935,7 @@ def test_17_paper_trading_journal_fixes():
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
             assert len(closed_payloads) == 2, closed_payloads
-            assert all("[STAGING PAPER | v38]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
+            assert all("[STAGING PAPER | v39]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
             # Verify paper_wallet_inr settled BOTH trades accurately!
             expected_net = round(sum(float(cp["net_pnl_inr"]) for cp in closed_payloads), 2)
             cfg_end = eng.get_autotrade_config()
@@ -2033,7 +2033,7 @@ def test_18_broken_box_acceptance_guard_and_shifted_flip():
     assert brk_sl["sl_broken"] is True and brk_sl["reconfig"]["state"] == "SHIFTED_DOWN"
     assert abs(brk_sl["reconfig"]["RH"] - dn_box["SL"]) < 1e-6 and abs(brk_sl["reconfig"]["SH"] - dn_box["RL"]) < 1e-6
 
-    # 5. evaluate_signal(allow_box_flip=False) stays NEUTRAL (AutoTrade safe); allow_box_flip=True emits Manual-Only BOX_FLIP
+    # 5. v39 Rule 2: 15m closes only above RH (below SH) are NOT broken under strict 30m rule in evaluate_signal!
     flip_df = pd.DataFrame(
         [{"open": 0.0565, "high": 0.0570, "low": 0.0564, "close": 0.0568, "EMA50": 0.0558, "timestamp": 1795600000000 + i * 900000} for i in range(6)]
         + [
@@ -2042,17 +2042,14 @@ def test_18_broken_box_acceptance_guard_and_shifted_flip():
         ]
     )
     with patch.object(strat, "_closed_15m", return_value=flip_df):
-        sig_at_off = s1.evaluate_signal("B-DOGE_USDT", doge_box, 10000.0, 10, 90.0, allow_box_flip=False)
-        assert sig_at_off["signal"] == "NEUTRAL" and sig_at_off.get("shifted_box", {}).get("state") == "SHIFTED_UP"
-        sig_man_flip = s1.evaluate_signal("B-DOGE_USDT", doge_box, 10000.0, 10, 90.0, allow_box_flip=True)
-        assert sig_man_flip["signal"] == "LONG" and sig_man_flip.get("signal_kind") == "BOX_FLIP"
-        assert sig_man_flip.get("is_box_flip") is True and sig_man_flip.get("manual_only") is True
-        pl_flip = s1.plan_setups("B-DOGE_USDT", doge_box, 0.05675, 10000.0, 10, 90.0)
-        assert pl_flip["BUY"]["is_box_flip"] is True and pl_flip["SELL"].get("box_broken_warning") is True
+        sig_intact = s1.evaluate_signal("B-DOGE_USDT", doge_box, 10000.0, 10, 90.0, allow_box_flip=False)
+        assert sig_intact["signal"] == "NEUTRAL" and sig_intact.get("shifted_box") is None, sig_intact
 
-    # 6. execute_autotrade_two_entry_signal hard-blocks `is_box_flip` for AutoTrade
+    # 6. Manual-Only is_box_flip guard remains enforced in execute_autotrade_two_entry_signal
     ok_blk, msg_blk, _ = eng.execute_autotrade_two_entry_signal(
-        pair="B-DOGE_USDT", sig=sig_man_flip, single_trade_margin_inr=5000.0, leverage=10, usd_inr=90.0,
+        pair="B-DOGE_USDT",
+        sig={"signal": "LONG", "strategy_id": "box_theory", "is_box_flip": True, "manual_only": True, "entry": 0.05675, "stop_loss": 0.055, "tp1": 0.058, "tp2": 0.060},
+        single_trade_margin_inr=5000.0, leverage=10, usd_inr=90.0,
     )
     assert (not ok_blk) and ("Manual-Only Continuation/Flip Guard" in msg_blk), (ok_blk, msg_blk)
 
@@ -2710,7 +2707,8 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
             rb_def_ok, rb_def_msg, cfg_def = eng.rebalance_staging_paper_wallet_if_due(today_override="2026-12-08")
             assert not rb_def_ok and cfg_def.get("paper_pending_morning_reset") is True, (rb_def_ok, rb_def_msg, cfg_def)
 
-            # Now overnight trade hits TP2 ($67.0) -> settles profit AND auto-executes deferred morning reset!
+            # Now overnight trade hits TP2 ($67.0) -> disable +10% early profit guard for this legacy TP2 deferred-reset check
+            eng.save_autotrade_config({"daily_profit_target_pct": 0.0})
             with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 67.0}), \
                  patch.object(eng, "_check_recent_15m_tp1_touch_and_prev_hl", return_value=(False, None, None)):
                 mon_after = eng.get_active_portfolio_trade_status(manage_exchange=True)
@@ -2761,7 +2759,7 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
         "rebalance_staging_paper_wallet_if_due",
         "btn_staging_rebalance_30k",
         "btn_staging_fresh_reset_30k",
-        "AutoTrade (1-Slot • 5x)",
+        "AutoTrade (v39 Box Sweep)",
         "Enable AutoTrade (1-Coin • 5x Maker Limit)",
         "Paper AutoTrade (1-Coin • 5x)",
     ):
@@ -3821,7 +3819,7 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     assert "v37_clean_ui_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert sm.MANUAL_SIGNAL_STRATEGIES == ("box_theory",), sm.MANUAL_SIGNAL_STRATEGIES
     assert list(st_mod.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES.keys()) == ["eth_solo", "top4_highbeta"]
-    assert [k for k, _ in st_mod.UI_BACKTEST_MODE_CHOICES] == ["mtf_ema50_1d_4h_1h", "box_theory"]
+    assert [k for k, _ in st_mod.UI_BACKTEST_MODE_CHOICES] == ["box_theory", "mtf_ema50_1d_4h_1h"]
 
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
@@ -3900,19 +3898,23 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     ]
     df_brk_v23 = pd.DataFrame(brk_recs)
     with patch.object(st_mod, "_closed_15m", return_value=df_brk_v23):
-        # AutoTrade safety (`allow_box_flip=False`): stays NEUTRAL
-        sig_at_safe = s_box.evaluate_signal("B-RENDER_USDT", brk_box, 10000.0, 5, 90.0, allow_box_flip=False)
-        assert sig_at_safe["signal"] == "NEUTRAL", sig_at_safe
-        # Manual v23 mode (`allow_box_flip=True`): emits Setup 0 BREAKOUT_CONTINUATION with Single-Slot (entry2_sweep=0.0) & manual_only=True
-        sig_v23_man = s_box.evaluate_signal("B-RENDER_USDT", brk_box, 10000.0, 5, 90.0, allow_box_flip=True)
-        assert sig_v23_man["signal"] == "LONG" and sig_v23_man["signal_kind"] == "BREAKOUT_CONTINUATION", sig_v23_man
-        assert sig_v23_man["manual_only"] is True and sig_v23_man["is_box_flip"] is True
-        assert float(sig_v23_man["entry2_sweep"]) == 0.0, sig_v23_man
+        # Under v39 Rules 2 & 3: broken box uses 2 consecutive 30m closes > SH, NO old Setup 0 manual_only flag
+        sig_brk_v39 = s_box.evaluate_signal("B-RENDER_USDT", brk_box, 10000.0, 5, 90.0, allow_box_flip=False)
+        assert sig_brk_v39["shifted_box"] is not None and sig_brk_v39["shifted_box"]["state"] == "SHIFTED_UP", sig_brk_v39
+        assert sig_brk_v39["shifted_box"]["strict_30m"] is True
+        # Retest close (1.597) held above new RL (SH=1.594) after dipping <= 1.594 (low=1.589 >= RH=1.580) -> BROKEN_BOX_RETEST LONG!
+        assert sig_brk_v39["signal"] == "LONG" and sig_brk_v39["signal_kind"] == "BROKEN_BOX_RETEST", sig_brk_v39
+        assert sig_brk_v39["single_tp_only"] is True and sig_brk_v39["manual_only"] is False and sig_brk_v39["is_box_flip"] is False
+        assert abs(sig_brk_v39["stop_loss"] - eng.round_asset_price(1.580 * 0.995, 1.580)) < 1e-4, sig_brk_v39
+        assert sig_brk_v39["tp1"] == sig_brk_v39["tp2"] > sig_brk_v39["entry"], sig_brk_v39
 
-    # AutoTrade strictly rejects `box_theory` under v37 mode AND hard-blocks `manual_only=True`
+    # AutoTrade strictly rejects `manual_only=True` signals
+    assert sm._autotrade_signal_eligible("box_theory", "LONG", "box_theory", "B-ETH_USDT") is True
     assert sm._autotrade_signal_eligible("box_theory", "LONG", "mtf_ema50_1d_4h_1h", "B-ETH_USDT") is False
     ok_blk_v23, msg_blk_v23, _ = eng.execute_autotrade_two_entry_signal(
-        pair="B-RENDER_USDT", sig=sig_v23_man, single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
+        pair="B-RENDER_USDT",
+        sig={**sig_brk_v39, "manual_only": True, "is_box_flip": True},
+        single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
     )
     assert (not ok_blk_v23) and ("Manual-Only" in msg_blk_v23), (ok_blk_v23, msg_blk_v23)
 
@@ -3922,19 +3924,22 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
         bt_v23 = s_box.backtest_entry(10, brk_recs[10], brk_ctx, brk_recs)
         assert bt_v23 is not None and bt_v23["direction"] == "LONG" and float(bt_v23["entry2_sweep"]) == 0.0, bt_v23
 
-    # 3. Decluttered UI audit in app.py: v37 AutoTrade + v23 Manual toggle present; all legacy UI strategies removed!
+    # 3. Decluttered UI audit in app.py: v39 Box AutoTrade sidebar controls + archived backup/mtf-v38 note!
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
         app_src = f_app.read()
     for must_have in (
         "Enable Manual Trade (v23 Box Sweep)",
-        "UI_MTF_AUTOTRADE_UNIVERSE_CHOICES",
+        "AutoTrade Margin (INR)",
+        "Max Trades",
+        "Daily Profit %",
+        "Daily Loss %",
+        "backup/mtf-v38",
         "UI_BACKTEST_MODE_CHOICES",
         "Manual Trade is Currently OFF",
-        "v37 MTF 50 EMA Watchlist Matrix",
-        "v23 Box Theory Sweep",
-        "migrate_v37_clean_ui_if_needed",
+        "v39 Box Sweep AutoTrade Watchlist Matrix",
+        "migrate_v39_box_auto_rules_if_needed",
     ):
-        assert must_have in app_src, f"Missing expected v37/v23 UI marker in app.py: {must_have}"
+        assert must_have in app_src, f"Missing expected v39 UI marker in app.py: {must_have}"
     for must_not_have in (
         "15m 21 EMA + VWAP",
         "All 3 Strategies",
@@ -4173,7 +4178,7 @@ def test_33_gcp_headless_daemon_heartbeat_and_lock_guard():
         cyc = scanner.run_one_cycle(deployment="main", pairs_override=["B-ETH_USDT"], dry_run=True, publish_heartbeat=False)
     assert not cyc.get("error"), cyc
     assert seen_thread_names == [f"CryptoTradeAssistantDaemon_v{eng._REQUIRED_DAEMON_VERSION}"], seen_thread_names
-    assert seen_strat_ids == [["mtf_ema50_1d_4h_1h"]], seen_strat_ids
+    assert seen_strat_ids == [["box_theory"]], seen_strat_ids
 
     # 6. Static checks on app.py watchdog, Playwright workflow, and GCP installer scripts
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f:
@@ -4189,6 +4194,196 @@ def test_33_gcp_headless_daemon_heartbeat_and_lock_guard():
         assert os.path.exists(os.path.join(ROOT_DIR, rel_p)), f"Missing {rel_p}"
 
     print("  -> PASS: GCP 24/7 Headless Daemon, Direct Egress, Heartbeat Failover & No-Orphan Live Lock Guard verified!")
+
+
+def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
+    print("[34/34] Verifying v39 Box AutoTrade (No 2.2 EMA50, 2x30m Broken Box, 30d Single TP, Pre-Shift 0.5% SL, +10%/-5% Daily Exit & Sidebar Controls)...")
+    import tempfile
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as st_mod
+    import sheets_logger as sl
+
+    assert st_mod.UI_AUTOTRADE_MODE == "box_theory"
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_disable_daily_ema50_touch"] is True
+    for k in ("max_concurrent_trades", "daily_profit_target_pct", "daily_loss_limit_pct", "v39_box_auto_rules_migrated"):
+        assert k in eng._DURABLE_AUTOTRADE_KEYS, f"Missing durable key {k}"
+    for k in ("max_concurrent_trades", "daily_profit_target_pct", "daily_loss_limit_pct"):
+        assert k in eng._UI_SYNCED_AUTOTRADE_KEYS, f"Missing GCP-synced UI key {k}"
+
+    # 1. 30-day next sweep/rejection levels (`NEXT_SH_30D` / `NEXT_SL_30D`)
+    rows_30 = []
+    base_ts = 1760000000000
+    for d_i in range(30):
+        hi = 100.0
+        lo = 90.0
+        if d_i == 5:
+            hi, lo = 112.0, 82.0   # Outer 30d pivot high & low
+        elif d_i == 10:
+            hi, lo = 108.0, 85.0   # Nearest 30d rejection/sweep high above SH (102.5) & low below SL (88.0)
+        elif d_i == 15:
+            hi, lo = 102.5, 88.0   # Forms SH (102.5) and SL (88.0)
+        elif d_i == 29:
+            hi, lo = 100.5, 89.5   # Yesterday RH/RL
+        rows_30.append({"timestamp": base_ts + d_i * 86400000, "open": 95.0, "high": hi, "low": lo, "close": 95.0})
+    sw = eng.compute_box_swing_levels(pd.DataFrame(rows_30))
+    assert abs(sw["SH"] - 102.5) < 1e-6 and abs(sw["SL"] - 88.0) < 1e-6, sw
+    assert abs(sw["NEXT_SH_30D"] - 108.0) < 1e-6, sw
+    assert abs(sw["NEXT_SL_30D"] - 85.0) < 1e-6, sw
+
+    # 2. Rule 2: STRICTLY two consecutive closed 30m candles beyond SH / SL
+    rh, rl, sh, sl_lvl = 100.0, 90.0, 102.5, 88.0
+    only_1_up = [{"close": 101.0}, {"close": 103.0}, {"close": 102.0}]
+    non_consec = [{"close": 103.0}, {"close": 101.5}, {"close": 103.2}]
+    two_consec_up = [{"close": 101.0}, {"close": 102.6}, {"close": 103.1}]
+    two_consec_dn = [{"close": 89.0}, {"close": 87.9}, {"close": 87.5}]
+    assert st_mod._check_30m_box_breakout(only_1_up, sh, sl_lvl)[:2] == (False, False)
+    assert st_mod._check_30m_box_breakout(non_consec, sh, sl_lvl)[:2] == (False, False)
+    assert st_mod._check_30m_box_breakout(two_consec_up, sh, sl_lvl)[:2] == (True, False)
+    assert st_mod._check_30m_box_breakout(two_consec_dn, sh, sl_lvl)[:2] == (False, True)
+
+    s_box = st_mod.BoxTheorySweep()
+    lvl_up = {
+        "RH": 100.0, "RL": 90.0, "MID": 95.0, "SH": 102.5, "SL": 88.0,
+        "NEXT_SH_30D": 108.0, "NEXT_SL_30D": 85.0,
+        "EMA50": 96.0, "EMA200": 94.0, "daily_close": 95.0, "trend_bias": "BEARISH",
+    }
+
+    # 3. Rule 1: Daily 50 EMA Pullback Reversal (2.2) MUST NOT fire!
+    ema_touch_15m = pd.DataFrame([
+        {"open": 95.0, "high": 95.5, "low": 94.8, "close": 95.2, "EMA50": 95.0, "EMA9": 95.1, "ATR14": 0.5, "timestamp": 1795600000000},
+        {"open": 95.2, "high": 96.2, "low": 95.1, "close": 95.8, "EMA50": 95.0, "EMA9": 95.3, "ATR14": 0.5, "timestamp": 1795600900000},
+        {"open": 95.8, "high": 96.1, "low": 95.0, "close": 95.1, "EMA50": 95.0, "EMA9": 95.2, "ATR14": 0.5, "timestamp": 1795601800000},
+    ])
+    with patch.object(st_mod, "_closed_15m", return_value=ema_touch_15m), \
+         patch.object(st_mod, "_closed_30m", return_value=pd.DataFrame([{"close": 95.0}, {"close": 95.1}])):
+        sig_no_ema = s_box.evaluate_signal("B-ETH_USDT", {**lvl_up, "EMA50": 96.0, "EMA200": 98.0, "daily_close": 95.0, "trend_bias": "BEARISH"}, 10000.0, 5, 90.0)
+        assert sig_no_ema["signal"] == "NEUTRAL", f"Rule 1 violated — 2.2 Daily EMA50 touch fired! {sig_no_ema}"
+
+    # 4. Rule 3 (UP): 2x 30m > SH + 15m retest of new Buy Zone [RH=100, SH=102.5] -> LONG, SL=RH*0.995 (99.5), Single TP=108.0!
+    up_15m = pd.DataFrame([
+        {"open": 102.8, "high": 103.5, "low": 102.6, "close": 103.2, "EMA50": 101.0, "EMA9": 102.5, "ATR14": 0.5, "timestamp": 1795600000000},
+        {"open": 103.2, "high": 103.3, "low": 102.0, "close": 102.4, "EMA50": 101.1, "EMA9": 102.4, "ATR14": 0.5, "timestamp": 1795600900000},
+        {"open": 102.4, "high": 103.1, "low": 102.2, "close": 102.9, "EMA50": 101.2, "EMA9": 102.6, "ATR14": 0.5, "timestamp": 1795601800000},
+    ])
+    with patch.object(st_mod, "_closed_15m", return_value=up_15m), \
+         patch.object(st_mod, "_closed_30m", return_value=pd.DataFrame([{"close": 102.9}, {"close": 103.2}])):
+        sig_up = s_box.evaluate_signal("B-ETH_USDT", lvl_up, 10000.0, 5, 90.0)
+    assert sig_up["signal"] == "LONG" and sig_up["signal_kind"] == "BROKEN_BOX_RETEST", sig_up
+    assert sig_up["single_tp_only"] is True and sig_up["tp1"] == sig_up["tp2"] == 108.0, sig_up
+    assert abs(sig_up["stop_loss"] - 99.5) < 1e-4, sig_up
+    assert sig_up["manual_only"] is False and sig_up["is_box_flip"] is False
+
+    # 5. Rule 3 (DOWN): 2x 30m < SL + 15m retest of new Sell Zone [SL=88, RL=90] -> SHORT, SL=RL*1.005 (90.45), Single TP=85.0!
+    dn_15m = pd.DataFrame([
+        {"open": 87.5, "high": 87.8, "low": 86.9, "close": 87.2, "EMA50": 89.5, "EMA9": 87.8, "ATR14": 0.5, "timestamp": 1795600000000},
+        {"open": 87.2, "high": 88.4, "low": 87.1, "close": 88.1, "EMA50": 89.4, "EMA9": 87.9, "ATR14": 0.5, "timestamp": 1795600900000},
+        {"open": 88.1, "high": 88.2, "low": 87.3, "close": 87.6, "EMA50": 89.3, "EMA9": 87.8, "ATR14": 0.5, "timestamp": 1795601800000},
+    ])
+    with patch.object(st_mod, "_closed_15m", return_value=dn_15m), \
+         patch.object(st_mod, "_closed_30m", return_value=pd.DataFrame([{"close": 87.5}, {"close": 87.2}])):
+        sig_dn = s_box.evaluate_signal("B-ETH_USDT", {**lvl_up, "trend_bias": "BULLISH"}, 10000.0, 5, 90.0)
+    assert sig_dn["signal"] == "SHORT" and sig_dn["signal_kind"] == "BROKEN_BOX_RETEST", sig_dn
+    assert sig_dn["single_tp_only"] is True and sig_dn["tp1"] == sig_dn["tp2"] == 85.0, sig_dn
+    assert abs(sig_dn["stop_loss"] - 90.45) < 1e-4, sig_dn
+
+    # 6. sync_full_2entry_runner_to_position(single_tp_only=True) -> NO partial TP1 limit, exact TP=108 & SL=99.5
+    tpsl_seen = []
+    placed_seen = []
+    mock_pos = [{"id": "p_brk_1", "pair": "B-ETH_USDT", "direction": "LONG", "quantity": 1.0, "entry_price": 102.9, "mark_price": 103.0, "leverage": 5, "locked_margin_inr": 2000.0}]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=False), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(eng, "fetch_coindcx_active_positions", return_value=mock_pos), \
+             patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+             patch.object(eng, "update_coindcx_position_tpsl", side_effect=lambda pid, tp_price, sl_price, pair=None: tpsl_seen.append((tp_price, sl_price)) or (True, "ok")), \
+             patch.object(eng, "place_coindcx_futures_order", side_effect=lambda **kw: placed_seen.append(kw) or (True, "ok", {})), \
+             patch("sheets_logger.log_trade_to_google_sheet", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            ok_s, _, det_s = eng.sync_full_2entry_runner_to_position(
+                pair="B-ETH_USDT", direction="LONG", entry1_px=102.9, tp1_px=108.0, tp2_px=108.0, sl_px=99.5,
+                total_margin_inr=5000.0, leverage=5, strategy_id="box_theory", single_tp_only=True,
+            )
+            assert ok_s and det_s["lock"]["tp1_order_id"] == "BOX_SINGLE_TP_ONLY", det_s
+            assert not placed_seen, f"Single-TP broken-box must NOT place a 50% TP1 partial limit! {placed_seen}"
+            assert tpsl_seen and abs(tpsl_seen[0][0] - 108.0) < 1e-4 and abs(tpsl_seen[0][1] - 99.5) < 1e-4, tpsl_seen
+
+            # 7. Migration + editable Sidebar controls (`max_concurrent_trades`, `daily_profit_target_pct`, `daily_loss_limit_pct`)
+            eng.save_autotrade_config({
+                "enabled": True,
+                "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+                "single_trade_margin_inr": 4500.0,
+                "user_custom_margin": True,
+                "v39_box_auto_rules_migrated": False,
+            })
+            ran_m, cfg_m = eng.migrate_v39_box_auto_rules_if_needed()
+            assert ran_m is True and cfg_m["autotrade_strategy_mode"] == "box_theory"
+            assert cfg_m["enabled"] is True and cfg_m["single_trade_margin_inr"] == 4500.0
+            assert cfg_m["daily_profit_target_pct"] == 10.0 and cfg_m["daily_loss_limit_pct"] == 5.0
+            assert eng.migrate_v39_box_auto_rules_if_needed()[0] is False  # idempotent
+
+            eng.save_autotrade_config({"max_concurrent_trades": 3, "daily_profit_target_pct": 10.0, "daily_loss_limit_pct": 5.0})
+            assert eng.get_effective_max_concurrent_trades() == 3
+
+            # 8. Rule 4a: +10% Unrealized PnL exits ALL AutoTrade positions (NOT manual!), locks day as TP!
+            today = eng.get_box_trading_day_str()
+            locks_3 = {
+                "B-ETH_USDT": {"pair": "B-ETH_USDT", "direction": "LONG", "entry": 100.0, "stop_loss": 95.0, "tp1": 110.0, "tp2": 110.0, "opened_ts": time.time() - 600, "is_live_exchange": True, "is_manual": False, "tp1_order_id": "BOX_SINGLE_TP_ONLY"},
+                "B-SOL_USDT": {"pair": "B-SOL_USDT", "direction": "LONG", "entry": 50.0, "stop_loss": 47.0, "tp1": 55.0, "tp2": 55.0, "opened_ts": time.time() - 600, "is_live_exchange": True, "is_manual": False, "tp1_order_id": "BOX_SINGLE_TP_ONLY"},
+                "B-XRP_USDT": {"pair": "B-XRP_USDT", "direction": "LONG", "entry": 1.0, "stop_loss": 0.9, "tp1": 1.2, "tp2": 1.2, "opened_ts": time.time() - 600, "is_live_exchange": True, "is_manual": True, "mode": "Manual Execute"},
+            }
+            eng.save_autotrade_config({
+                "daily_start_wallet": {"date": today, "inr": 10000.0},
+                "daily_session_locked_day": "", "daily_session_locked_reason": "", "daily_loss_stop_hit": "",
+                "active_trade_locks": locks_3, "active_trade_lock": locks_3["B-ETH_USDT"],
+                "email_alerts_enabled": False,
+            })
+            live_3 = [
+                {"id": "id_eth", "pair": "B-ETH_USDT", "direction": "LONG", "pnl_inr": 600.0},
+                {"id": "id_sol", "pair": "B-SOL_USDT", "direction": "LONG", "pnl_inr": 450.0},  # Total AutoTrade unreal = +1,050 >= 10% (1,000)!
+                {"id": "id_xrp", "pair": "B-XRP_USDT", "direction": "LONG", "pnl_inr": 200.0},  # Manual trade -> MUST NOT BE EXITED!
+            ]
+            exited_ids = []
+            w_10k = {"is_live_api": True, "total_inr": 10000.0, "available_inr": 5000.0}
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=live_3), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_10k), \
+                 patch.object(eng, "exit_coindcx_position", side_effect=lambda pid, pair=None: (exited_ids.append(pair), eng.clear_autotrade_active_lock(pair), (True, "ok"))[-1]):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert set(exited_ids) == {"B-ETH_USDT", "B-SOL_USDT"}, f"Must exit ONLY AutoTrade positions on +10% unreal! {exited_ids}"
+            assert "B-XRP_USDT" in eng._get_active_locks_map(), "Manual trade MUST NOT be closed by daily profit exit!"
+            blk_tp, _, info_tp = eng.check_live_daily_loss_stop(w_10k)
+            assert blk_tp is True and info_tp.get("lock_type") == "TP", info_tp
+
+            # 9. Rule 4b: -5% Realized/Overall wallet loss closes ALL AutoTrade positions (NOT manual!), locks day as SL!
+            locks_sl = {
+                "B-DOGE_USDT": {"pair": "B-DOGE_USDT", "direction": "SHORT", "entry": 0.2, "stop_loss": 0.22, "tp1": 0.18, "tp2": 0.18, "opened_ts": time.time() - 600, "is_live_exchange": True, "is_manual": False, "tp1_order_id": "BOX_SINGLE_TP_ONLY"},
+                "B-XRP_USDT": {"pair": "B-XRP_USDT", "direction": "LONG", "entry": 1.0, "stop_loss": 0.9, "tp1": 1.2, "tp2": 1.2, "opened_ts": time.time() - 600, "is_live_exchange": True, "is_manual": True, "mode": "Manual Execute"},
+            }
+            eng.save_autotrade_config({
+                "daily_start_wallet": {"date": today, "inr": 10000.0},
+                "daily_session_locked_day": "", "daily_session_locked_reason": "", "daily_loss_stop_hit": "",
+                "active_trade_locks": locks_sl, "active_trade_lock": locks_sl["B-DOGE_USDT"],
+                "email_alerts_enabled": False,
+            })
+            live_sl = [
+                {"id": "id_doge", "pair": "B-DOGE_USDT", "direction": "SHORT", "pnl_inr": -50.0},
+                {"id": "id_xrp", "pair": "B-XRP_USDT", "direction": "LONG", "pnl_inr": 0.0},
+            ]
+            exited_sl = []
+            w_9400 = {"is_live_api": True, "total_inr": 9400.0, "available_inr": 5000.0}  # Down ₹600 = 6% >= 5% limit!
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=live_sl), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_9400), \
+                 patch.object(eng, "exit_coindcx_position", side_effect=lambda pid, pair=None: (exited_sl.append(pair), eng.clear_autotrade_active_lock(pair), (True, "ok"))[-1]):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert exited_sl == ["B-DOGE_USDT"], f"Must exit ONLY AutoTrade position on -5% realized loss! {exited_sl}"
+            assert "B-XRP_USDT" in eng._get_active_locks_map(), "Manual trade MUST NOT be closed by daily loss stop!"
+            blk_sl, _, info_sl = eng.check_live_daily_loss_stop(w_9400)
+            assert blk_sl is True and info_sl.get("lock_type") == "SL", info_sl
+
+    print("  -> PASS: v39 Box AutoTrade (No 2.2 EMA50, 2x30m Broken Box, 30d Single TP, Pre-Shift 0.5% SL, +10%/-5% Daily Exit & Sidebar Controls) verified!")
 
 
 if __name__ == "__main__":
@@ -4233,6 +4428,7 @@ if __name__ == "__main__":
     test_31_v37_only_autotrade_and_v23_manual_toggle()
     test_32_manual_orders_never_cancelled_by_daemon()
     test_33_gcp_headless_daemon_heartbeat_and_lock_guard()
+    test_34_v39_box_30m_broken_single_tp_and_daily_guards()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

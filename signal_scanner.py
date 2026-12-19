@@ -85,7 +85,7 @@ def run_one_cycle(
             summary["wallet_live"] = bool(isinstance(wallet_data, dict) and wallet_data.get("is_live_api"))
             summary["open_positions"] = len(positions_data) if isinstance(positions_data, list) else -1
 
-        # 3. Apply idempotent v37 migrations (keeps main aligned with Streamlit UI)
+        # 3. Apply idempotent v39 migrations (keeps main aligned with Streamlit UI)
         if not dry_run:
             if eng.is_staging_environment():
                 eng.migrate_staging_row2_fresh_start_if_needed()
@@ -96,8 +96,9 @@ def run_one_cycle(
             eng.migrate_recommended_autotrade_v3_if_needed()
             eng.migrate_mtf_ema50_v2_if_needed()
             eng.migrate_v37_clean_ui_if_needed()
+            eng.migrate_v39_box_auto_rules_if_needed()
 
-        # 4. Resolve v37 AutoTrade parameters
+        # 4. Resolve v39 Box Sweep AutoTrade parameters
         auto_cfg = eng.get_autotrade_config()
         _is_stg = eng.is_staging_environment()
         _def_lev = eng.get_effective_default_leverage()
@@ -107,7 +108,12 @@ def run_one_cycle(
         lev = int(auto_cfg.get("leverage") or _def_lev)
         u_inr = float(eng.get_coindcx_live_usdt_inr_rate())
         _auto_mode = strategy_registry.UI_AUTOTRADE_MODE
-        watch_pairs = list(pairs_override) if pairs_override else list(strategy_registry.mtf_allowed_autotrade_pairs())
+        if pairs_override:
+            watch_pairs = list(pairs_override)
+        elif _auto_mode == "mtf_ema50_1d_4h_1h":
+            watch_pairs = list(strategy_registry.mtf_allowed_autotrade_pairs())
+        else:
+            watch_pairs = eng.get_high_volatility_watchlist(top_n=12)
         _auto_flag = (
             False
             if dry_run
@@ -122,7 +128,7 @@ def run_one_cycle(
         summary["autotrade_enabled"] = _auto_flag
         summary["watch_pairs"] = watch_pairs
 
-        # 5. Run v37 MTF 50 EMA (1D/4H/1H) scan + active position management (4H scale-out / 1D exit)
+        # 5. Run v39 Box Sweep AutoTrade scan + active position management (incl. daily +10%/-5% exit guard)
         res = sm.scan_and_alert(
             pairs=watch_pairs,
             margin_inr=m_inr,
@@ -135,11 +141,15 @@ def run_one_cycle(
         summary["signals_processed"] = len(res)
         for r in res:
             sig = r.get("signal") or {}
-            tag = f"{sig.get('signal', '?')} ({sig.get('strategy_name', sig.get('strategy_id', 'v37'))})"
+            tag = f"{sig.get('signal', '?')} ({sig.get('strategy_name', sig.get('strategy_id', 'box_theory'))})"
             print(f"[{now_ist}] {r.get('pair', '?')} {tag} -> {r.get('message', '')}", flush=True)
 
-        # 6. Optional v23 Box Sweep Manual Trade signal alerts (NEVER AutoTraded)
-        if bool(auto_cfg.get("manual_trade_enabled", False)) and hasattr(sm, "scan_manual_trade_signals"):
+        # 6. Optional v23 Box Sweep Manual Trade signal alerts (skip duplicate scan when AutoTrade already scans box_theory)
+        if (
+            _auto_mode != "box_theory"
+            and bool(auto_cfg.get("manual_trade_enabled", False))
+            and hasattr(sm, "scan_manual_trade_signals")
+        ):
             _manual_watch = eng.get_high_volatility_watchlist(top_n=12)
             m_res = sm.scan_manual_trade_signals(
                 pairs=_manual_watch,

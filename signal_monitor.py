@@ -244,6 +244,12 @@ def _note(strategy_id: str, sig: dict) -> str:
             f"Fixed Structural SL @ ${sl_px:,.4f} (beyond SH/SL, NO breakeven trail) | "
             f"Fixed 100% 1:3 R:R Take Profit @ ${tp2:,.4f} | Daily TP/SL Lock active after exit."
         )
+    if sig.get("single_tp_only") or str(sig.get("signal_kind") or "") == "BROKEN_BOX_RETEST":
+        return (
+            f"Broken-Box Single-TP Plan (2x 30m Break): Place 100% Maker Limit @ ${e1:,.4f} | "
+            f"SL @ ${sl_px:,.4f} (0.5% from pre-shift RH/RL) | "
+            f"Single 100% Take Profit @ ${tp2:,.4f} (next 30d sweep/rejection level, no partial TP1)."
+        )
     if e2 > 0:
         return (
             f"2-Entry + Runner Plan: Enter 50% (Tranche 1) at ${e1:,.2f} and place an equal 50% Limit Order (Tranche 2) "
@@ -429,8 +435,9 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                     sid in getattr(strat_registry, "FIXED_SL_NO_TRAIL_STRATEGIES", ("box_fixed_rr",))
                     or sig.get("fixed_sl_no_trail")
                 )
+                _is_single_tp_sig = bool(sig.get("single_tp_only")) or str(sig.get("signal_kind") or "") == "BROKEN_BOX_RETEST"
                 _is_mtf_sig = sid in getattr(strat_registry, "MTF_EMA50_STRATEGIES", ())
-                if (not _is_fixed_rr_sig) and (not _is_mtf_sig) and float(sig.get("roe_tp1", 0.0)) < 3.0:
+                if (not _is_fixed_rr_sig) and (not _is_mtf_sig) and (not _is_single_tp_sig) and float(sig.get("roe_tp1", 0.0)) < 3.0:
                     results.append({**row, "message": f"skipped: TP ROE ({sig.get('roe_tp1')}%) < 3% minimum"})
                     continue
 
