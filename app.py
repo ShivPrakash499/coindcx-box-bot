@@ -951,8 +951,8 @@ elif _is_staging_env:
     st.sidebar.html(
         ui_icons.banner_3d_html(
             "ledger",
-            "STAGING PAPER — v37 MTF 50 EMA (All-Weather)",
-            "staging branch • 1D/4H/1H MTF AutoTrade • Daily 05:30 IST ₹30k reset → Staging_Trades.",
+            f"STAGING PAPER — v{_DAEMON_VERSION} MTF V1a (All-Weather)",
+            "staging branch • 1D/4H/1H MTF AutoTrade (4H ST(10,3) + 1D EMA50 • Rule A/B) • Daily 05:30 IST ₹30k reset → Staging_Trades.",
             tone="warning",
             is_light=_sb_is_light,
             compact=True,
@@ -962,18 +962,18 @@ else:
     st.sidebar.html(
         ui_icons.banner_3d_html(
             "bull",
-            "MAIN LIVE — v37 MTF 50 EMA (All-Weather)",
-            "main branch • 1D Bias + Chop • 4H Pullback & 50% Exit • 1H Sniper • Dynamic 5x/3x/2x.",
+            f"MAIN LIVE — v{_DAEMON_VERSION} MTF V1a (All-Weather)",
+            "main branch • 1D Bias + Chop • 4H ST(10,3) Scale-Out • 1D EMA50 Runner • Rule A/B • Dynamic 5x/3x/2x.",
             tone="success",
             is_light=_sb_is_light,
             compact=True,
         )
     )
 
-# v37 AutoTrade Strategy & Coin Scope card renders here (top of sidebar)
+# AutoTrade Strategy & Coin Scope card renders here (top of sidebar)
 _sb_strategy_slot = st.sidebar.container(border=True, key="sb_strategy_slot")
 _sb_strategy_slot.html(
-    f'<div style="font-size:0.86rem;font-weight:800;color:{_sb_txt};margin:0 0 2px 0;">AutoTrade — v37 MTF 50 EMA (All-Weather)</div>'
+    f'<div style="font-size:0.86rem;font-weight:800;color:{_sb_txt};margin:0 0 2px 0;">AutoTrade — v{_DAEMON_VERSION} MTF V1a (All-Weather)</div>'
 )
 
 wallet_data = dict(get_cached_balance() or {})
@@ -1194,7 +1194,7 @@ usd_inr = float(live_crypto_rate)
 
 
 def _render_mtf_tuning_inputs(prefix: str, base: dict) -> dict:
-    """Renders strictly the v37 MTF 50 EMA (1D/4H/1H) tuning parameters (no legacy strategy clutter)."""
+    """Renders strictly the active MTF V1a (1D/4H/1H) tuning parameters (no legacy strategy clutter)."""
     _lbls = strategy_registry.STRATEGY_TUNING_LABELS
     _out = {}
     _tc1, _tc2 = st.columns(2)
@@ -1254,7 +1254,7 @@ st.sidebar.markdown("---")
 st.sidebar.html(
     ui_icons.heading_3d_html(
         "autotrade",
-        "AutoTrade (v37 MTF 50 EMA)",
+        f"AutoTrade (v{_DAEMON_VERSION} MTF V1a)",
         size=24,
         font_size="1.05rem",
         text_color=_sb_txt,
@@ -1426,19 +1426,19 @@ selected_mtf_universe = _sb_strategy_slot.selectbox(
     format_func=lambda k: _ui_univ_choices.get(k, k),
     key="sidebar_mtf_universe",
     on_change=_on_sidebar_mtf_universe_change,
-    help="Coins eligible for 24/7 v37 MTF 50 EMA AutoTrade: ETH Solo (recommended, ~5% Max DD) or Top-4 High-Beta (ETH, SOL, DOGE, XRP).",
+    help=f"Coins eligible for 24/7 v{_DAEMON_VERSION} MTF V1a AutoTrade: Top-4 High-Beta (ETH, SOL, DOGE, XRP — default) or ETH Solo (conservative).",
 )
 
-with _sb_strategy_slot.expander("v37 MTF Settings", icon=":material/tune:"):
+with _sb_strategy_slot.expander(f"v{_DAEMON_VERSION} MTF Settings", icon=":material/tune:"):
     st.caption("Saved to the AutoTrade config and shared by the 24/7 daemon, Signals & Backtest.")
     _sb_tuning_new = _render_mtf_tuning_inputs("sb_tuning", _sb_tuning_saved)
-    if st.button("Save v37 Settings", key="btn_save_strategy_tuning", use_container_width=True):
+    if st.button(f"Save v{_DAEMON_VERSION} Settings", key="btn_save_strategy_tuning", use_container_width=True):
         _merged_t = dict((_auto_cfg.get("strategy_tuning") or {}))
         _merged_t.update(_sb_tuning_new)
         _merged_t["mtf_autotrade_universe"] = selected_mtf_universe
         coindcx_engine.save_autotrade_config({"strategy_tuning": _merged_t}, sync_sheet=True)
         get_cached_signals_scan.clear()
-        st.toast("v37 MTF settings saved for the AutoTrade daemon.")
+        st.toast(f"v{_DAEMON_VERSION} MTF settings saved for the AutoTrade daemon.")
 
 with _sb_strategy_slot:
     _sb_c_t1, _sb_c_t2 = st.columns(2)
@@ -1470,7 +1470,7 @@ with _sb_strategy_slot:
         format="%.2f",
         key="sidebar_single_trade_margin_input",
         on_change=_on_sidebar_margin_change,
-        help="Used by Manual v40 Box Sweep and as max margin cap for v37 MTF AutoTrade.",
+        help=f"Used by Manual v40 Box Sweep and as max margin cap for v{_DAEMON_VERSION} MTF V1a AutoTrade.",
     ))
     with st.expander("v40 Manual Box Settings", icon=":material/tune:"):
         _sb_rk1, _sb_rk2 = st.columns(2)
@@ -1574,7 +1574,7 @@ if manual_trade_enabled:
         f"`{box_risk_pct_cfg:.1f}% risk` • `+{box_buf_pct_cfg:.2f}% buf` • `+1R BE/+1.5R/+2R trail` (manual orders are never cancelled by daemon)."
     )
 else:
-    st.sidebar.caption("Manual Trade is **OFF** — only **v37 MTF 50 EMA** AutoTrade is active. Toggle ON anytime for **v40 Box Sweep** manual execution.")
+    st.sidebar.caption(f"Manual Trade is **OFF** — only **v{_DAEMON_VERSION} MTF V1a** AutoTrade is active. Toggle ON anytime for **v40 Box Sweep** manual execution.")
 
 if (
     round(float(margin_inr), 2) != round(float(_auto_cfg.get("single_trade_margin_inr", 0.0)), 2)
@@ -2930,11 +2930,11 @@ if active_section == "⚡ Signals":
             st.html(
                 ui_icons.heading_3d_html(
                     "signals",
-                    f"Active {'v39 Box Sweep' if _is_box_auto_ui else 'v37 MTF'} AutoTrade Signals ({len(active_signals)})",
+                    f"Active {'v40 Box Sweep' if _is_box_auto_ui else f'v{_DAEMON_VERSION} MTF V1a'} AutoTrade Signals ({len(active_signals)})",
                     (
-                        "No 2.2 EMA50 Touch • Broken-Box = 2x 30m >SH/<SL • Single 30d TP • Pre-Shift 0.5% SL"
+                        "No 2.2 EMA50 Touch • Broken-Box = 2x 30m >SH/<SL • Rule A/Vol • Single 30d TP • Pre-Shift 0.5% SL"
                         if _is_box_auto_ui
-                        else "MTF 50 EMA (1D Bias + Chop • 4H Pullback & 50% Exit • 1H Sniper • Dynamic 5x/3x/2x)"
+                        else "MTF V1a (1D Bias + Chop • 4H ST(10,3) Scale-Out • 1D EMA50 Runner • Rule A/B • Dynamic 5x/3x/2x)"
                     ),
                     size=24,
                     font_size="1.10rem",
@@ -2955,8 +2955,8 @@ if active_section == "⚡ Signals":
                 with st.container(border=True):
                     _trig_txt = ui_icons.strip_emojis(str(sig.get("trigger_reason") or sig.get("trigger_zone") or "")).replace("$", "&#36;")
                     _card_title = (
-                        "v39 Broken-Box Single-TP" if _is_brk_single
-                        else ("v39 Box Sweep (AutoTrade)" if _sig_sid_ui == "box_theory" else "v37 MTF 50 EMA (AutoTrade)")
+                        "v40 Broken-Box Single-TP" if _is_brk_single
+                        else ("v40 Box Sweep (AutoTrade)" if _sig_sid_ui == "box_theory" else f"v{_DAEMON_VERSION} MTF V1a (AutoTrade)")
                     )
                     st.html(
                         f"<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;'>"
@@ -3004,11 +3004,11 @@ if active_section == "⚡ Signals":
                             )
                         m1, m2, m3, m4 = st.columns(4)
                         m1.metric("Entry (1H Sniper)", fmt_px(sig["entry"]))
-                        m2.metric("50% Scale-Out", "2x 4H 50 EMA", "-> Move SL to BE")
+                        m2.metric("50% Scale-Out", "4H ST(10,3)" if str(strategy_registry.get_strategy_tuning().get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x 4H 50 EMA", "-> Move SL to BE")
                         m3.metric("50% Runner", "1D 50 EMA Close", "Macro Trend Trail")
                         m4.metric("4H Swing SL", fmt_px(sig["stop_loss"]), f"-{sig.get('roe_sl', 0)}% ROE")
                         st.button(
-                            f"Inspect {name_r} on v37 Chart",
+                            f"Inspect {name_r} on v{_DAEMON_VERSION} Chart",
                             icon=":material/candlestick_chart:",
                             key=f"btn_view_v37_chart_{pair_r}",
                             use_container_width=True,
@@ -3026,8 +3026,8 @@ if active_section == "⚡ Signals":
                 st.html(
                     ui_icons.heading_3d_html(
                         "manual",
-                        f"Manual Trade Signals — v23 Box Sweep ({len(_manual_sigs_all)})",
-                        "Daily 50/200 EMA Bias • Broken-Level Guard • Setup 0 Breakout-Retest • Single-Slot • Manual Only",
+                        f"Manual Trade Signals — v40 Box Sweep ({len(_manual_sigs_all)})",
+                        "Daily 50/200 EMA Bias • Rule A ±2.5x ATR • Wyckoff Vol • Single-Slot • Manual Only",
                         size=26,
                         font_size="1.12rem",
                         text_color=text_color,
@@ -3069,7 +3069,7 @@ if active_section == "⚡ Signals":
                         st.html(
                             f"<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;'>"
                             f"<span class='{_mbadge}'>{_msig['signal']} {_mname}/USDT</span>"
-                            f"<b style='color:{text_color};font-size:0.95rem;'>v23 Box Theory Sweep</b>"
+                            f"<b style='color:{text_color};font-size:0.95rem;'>v40 Box Theory Sweep</b>"
                             f"<span style='display:inline-flex;align-items:center;gap:5px;font-size:0.75rem;padding:2px 9px;border-radius:10px;background:{_mtag_col}22;border:1px solid {_mtag_col}55;color:{_mtag_col};font-weight:700;'>"
                             f"{ui_icons.icon_3d(_mtag_icon, size=15, margin_right=0)}<span>{_mtag}</span></span>"
                             f"</div>"
@@ -3126,11 +3126,11 @@ if active_section == "⚡ Signals":
                             (st.success if _ok_me else st.error)(_msg_me)
             else:
                 st.caption(
-                    "No live confirmed **v23 Box Theory Sweep** manual signals right now. "
-                    "You can still plan & manually execute **v23 Box Sweep** anytime on **Execute** or **Chart & Levels**."
+                    "No live confirmed **v40 Box Theory Sweep** manual signals right now. "
+                    "You can still plan & manually execute **v40 Box Sweep** anytime on **Execute** or **Chart & Levels**."
                 )
         elif not manual_trade_enabled:
-            st.caption("Manual Trade is **OFF** — toggle **Enable Manual Trade (v23 Box Sweep)** in the Sidebar to unlock manual Execute & Chart Quick-Execute.")
+            st.caption("Manual Trade is **OFF** — toggle **Enable Manual Trade (v40 Box Sweep)** in the Sidebar to unlock manual Execute & Chart Quick-Execute.")
 
         # v39 Box Sweep AutoTrade Watchlist Matrix (with 30m Broken-Box & Next 30d TP)
         if selected_autotrade_mode == "box_theory":
@@ -3192,10 +3192,15 @@ if active_section == "⚡ Signals":
                     f"<tbody>{''.join(_b_trs)}</tbody></table></div>"
                 )
         else:
+            _wm_tun = strategy_registry.get_strategy_tuning()
+            _wm_adx = float(_wm_tun.get("mtf_adx_min", 20.0) or 20.0)
+            _wm_sc = "4H ST(10,3.0)" if str(_wm_tun.get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x 4H 50 EMA"
+            _wm_ext = float(_wm_tun.get("mtf_ext_atr_cap", 2.5) if _wm_tun.get("mtf_ext_atr_cap") is not None else 2.5)
+            _wm_cd = float(_wm_tun.get("mtf_sl_cooldown_days", 5.0) if _wm_tun.get("mtf_sl_cooldown_days") is not None else 5.0)
             st.html(
                 ui_icons.heading_3d_html(
                     "watchlist",
-                    "v37 MTF 50 EMA Watchlist Matrix (All-Weather)",
+                    f"v{_DAEMON_VERSION} MTF V1a Watchlist Matrix (All-Weather)",
                     size=24,
                     font_size="1.10rem",
                     text_color=text_color,
@@ -3205,9 +3210,9 @@ if active_section == "⚡ Signals":
                 )
             )
             st.caption(
-                "Live inputs for **v37 AutoTrade (1D/4H/1H 50 EMA)**: **1D Bias** (`LONG` / `SHORT` / `CASH` chop filter) • "
-                "**1D ADX(14)** (min `18.0`) • **4H 50 EMA** (pullback zone & 50% scale-out) • **1H 50 EMA** (sniper trigger) • "
-                "**4H Swing High / Low** (initial SL anchor)."
+                f"Live inputs for **v{_DAEMON_VERSION} AutoTrade (1D/4H/1H MTF V1a)**: **1D Bias** (`LONG` / `SHORT` / `CASH` chop filter) • "
+                f"**1D ADX(14)** (min `{_wm_adx:.1f}`) • **50% Scale-Out** (`{_wm_sc}`) • **1D 50 EMA** (runner exit) • "
+                f"**Rule A** (`≤{_wm_ext:g}x ATR`) • **Rule B** (`{_wm_cd:g}d CD`) • **4H Swing H/L** (initial SL anchor)."
             )
             _v37_matrix_pairs = list(dict.fromkeys(_v37_scope_pairs + list(getattr(coindcx_engine, "MTF_TOP4_HIGHBETA", ["B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT"]))))
             _v37_scope_set = set(_v37_scope_pairs)
@@ -3250,11 +3255,11 @@ if active_section == "⚡ Signals":
                     "4H 50 EMA": f"{fmt_px(_e4h)} ({_d4h_pct:+.1f}%)" if _e4h > 0 else "—",
                     "1H 50 EMA": fmt_px(_e1h) if _e1h > 0 else "—",
                     "4H Swing H/L": f"{fmt_px(_sw_hi)} / {fmt_px(_sw_lo)}" if (_sw_hi > 0 and _sw_lo > 0) else "—",
-                    "v37 Status": _st_cell,
+                    f"v{_DAEMON_VERSION} Status": _st_cell,
                 })
 
             if _mtf_rows:
-                _m_cols = ["Asset", "Scope", "Price", "1D Bias", "1D ADX", "1D 50 EMA", "4H 50 EMA", "1H 50 EMA", "4H Swing H/L", "v37 Status"]
+                _m_cols = ["Asset", "Scope", "Price", "1D Bias", "1D ADX", "1D 50 EMA", "4H 50 EMA", "1H 50 EMA", "4H Swing H/L", f"v{_DAEMON_VERSION} Status"]
                 _m_trs = []
                 for _mr in _mtf_rows:
                     _cells = "".join(
@@ -3316,7 +3321,7 @@ elif active_section == "🎯 Execute" and not manual_trade_enabled:
         ui_icons.banner_3d_html(
             "lock",
             "Manual Trade is Currently OFF",
-            "AutoTrade runs 24/7 on v37 MTF 50 EMA (All-Weather). Toggle 'Enable Manual Trade (v23 Box Sweep)' ON in the Sidebar to unlock manual execution.",
+            f"AutoTrade runs 24/7 on v{_DAEMON_VERSION} MTF V1a (All-Weather). Toggle 'Enable Manual Trade (v40 Box Sweep)' ON in the Sidebar to unlock manual execution.",
             tone="info",
             is_light=is_light_theme,
         )
@@ -4131,8 +4136,8 @@ elif active_section == "📊 Positions":
                 }
             _pos_strat_id = str(plan.get("strategy_id") or pair_lock.get("strategy_id") or "box_theory")
             _pos_strat_lbl = (
-                "v37 MTF 50 EMA" if _pos_strat_id == "mtf_ema50_1d_4h_1h"
-                else ("v39 Box Sweep" if _pos_strat_id == "box_theory" else strategy_registry.get_strategy(_pos_strat_id).short)
+                f"v{_DAEMON_VERSION} MTF V1a" if _pos_strat_id == "mtf_ema50_1d_4h_1h"
+                else ("v40 Box Sweep" if _pos_strat_id == "box_theory" else strategy_registry.get_strategy(_pos_strat_id).short)
             )
             cur_sl, cur_tp = p.get("stop_loss"), p.get("take_profit")
 
@@ -4681,8 +4686,8 @@ elif active_section == "💰 Funds":
 # ==============================================================================
 elif active_section == "📈 Chart & Levels":
     _ch_strat_opts = {
-        "box_theory": "v39 Box Theory Sweep (30m Broken-Box + 30d Single TP)",
-        "mtf_ema50_1d_4h_1h": "v37 MTF 50 EMA (Archived on backup/mtf-v38)",
+        "box_theory": "v40 Box Theory Sweep (Rule A + Wyckoff Vol • Manual Only)",
+        "mtf_ema50_1d_4h_1h": f"v{_DAEMON_VERSION} MTF V1a (4H ST(10,3) + 1D 50 EMA • AutoTrade)",
     }
     _ch_strat_key = f"chart_strategy_{selected_pair}"
     if st.session_state.get(_ch_strat_key) not in _ch_strat_opts:
@@ -4707,11 +4712,11 @@ elif active_section == "📈 Chart & Levels":
             st.html(
                 f'<div style="display:flex;align-items:center;gap:8px;font-size:0.80rem;color:{subtext_color};margin:4px 0 8px 0;line-height:1.45;">'
                 f'{ui_icons.icon_3d("compass", size=19, margin_right=0)}'
-                f'<span><b style="color:{text_color};">v37 MTF 50 EMA ({asset_name}):</b> '
+                f'<span><b style="color:{text_color};">v{_DAEMON_VERSION} MTF V1a ({asset_name}):</b> '
                 f'{ui_icons.orb_3d(_mtf_b_tone, size=9)} <b style="color:{text_color};">{_mtf_b}</b> • '
                 f'4H Swing High <code>{fmt_px(_mtf_lvls_ch.get("SWING_4H_HIGH", 0.0))}</code> / '
                 f'4H Swing Low <code>{fmt_px(_mtf_lvls_ch.get("SWING_4H_LOW", 0.0))}</code> • '
-                f'Split Exit: <code>50% on 2x 4H Cross + BE</code> → <code>50% on 1D 50 EMA</code></span></div>'
+                f'Split Exit: <code>50% on {"4H ST(10,3) Flip" if str(strategy_registry.get_strategy_tuning().get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x 4H Cross"} + BE</code> → <code>50% on 1D 50 EMA</code></span></div>'
             )
         elif levels:
             k1, k2, k3, k4, k5 = st.columns(5)
@@ -5353,7 +5358,7 @@ elif active_section == "📈 Chart & Levels":
                         ),
                     )
         elif manual_trade_enabled and chart_strat_id == "mtf_ema50_1d_4h_1h":
-            st.caption("Viewing **v37 MTF 50 EMA (AutoTrade)** levels. Switch chart view above to **v23 Box Theory Sweep (Manual Only)** to use Chart Quick-Execute.")
+            st.caption(f"Viewing **v{_DAEMON_VERSION} MTF V1a (AutoTrade)** levels. Switch chart view above to **v40 Box Theory Sweep (Manual Only)** to use Chart Quick-Execute.")
     else:
         st.warning(f"Key levels unavailable for {selected_pair}.", icon=":material/warning:")
 
@@ -5423,11 +5428,11 @@ elif active_section == "🧪 Backtest":
         step=500.0,
         format="%.2f",
         key="bt_multi_cap",
-        help="Used by v23 Box Sweep (v37 MTF sizes automatically from Risk % of wallet).",
+        help=f"Used by v40 Box Sweep (v{_DAEMON_VERSION} MTF V1a sizes automatically from Risk % of wallet).",
     )
 
     bg1, bg2, bg3, bg4 = st.columns([1.0, 1.1, 0.9, 1.4])
-    bt_lev = bg1.slider("Max Leverage (x)", 1, 20, key="bt_multi_lev", help="Max leverage cap (v37 uses dynamic 5x/3x/2x).")
+    bt_lev = bg1.slider("Max Leverage (x)", 1, 20, key="bt_multi_lev", help=f"Max leverage cap (v{_DAEMON_VERSION} uses dynamic 5x/3x/2x).")
     bt_sl_threshold_pct = bg2.number_input(
         "Daily Loss Stop / SL Threshold (%)",
         min_value=0.0,
@@ -5458,8 +5463,8 @@ elif active_section == "🧪 Backtest":
 
     _live_tuning = strategy_registry.get_strategy_tuning()
     if bt_strat_mode == "mtf_ema50_1d_4h_1h":
-        with st.expander("v37 MTF Backtest Settings", expanded=False, icon=":material/tune:"):
-            st.caption("Defaults to your live v37 AutoTrade settings. Override here to test variations without affecting the live daemon.")
+        with st.expander(f"v{_DAEMON_VERSION} MTF Backtest Settings", expanded=False, icon=":material/tune:"):
+            st.caption(f"Defaults to your live v{_DAEMON_VERSION} AutoTrade settings. Override here to test variations without affecting the live daemon.")
             bt_strategy_tuning = _render_mtf_tuning_inputs("bt_tuning", _live_tuning)
     else:
         bt_strategy_tuning = {
@@ -5789,7 +5794,7 @@ elif active_section == "🤖 AI Advisor":
             ui_icons.heading_3d_html(
                 "ai",
                 "Gemini AI Trade Recommendation Bot & Google Sheet Reader",
-                "Reads Crypto_Trades_Journal, live CoinDCX Futures positions, v37 MTF 50 EMA (1D/4H/1H), and v23 Manual Box Levels.",
+                f"Reads Crypto_Trades_Journal, live CoinDCX Futures positions, v{_DAEMON_VERSION} MTF V1a (1D/4H/1H), and v40 Manual Box Levels.",
                 size=26,
                 font_size="1.18rem",
                 text_color=text_color,
@@ -6195,8 +6200,8 @@ elif active_section == "🤖 AI Advisor":
             )
         if qa_c2.button(f"Best Setup on {asset_name} Now", icon=":material/target:", use_container_width=True):
             quick_prompt = (
-                f"Analyze `{selected_pair}` right now using its live price, v37 MTF 50 EMA (`1D/4H/1H` bias, pullback zone, 1H sniper trigger), "
-                f"v23 Manual Box Levels (`SH`, `RH`, `MID`, `RL`, `SL`), active signal status, and our historical Google Sheet trades. Should I enter `LONG`, `SHORT`, or `WAIT`? "
+                f"Analyze `{selected_pair}` right now using its live price, v{_DAEMON_VERSION} MTF V1a (`1D/4H/1H` bias, pullback zone, 1H sniper trigger, 4H ST(10,3) scale-out), "
+                f"v40 Manual Box Levels (`SH`, `RH`, `MID`, `RL`, `SL`), active signal status, and our historical Google Sheet trades. Should I enter `LONG`, `SHORT`, or `WAIT`? "
                 f"Give exact Entry, 4H/1D split exit or Box TP1/TP2, and Stop Loss levels."
             )
         if qa_c3.button("Review Open Position Risk", icon=":material/shield:", use_container_width=True):

@@ -2211,7 +2211,7 @@ def test_19_ab3_regime_guards_and_manual_9ema_vwap_execution():
     for marker in (
         "Manual Trade Signals",
         "Manual Quick-Execute from Chart",
-        "Enable Manual Trade (v23 Box Sweep)",
+        "Enable Manual Trade (v40 Box Sweep)",
         "get_cached_manual_signals_scan",
         "_render_live_chart_fragment",
         "chart_auto_refresh_",
@@ -2763,7 +2763,7 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
         "rebalance_staging_paper_wallet_if_due",
         "btn_staging_rebalance_30k",
         "btn_staging_fresh_reset_30k",
-        "AutoTrade (v37 MTF 50 EMA)",
+        "AutoTrade (v{_DAEMON_VERSION} MTF V1a)",
         "Enable AutoTrade (1-Coin • 5x Maker Limit)",
         "Paper AutoTrade (1-Coin • 5x)",
     ):
@@ -3946,7 +3946,7 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
         "Enable Manual Trade (v40 Box Sweep)",
         "AutoTrade Margin (INR)",
         "AutoTrade Coin Scope",
-        "v37 MTF Settings",
+        "v{_DAEMON_VERSION} MTF Settings",
         "v40 Manual Box Settings",
         "Max Trades",
         "Daily Profit %",

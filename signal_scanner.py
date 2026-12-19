@@ -1,5 +1,5 @@
 """
-24/7 Headless AutoTrade & Signal Daemon (`v37 MTF 50 EMA 1D/4H/1H` + optional `v23` Manual Alerts).
+24/7 Headless AutoTrade & Signal Daemon (`v42 MTF V1a 1D/4H/1H` + optional `v40` Manual Box Sweep Alerts).
 
 Designed to run continuously as a `systemd` service on the allowlisted GCP Static IP VM
 (`coindcx-static-proxy`, `35.230.95.39`) so AutoTrade, 4H 50% scale-outs, BE SL ratchets, and
@@ -47,7 +47,7 @@ def run_one_cycle(
     publish_heartbeat: bool = True,
 ) -> dict:
     """
-    Executes one full 24/7 v37 daemon scan + position-management + heartbeat cycle.
+    Executes one full 24/7 headless daemon scan + position-management + heartbeat cycle.
     Sets the active thread name to `CryptoTradeAssistantDaemon_v{N}` so `signal_monitor`
     runs full `manage_exchange=True` live position & 4H/1D split-exit checks.
     """
@@ -85,7 +85,7 @@ def run_one_cycle(
             summary["wallet_live"] = bool(isinstance(wallet_data, dict) and wallet_data.get("is_live_api"))
             summary["open_positions"] = len(positions_data) if isinstance(positions_data, list) else -1
 
-        # 3. Apply idempotent v39 migrations (keeps main aligned with Streamlit UI)
+        # 3. Apply idempotent migrations (keeps headless daemon aligned with Streamlit UI)
         if not dry_run:
             if eng.is_staging_environment():
                 eng.migrate_staging_row2_fresh_start_if_needed()
@@ -97,8 +97,11 @@ def run_one_cycle(
             eng.migrate_mtf_ema50_v2_if_needed()
             eng.migrate_v37_clean_ui_if_needed()
             eng.migrate_v39_box_auto_rules_if_needed()
+            eng.migrate_v40_box_hardening_if_needed()
+            eng.migrate_v41_mtf_auto_v40_manual_if_needed()
+            eng.migrate_v42_v1a_rule_ab_if_needed()
 
-        # 4. Resolve AutoTrade parameters (v37 MTF 50 EMA 1D/4H/1H; v40 Box Sweep is Manual-Only)
+        # 4. Resolve AutoTrade parameters (v42 MTF V1a 1D/4H/1H; v40 Box Sweep is Manual-Only)
         auto_cfg = eng.get_autotrade_config()
         _is_stg = eng.is_staging_environment()
         _def_lev = eng.get_effective_default_leverage()
@@ -128,7 +131,7 @@ def run_one_cycle(
         summary["autotrade_enabled"] = _auto_flag
         summary["watch_pairs"] = watch_pairs
 
-        # 5. Run v37 MTF 50 EMA AutoTrade scan + active position management (4H scale-out / 1D exit)
+        # 5. Run AutoTrade scan + active position management (4H scale-out / 1D exit)
         res = sm.scan_and_alert(
             pairs=watch_pairs,
             margin_inr=m_inr,
@@ -182,7 +185,9 @@ def run_one_cycle(
 
 
 def main():
-    ap = argparse.ArgumentParser(description="24/7 Headless CoinDCX v37 AutoTrade Daemon")
+    import coindcx_engine as eng
+    _ver = int(getattr(eng, "_REQUIRED_DAEMON_VERSION", 42))
+    ap = argparse.ArgumentParser(description=f"24/7 Headless CoinDCX v{_ver} AutoTrade Daemon")
     ap.add_argument("--daemon", action="store_true", help="Run continuously as the primary 24/7 GCP VM daemon")
     ap.add_argument("--once", action="store_true", help="Execute a single scan cycle and exit")
     ap.add_argument("--dry-run", action="store_true", help="Skip live CoinDCX mutations, emails, and Sheet heartbeat writes")
@@ -201,7 +206,7 @@ def main():
     signal.signal(signal.SIGINT, _handle_stop_signal)
 
     print(
-        f"[GCP Daemon] Starting v37 Headless AutoTrade Daemon "
+        f"[GCP Daemon] Starting v{_ver} Headless AutoTrade Daemon "
         f"(deployment={os.environ['APP_DEPLOYMENT_ID']}, direct_egress={os.getenv('COINDCX_DIRECT_EGRESS', '0')}, "
         f"interval={args.interval}s, dry_run={args.dry_run})",
         flush=True,
