@@ -220,7 +220,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 39
+_DAEMON_VERSION = 40
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -264,6 +264,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     coindcx_engine.migrate_mtf_ema50_v2_if_needed()
                     coindcx_engine.migrate_v37_clean_ui_if_needed()
                     coindcx_engine.migrate_v39_box_auto_rules_if_needed()
+                    coindcx_engine.migrate_v40_box_hardening_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -980,8 +981,12 @@ if _is_staging_env:
     _stg_mtf_migrated, _ = coindcx_engine.migrate_mtf_ema50_v2_if_needed()
     _stg_clean_migrated, _ = coindcx_engine.migrate_v37_clean_ui_if_needed()
     _stg_v39_migrated, _ = coindcx_engine.migrate_v39_box_auto_rules_if_needed()
-    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated:
+    _stg_v40_migrated, _ = coindcx_engine.migrate_v40_box_hardening_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated:
         st.session_state.pop("bt_multi_strat_mode", None)
+    if _stg_v40_migrated:
+        st.session_state.pop("sidebar_box_risk_pct", None)
+        st.session_state.pop("sidebar_box_breakout_buf_pct", None)
     if _stg_migrated:
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_leverage_slider", None)
@@ -993,10 +998,14 @@ elif not _is_experiment_env:
     _mtf_migrated, _ = coindcx_engine.migrate_mtf_ema50_v2_if_needed()
     _clean_migrated, _ = coindcx_engine.migrate_v37_clean_ui_if_needed()
     _v39_migrated, _ = coindcx_engine.migrate_v39_box_auto_rules_if_needed()
-    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated:
+    _v40_migrated, _ = coindcx_engine.migrate_v40_box_hardening_if_needed()
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
+        if _v40_migrated:
+            st.session_state.pop("sidebar_box_risk_pct", None)
+            st.session_state.pop("sidebar_box_breakout_buf_pct", None)
         st.session_state.pop("bt_multi_strat_mode", None)
 _auto_cfg = coindcx_engine.get_autotrade_config()
 
@@ -1297,14 +1306,21 @@ else:
         f'</div>'
     )
 
-# AutoTrade is v39 Box Theory Sweep (No 2.2 Daily EMA50 touch • 2x 30m broken-box • 30d single TP • +10%/-5% daily exit)
+# AutoTrade is v40 Hardened Box Sweep (BE/+R trail • 2% risk sizing • 0.3% breakout buf • Daily EMA bias enforced)
 selected_autotrade_mode = strategy_registry.UI_AUTOTRADE_MODE
 if _auto_cfg.get("autotrade_strategy_mode") != selected_autotrade_mode:
     _auto_cfg = coindcx_engine.save_autotrade_config({"autotrade_strategy_mode": selected_autotrade_mode})
 
+_auto_tuning_sb = dict(_auto_cfg.get("strategy_tuning") or {})
 _saved_max_trades = max(1, min(10, int(_auto_cfg.get("max_concurrent_trades") or coindcx_engine.get_effective_max_concurrent_trades(_auto_cfg))))
-_saved_profit_pct = float(_auto_cfg.get("daily_profit_target_pct", coindcx_engine.DEFAULT_DAILY_PROFIT_TARGET_PCT) or coindcx_engine.DEFAULT_DAILY_PROFIT_TARGET_PCT)
-_saved_loss_pct = float(_auto_cfg.get("daily_loss_limit_pct", coindcx_engine.DEFAULT_DAILY_LOSS_LIMIT_PCT) or coindcx_engine.DEFAULT_DAILY_LOSS_LIMIT_PCT)
+_raw_prof_sb = _auto_cfg.get("daily_profit_target_pct")
+_saved_profit_pct = float(coindcx_engine.DEFAULT_DAILY_PROFIT_TARGET_PCT if _raw_prof_sb is None else _raw_prof_sb)
+_raw_loss_sb = _auto_cfg.get("daily_loss_limit_pct")
+_saved_loss_pct = float(coindcx_engine.DEFAULT_DAILY_LOSS_LIMIT_PCT if _raw_loss_sb is None else _raw_loss_sb)
+_raw_risk_sb = _auto_tuning_sb.get("box_risk_pct")
+_saved_box_risk_pct = float(coindcx_engine.DEFAULT_BOX_RISK_PCT if _raw_risk_sb is None else _raw_risk_sb)
+_raw_buf_sb = _auto_tuning_sb.get("box_breakout_buf_pct")
+_saved_box_buf_pct = float(coindcx_engine.DEFAULT_BOX_BREAKOUT_BUF_PCT if _raw_buf_sb is None else _raw_buf_sb)
 
 
 def _on_sidebar_max_trades_change():
@@ -1314,14 +1330,34 @@ def _on_sidebar_max_trades_change():
 
 
 def _on_sidebar_daily_profit_pct_change():
-    _nv = max(0.5, min(100.0, round(float(st.session_state.get("sidebar_daily_profit_pct", 10.0) or 10.0), 1)))
+    _raw = st.session_state.get("sidebar_daily_profit_pct")
+    _nv = max(0.0, min(100.0, round(float(10.0 if _raw is None else _raw), 1)))
     coindcx_engine.save_autotrade_config({"daily_profit_target_pct": _nv}, sync_sheet=True)
     get_cached_signals_scan.clear()
 
 
 def _on_sidebar_daily_loss_pct_change():
-    _nv = max(0.5, min(50.0, round(float(st.session_state.get("sidebar_daily_loss_pct", 5.0) or 5.0), 1)))
+    _raw = st.session_state.get("sidebar_daily_loss_pct")
+    _nv = max(0.0, min(50.0, round(float(5.0 if _raw is None else _raw), 1)))
     coindcx_engine.save_autotrade_config({"daily_loss_limit_pct": _nv}, sync_sheet=True)
+    get_cached_signals_scan.clear()
+
+
+def _on_sidebar_box_risk_pct_change():
+    _raw = st.session_state.get("sidebar_box_risk_pct")
+    _nv = max(0.0, min(5.0, round(float(2.0 if _raw is None else _raw), 2)))
+    _t = dict((coindcx_engine.get_autotrade_config() or {}).get("strategy_tuning") or {})
+    _t["box_risk_pct"] = _nv
+    coindcx_engine.save_autotrade_config({"strategy_tuning": _t}, sync_sheet=True)
+    get_cached_signals_scan.clear()
+
+
+def _on_sidebar_box_breakout_buf_pct_change():
+    _raw = st.session_state.get("sidebar_box_breakout_buf_pct")
+    _nv = max(0.0, min(5.0, round(float(0.30 if _raw is None else _raw), 2)))
+    _t = dict((coindcx_engine.get_autotrade_config() or {}).get("strategy_tuning") or {})
+    _t["box_breakout_buf_pct"] = _nv
+    coindcx_engine.save_autotrade_config({"strategy_tuning": _t}, sync_sheet=True)
     get_cached_signals_scan.clear()
 
 
@@ -1337,6 +1373,10 @@ if "sidebar_daily_profit_pct" not in st.session_state:
     st.session_state["sidebar_daily_profit_pct"] = _saved_profit_pct
 if "sidebar_daily_loss_pct" not in st.session_state:
     st.session_state["sidebar_daily_loss_pct"] = _saved_loss_pct
+if "sidebar_box_risk_pct" not in st.session_state:
+    st.session_state["sidebar_box_risk_pct"] = _saved_box_risk_pct
+if "sidebar_box_breakout_buf_pct" not in st.session_state:
+    st.session_state["sidebar_box_breakout_buf_pct"] = _saved_box_buf_pct
 
 with _sb_strategy_slot:
     _sb_c_t1, _sb_c_t2 = st.columns(2)
@@ -1357,7 +1397,7 @@ with _sb_strategy_slot:
         step=1,
         key="sidebar_leverage_slider",
         on_change=_on_sidebar_leverage_change,
-        help="Futures leverage applied to AutoTrade and manual Box Sweep orders.",
+        help="Max futures leverage cap (auto-steps down 5x/3x/2x when Risk % sizing is ON).",
     ))
     margin_inr = float(st.number_input(
         "AutoTrade Margin (INR)",
@@ -1368,28 +1408,49 @@ with _sb_strategy_slot:
         format="%.2f",
         key="sidebar_single_trade_margin_input",
         on_change=_on_sidebar_margin_change,
-        help="Per-trade Futures margin in INR used by AutoTrade (and default for Manual Execute).",
+        help="Maximum per-trade Futures margin cap in INR (Risk % Sizing scales down below this on wide SLs).",
+    ))
+    _sb_rk1, _sb_rk2 = st.columns(2)
+    box_risk_pct_cfg = float(_sb_rk1.number_input(
+        "Risk % / Trade",
+        min_value=0.0,
+        max_value=5.0,
+        step=0.5,
+        format="%.2f",
+        key="sidebar_box_risk_pct",
+        on_change=_on_sidebar_box_risk_pct_change,
+        help="Fee-inclusive wallet risk cap per AutoTrade using dynamic 5x/3x/2x leverage (0 = fixed margin).",
+    ))
+    box_buf_pct_cfg = float(_sb_rk2.number_input(
+        "Breakout Buf %",
+        min_value=0.0,
+        max_value=5.0,
+        step=0.05,
+        format="%.2f",
+        key="sidebar_box_breakout_buf_pct",
+        on_change=_on_sidebar_box_breakout_buf_pct_change,
+        help="Minimum % displacement past SH/SL required on both closed 30m candles for a broken box.",
     ))
     _sb_pl1, _sb_pl2 = st.columns(2)
     daily_profit_pct_cfg = float(_sb_pl1.number_input(
         "Daily Profit %",
-        min_value=0.5,
+        min_value=0.0,
         max_value=100.0,
         step=0.5,
         format="%.1f",
         key="sidebar_daily_profit_pct",
         on_change=_on_sidebar_daily_profit_pct_change,
-        help="Exits ALL AutoTrade positions & locks AutoTrade for the day when unrealized PnL >= +X% of day-start Futures wallet.",
+        help="Exits ALL AutoTrade positions & locks AutoTrade for the day when unrealized PnL >= +X% (0 = off).",
     ))
     daily_loss_pct_cfg = float(_sb_pl2.number_input(
         "Daily Loss %",
-        min_value=0.5,
+        min_value=0.0,
         max_value=50.0,
         step=0.5,
         format="%.1f",
         key="sidebar_daily_loss_pct",
         on_change=_on_sidebar_daily_loss_pct_change,
-        help="Closes ALL AutoTrade positions & locks AutoTrade for the day when realized/overall loss >= X% of day-start Futures wallet.",
+        help="Closes ALL AutoTrade positions & locks AutoTrade for the day when realized/overall loss >= X% (0 = off).",
     ))
 
 _live_regime_info = get_cached_market_regime()
@@ -1398,9 +1459,9 @@ _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
 _sb_strategy_slot.html(
     f'<div style="font-size:0.77rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
-    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">Strategy:</b> <code>v39 Box Sweep</code> (No Daily 50 EMA touch)</div>'
-    f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Broken Box:</b> <code>2x 30m &gt;SH/&lt;SL</code> • <code>Single 30d TP</code> • <code>0.5% pre-shift SL</code></div>'
-    f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">Daily Guard:</b> <code>+{daily_profit_pct_cfg:.1f}% Unreal Exit</code> / <code>-{daily_loss_pct_cfg:.1f}% Loss Stop</code> • Max <code>{max_trades_cfg}</code></div>'
+    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">Strategy:</b> <code>v40 Hardened Box Sweep</code> (Bias enforced)</div>'
+    f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Broken Box:</b> <code>2x 30m &gt;SH+{box_buf_pct_cfg:.2f}%</code> • <code>+1R BE / +1.5R / +2R Trail</code></div>'
+    f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guard:</b> <code>{box_risk_pct_cfg:.1f}% risk</code> (dyn 5/3/2x) • <code>+{daily_profit_pct_cfg:.1f}% / -{daily_loss_pct_cfg:.1f}%</code> • Max <code>{max_trades_cfg}</code></div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
     f'(<code>14d {_live_regime_info.get("median_14d_pct", 0.0):+.1f}%</code> • <code>2d {_live_regime_info.get("median_2d_pct", 0.0):+.1f}%</code>)</div>'
     f'<div style="margin-top:2px;font-size:0.71rem;">Previous MTF v38 archived on <code>backup/mtf-v38</code>.</div>'

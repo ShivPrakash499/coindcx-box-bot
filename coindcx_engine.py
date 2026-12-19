@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 39
+_REQUIRED_DAEMON_VERSION = 40
 ENTRY1_LIMIT_EXPIRY_SEC = 45 * 60  # Auto-cancel unfilled AutoTrade Entry 1 limit orders after 45 mins (3 x 15m candles)
 MAX_EMA_CONCURRENT_TRADES = 2      # Cap 15m 50/200 EMA to max 2 of 3 slots so >=1 slot stays open for Box Theory Sweep
 
@@ -4381,6 +4381,8 @@ STAGING_DEFAULT_LEVERAGE = 5
 
 DEFAULT_DAILY_PROFIT_TARGET_PCT = 10.0  # Exit ALL AutoTrade trades & lock day when unrealized PnL >= +10% of day-start wallet
 DEFAULT_DAILY_LOSS_LIMIT_PCT = 5.0      # Close ALL AutoTrade trades & lock day when realized/wallet loss >= 5% of day-start wallet
+DEFAULT_BOX_RISK_PCT = 2.0              # v40: Default fee-inclusive wallet risk % per Box AutoTrade (0 = fixed margin)
+DEFAULT_BOX_BREAKOUT_BUF_PCT = 0.30     # v40: Default min displacement % past SH/SL for 2x30m broken-box rule
 
 
 def get_effective_max_concurrent_trades(cfg: dict | None = None) -> int:
@@ -5034,6 +5036,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "mtf_ema50_v2_eth_solo_migrated",
     "v37_clean_ui_migrated",
     "v39_box_auto_rules_migrated",
+    "v40_box_hardening_migrated",
     "max_concurrent_trades",
     "daily_profit_target_pct",
     "daily_loss_limit_pct",
@@ -5396,6 +5399,34 @@ def migrate_v39_box_auto_rules_if_needed() -> tuple[bool, dict]:
         updates["daily_profit_target_pct"] = DEFAULT_DAILY_PROFIT_TARGET_PCT
     if not cfg.get("daily_loss_limit_pct"):
         updates["daily_loss_limit_pct"] = DEFAULT_DAILY_LOSS_LIMIT_PCT
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
+def migrate_v40_box_hardening_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent migration activating v40 Box Sweep Hardening on `staging` (and `main` once merged):
+      1. Trailing/BE step-trail on broken-box trades (`box_broken_trail_be_enabled=True`).
+      2. Fee-inclusive risk sizing w/ dynamic 5x/3x/2x leverage (`box_risk_pct=2.0%`).
+      3. Minimum 2x30m breakout displacement buffer (`box_breakout_buf_pct=0.30%`).
+      4. Enforce Daily 50/200 EMA bias on broken-box retests (`box_broken_respect_daily_bias=True`).
+    Preserves `enabled`, `paper_autotrade_enabled`, custom margin, leverage, and all open locks.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v40_box_hardening_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning["box_disable_daily_ema50_touch"] = True
+    cur_tuning["box_breakout_buf_pct"] = DEFAULT_BOX_BREAKOUT_BUF_PCT
+    cur_tuning["box_broken_respect_daily_bias"] = True
+    cur_tuning["box_broken_trail_be_enabled"] = True
+    cur_tuning["box_risk_pct"] = DEFAULT_BOX_RISK_PCT
+    updates = {
+        "autotrade_strategy_mode": "box_theory",
+        "strategy_tuning": cur_tuning,
+        "v40_box_hardening_migrated": True,
+    }
     return True, save_autotrade_config(updates, sync_sheet=True)
 
 
@@ -7361,6 +7392,8 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     _exit_r = "Fixed 1:3 R:R Target Hit (100%)" if hit_tp2 else "Fixed Structural Stop Loss Hit"
                                 elif is_mtf_split_lock:
                                     _exit_r = "MTF Runner BE SL Hit" if (hit_sl and tp1_already_hit) else ("MTF Initial 4H Swing SL Hit" if hit_sl else "MTF Far TP2 Hit")
+                                elif is_single_tp_lock:
+                                    _exit_r = "Broken-Box Single 30d TP Hit" if hit_tp2 else ("Broken-Box Trailing/BE SL Hit" if lock.get("be_ratcheted") else "Broken-Box Initial SL Hit")
                                 else:
                                     _exit_r = "TP2 Target Hit" if hit_tp2 else ("Profit-Locked SL Hit" if tp1_already_hit else ("80% TP1 Breakeven SL Hit" if lock.get("tp1_80pct_be_ratcheted") else "Stop Loss Hit"))
                                 _log_paper_close(l_sl if (is_mtf_split_lock and hit_sl and l_sl > 0) else px, _exit_r)
@@ -7376,9 +7409,47 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
                                 continue
 
-                        # Box Fixed 1:3 R:R & Broken-Box Single-TP: STRICTLY NO TP1 50% partial book, NO breakeven trail,
-                        # NO runner SL ratchet, and NO 6h time-stop — hold untouched until fixed TP or SL (or daily +10%/-5% exit)!
-                        if is_fixed_rr_lock or is_single_tp_lock:
+                        # Box Fixed 1:3 R:R: STRICTLY NO TP1 50% partial book, NO breakeven trail, NO runner ratchet.
+                        if is_fixed_rr_lock:
+                            managed_locks[l_pair] = lock
+                            continue
+
+                        # v40 Broken-Box Single-TP (`BOX_SINGLE_TP_ONLY`): NO partial TP1, but monotonic step-trail
+                        # (+1.0R -> BE +0.25%, +1.5R -> +0.5R, +2.0R -> +1.0R) prevents round-trip givebacks!
+                        if is_single_tp_lock:
+                            try:
+                                import strategies as _strat_brk
+                                _brk_trail_on = bool(_strat_brk.get_strategy_tuning().get("box_broken_trail_be_enabled", True))
+                                if _brk_trail_on and l_entry > 0 and l_sl > 0 and px > 0:
+                                    _init_sl_brk = float(lock.get("initial_sl") or l_sl)
+                                    _next_brk_sl, _brk_stage = _strat_brk.compute_broken_box_trail_sl(
+                                        is_long=is_long,
+                                        entry=l_entry,
+                                        initial_sl=_init_sl_brk,
+                                        cur_sl=l_sl,
+                                        px=px,
+                                        fee_be_pct=0.0025,
+                                    )
+                                    if _brk_stage > 0 and _next_brk_sl > 0:
+                                        _valid_live_sl = (_next_brk_sl < px * 0.999) if is_long else (_next_brk_sl > px * 1.001)
+                                        _sl_applied = True
+                                        if is_live_ex:
+                                            if matched_live_pos and matched_live_pos.get("id") and _valid_live_sl:
+                                                _sl_applied, _ = update_coindcx_position_tpsl(
+                                                    matched_live_pos["id"], tp_price=l_tp2, sl_price=_next_brk_sl, pair=l_pair
+                                                )
+                                            else:
+                                                _sl_applied = False
+                                        if _sl_applied:
+                                            lock["initial_sl"] = _init_sl_brk
+                                            lock["stop_loss"] = _next_brk_sl
+                                            lock["be_ratcheted"] = True
+                                            lock["trail_stage"] = max(int(lock.get("trail_stage", 0) or 0), int(_brk_stage))
+                                            l_sl = _next_brk_sl
+                                            save_autotrade_config({"active_trade_lock": lock}, sync_sheet=True)
+                                            closed_notes.append(f"{l_pair} broken-box SL trailed (stage {_brk_stage}) -> ${_next_brk_sl}")
+                            except Exception as _be_err:
+                                print(f"[v40 Broken-Box Trail Notice] {l_pair}: {_be_err}")
                             managed_locks[l_pair] = lock
                             continue
 
@@ -8465,7 +8536,9 @@ def execute_autotrade_two_entry_signal(
                 ), {"strategy_id": sig_strat_id, "open_ema_slots": open_ema_cnt}
     _is_mtf_split_sig = sig_strat_id in getattr(_strat_mod, "MTF_EMA50_STRATEGIES", ("mtf_ema50_1d_4h_1h",))
     _is_single_tp_sig = bool(sig.get("single_tp_only")) or str(sig.get("signal_kind") or "") == "BROKEN_BOX_RETEST"
-    if (not _is_mtf_split_sig) and (not _is_single_tp_sig) and ((daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG")):
+    _respect_brk_bias = bool(_strat_mod.get_strategy_tuning().get("box_broken_respect_daily_bias", True))
+    _enforce_daily_bias_guard = (not _is_mtf_split_sig) and (_respect_brk_bias or (not _is_single_tp_sig))
+    if _enforce_daily_bias_guard and ((daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG")):
         return False, (
             f"Daily Bias Guard: {pair} Daily Bias is {daily_bias}, blocking counter-trend {norm_dir} AutoTrade."
         ), {"daily_bias": daily_bias, "direction": norm_dir}
@@ -8626,8 +8699,49 @@ def execute_autotrade_two_entry_signal(
             _mtf_note = f"MTF {_mtf_rpct:.1f}% risk-sized (₹{margin_inr:,.0f} @ {lev}x dyn lev)"
             _cap_note = f"{_cap_note} | {_mtf_note}" if _cap_note else _mtf_note
 
+    # v40 Hardened Box Sweep Risk Sizing + Dynamic Leverage (5x/3x/2x): caps single-trade SL loss
+    # at `box_risk_pct`% of wallet (fee+slippage inclusive) and steps down leverage on wide pre-shift SLs.
+    _box_v40_rpct = float(_strat_mod.get_strategy_tuning().get("box_risk_pct", DEFAULT_BOX_RISK_PCT) or 0.0)
+    if (
+        sig_strat_id == "box_theory"
+        and _box_v40_rpct > 0
+        and not bool(sig.get("manual_override"))
+        and not is_fixed_rr_strat
+        and not _is_mtf_split_sig
+        and entry1_px > 0
+        and sl_px > 0
+    ):
+        _box_v40_rpct = min(5.0, max(0.5, _box_v40_rpct))
+        _w_ref_b = float(
+            (_wallet_now or {}).get("total_inr")
+            or (cfg.get("paper_wallet_inr") if staging_paper_only else cfg.get("wallet_balance_inr"))
+            or _wallet_total_for_risk
+            or margin_inr
+            or 30000.0
+        )
+        _sl_dist_b = abs(entry1_px - sl_px) / max(entry1_px, 1e-12)
+        _dyn_lev_b, _est_liq_b = _strat_mod.mtf_dynamic_leverage(_sl_dist_b * 100.0, max_leverage=min(5, lev))
+        if _dyn_lev_b <= 0:
+            return False, (
+                f"v40 Box Liquidation Guard: SL distance {_sl_dist_b * 100.0:.2f}% exceeds "
+                f"allowed cap (<=12.0% & <=50% est. liq dist {_est_liq_b:.1f}%); skipping {pair}."
+            ), {"sl_dist_pct": round(_sl_dist_b * 100.0, 2), "est_liq_dist_pct": _est_liq_b}
+        lev = _dyn_lev_b
+        _rt_fee_b = (0.0002 + 0.0005) * 1.18 + 0.0010
+        if _sl_dist_b > 0 and _w_ref_b > 0:
+            _box_notional = (_w_ref_b * (_box_v40_rpct / 100.0)) / (_sl_dist_b + _rt_fee_b)
+            _box_margin = round(min(margin_inr, _box_notional / max(1, lev)), 2)
+            if (_box_margin * lev) < 2448.0:
+                return False, (
+                    f"v40 Box Risk Sizing ({_box_v40_rpct:.1f}% risk @ {_sl_dist_b * 100.0:.2f}% SL, {lev}x dyn lev): "
+                    f"notional ₹{_box_margin * lev:,.2f} < CoinDCX ₹2,448 minimum; skipping {pair}."
+                ), {"box_risk_pct": _box_v40_rpct, "leverage_used": lev}
+            margin_inr = _box_margin
+            _box_note = f"v40 {_box_v40_rpct:.1f}% risk-sized (₹{margin_inr:,.0f} @ {lev}x dyn lev)"
+            _cap_note = f"{_cap_note} | {_box_note}" if _cap_note else _box_note
+
     _session = get_daily_session_settings(cfg)
-    if _session["enabled"] and float(_session.get("risk_frac") or 0.0) > 0 and not bool(sig.get("manual_override")) and not is_fixed_rr_strat and not _is_mtf_split_sig:
+    if _session["enabled"] and float(_session.get("risk_frac") or 0.0) > 0 and not bool(sig.get("manual_override")) and not is_fixed_rr_strat and not _is_mtf_split_sig and not (sig_strat_id == "box_theory" and _box_v40_rpct > 0):
         lev = min(lev, SESSION_MAX_LEVERAGE)
         _sess_m, _sess_note = compute_session_risk_margin_inr(
             entry1_px, sl_px, lev,

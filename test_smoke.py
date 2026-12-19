@@ -1814,12 +1814,12 @@ def test_16_three_tier_main_staging_experiment_parity():
 
 
 def test_17_paper_trading_journal_fixes():
-    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v39 Tag)...")
+    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v40 Tag)...")
     import tempfile
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 39, f"Expected v39, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 40, f"Expected v40, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -1908,7 +1908,7 @@ def test_17_paper_trading_journal_fixes():
                 margin_inr=5000.0, leverage=10, qty1=160.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="ema50_200",
             )
-            assert len(opened_payloads) == 2 and all("[v39]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
+            assert len(opened_payloads) == 2 and all("[v40]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
 
             # Age BOTH filled paper locks to 10 hours old (> 8h) -> MUST NOT be silently evicted!
             cfg_now = eng.get_autotrade_config()
@@ -1935,7 +1935,7 @@ def test_17_paper_trading_journal_fixes():
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
             assert len(closed_payloads) == 2, closed_payloads
-            assert all("[STAGING PAPER | v39]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
+            assert all("[STAGING PAPER | v40]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
             # Verify paper_wallet_inr settled BOTH trades accurately!
             expected_net = round(sum(float(cp["net_pnl_inr"]) for cp in closed_payloads), 2)
             cfg_end = eng.get_autotrade_config()
@@ -2299,8 +2299,10 @@ def test_20_sl_prevention_suite_p0_p1_p2():
             eng.clear_autotrade_active_lock("B-BTC_USDT")
 
             # Daemon v33 parity: BTC 1H trend gate, Same-Dir cap, Inverted Box R:R floor, and 1.5% risk shrink are OFF for AutoTrade!
-            # Verify a 3rd same-direction SHORT executes at FULL v33 slot margin (~Rs.6,666.67) even when BTC 1H is BULL
-            with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "BULL", "close": 95000.0, "ema50": 93000.0, "ema200": 90000.0}, clear=False):
+            # Verify legacy v33 full-slot behavior works when v40 box_risk_pct=0.0 opt-out is set
+            import strategies as _st_v20
+            with patch.dict(eng._BTC_1H_TREND_CACHE, {"ts": time.time(), "trend": "BULL", "close": 95000.0, "ema50": 93000.0, "ema200": 90000.0}, clear=False), \
+                 _st_v20.strategy_tuning_override({"box_risk_pct": 0.0}):
                 ok_v33_3s, msg_v33_3s, meta_v33_3s = eng.execute_autotrade_two_entry_signal(
                     pair="B-AVAX_USDT",
                     sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 6.504, "tp1": 6.4071, "tp2": 6.244, "stop_loss": 6.6853, "levels": box_lv},
@@ -2635,13 +2637,15 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
             slot_0 = eng.get_active_portfolio_trade_status(manage_exchange=False)
             assert slot_0["is_occupied"] is False and slot_0["max_slots"] == 1 and slot_0["count"] == 0, slot_0
 
-            # Execute Trade #1 (full Rs.30,000 @ 5x, zero live exchange calls)
+            # Execute Trade #1 (legacy full Rs.30,000 @ 5x check with v40 box_risk_pct=0.0 opt-out)
+            import strategies as _st_v23
             sig_sol = {
                 "signal": "SHORT", "strategy_id": "box_theory",
                 "entry": 70.0, "tp1": 69.0, "tp2": 67.5, "stop_loss": 71.5,
                 "levels": {"trend_bias": "BEARISH", "RH": 70.5, "RL": 67.5, "MID": 69.0, "SH": 71.2, "SL": 66.5},
             }
-            ok1, msg1, meta1 = eng.execute_autotrade_two_entry_signal(pair="B-SOL_USDT", sig=sig_sol)
+            with _st_v23.strategy_tuning_override({"box_risk_pct": 0.0}):
+                ok1, msg1, meta1 = eng.execute_autotrade_two_entry_signal(pair="B-SOL_USDT", sig=sig_sol)
             assert ok1 and meta1.get("paper_mode") is True, (ok1, msg1)
             assert abs(float(meta1["lock"]["margin_inr"]) - 30000.0) < 0.01, meta1["lock"]
             assert int(meta1["lock"]["leverage"]) == 5, meta1["lock"]
@@ -3898,8 +3902,11 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     ]
     df_brk_v23 = pd.DataFrame(brk_recs)
     with patch.object(st_mod, "_closed_15m", return_value=df_brk_v23):
-        # Under v39 Rules 2 & 3: broken box uses 2 consecutive 30m closes > SH, NO old Setup 0 manual_only flag
-        sig_brk_v39 = s_box.evaluate_signal("B-RENDER_USDT", brk_box, 10000.0, 5, 90.0, allow_box_flip=False)
+        # v40 enforces Daily 50/200 EMA bias on broken-box retests: BEARISH blocks LONG
+        sig_brk_blocked = s_box.evaluate_signal("B-RENDER_USDT", brk_box, 10000.0, 5, 90.0, allow_box_flip=False)
+        assert sig_brk_blocked["signal"] == "NEUTRAL", f"v40 must block counter-trend LONG broken-box! {sig_brk_blocked}"
+        # With BULLISH Daily Bias: 2 consecutive 30m closes > SH + 0.30% buf fires BROKEN_BOX_RETEST LONG!
+        sig_brk_v39 = s_box.evaluate_signal("B-RENDER_USDT", {**brk_box, "trend_bias": "BULLISH"}, 10000.0, 5, 90.0, allow_box_flip=False)
         assert sig_brk_v39["shifted_box"] is not None and sig_brk_v39["shifted_box"]["state"] == "SHIFTED_UP", sig_brk_v39
         assert sig_brk_v39["shifted_box"]["strict_30m"] is True
         # Retest close (1.597) held above new RL (SH=1.594) after dipping <= 1.594 (low=1.589 >= RH=1.580) -> BROKEN_BOX_RETEST LONG!
@@ -4268,7 +4275,7 @@ def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
     ])
     with patch.object(st_mod, "_closed_15m", return_value=up_15m), \
          patch.object(st_mod, "_closed_30m", return_value=pd.DataFrame([{"close": 102.9}, {"close": 103.2}])):
-        sig_up = s_box.evaluate_signal("B-ETH_USDT", lvl_up, 10000.0, 5, 90.0)
+        sig_up = s_box.evaluate_signal("B-ETH_USDT", {**lvl_up, "trend_bias": "BULLISH"}, 10000.0, 5, 90.0)
     assert sig_up["signal"] == "LONG" and sig_up["signal_kind"] == "BROKEN_BOX_RETEST", sig_up
     assert sig_up["single_tp_only"] is True and sig_up["tp1"] == sig_up["tp2"] == 108.0, sig_up
     assert abs(sig_up["stop_loss"] - 99.5) < 1e-4, sig_up
@@ -4282,7 +4289,7 @@ def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
     ])
     with patch.object(st_mod, "_closed_15m", return_value=dn_15m), \
          patch.object(st_mod, "_closed_30m", return_value=pd.DataFrame([{"close": 87.5}, {"close": 87.2}])):
-        sig_dn = s_box.evaluate_signal("B-ETH_USDT", {**lvl_up, "trend_bias": "BULLISH"}, 10000.0, 5, 90.0)
+        sig_dn = s_box.evaluate_signal("B-ETH_USDT", {**lvl_up, "trend_bias": "BEARISH"}, 10000.0, 5, 90.0)
     assert sig_dn["signal"] == "SHORT" and sig_dn["signal_kind"] == "BROKEN_BOX_RETEST", sig_dn
     assert sig_dn["single_tp_only"] is True and sig_dn["tp1"] == sig_dn["tp2"] == 85.0, sig_dn
     assert abs(sig_dn["stop_loss"] - 90.45) < 1e-4, sig_dn
@@ -4386,6 +4393,133 @@ def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
     print("  -> PASS: v39 Box AutoTrade (No 2.2 EMA50, 2x30m Broken Box, 30d Single TP, Pre-Shift 0.5% SL, +10%/-5% Daily Exit & Sidebar Controls) verified!")
 
 
+def test_35_v40_box_hardening_trail_risk_buf_bias():
+    print("[35/35] Verifying v40 Box Hardening (+1R BE/+1.5R/+2R Trail, 2% Risk Sizing + Dyn Lev, 0.30% Buf & Daily Bias)...")
+    import tempfile
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as st_mod
+    import sheets_logger as sl
+
+    assert eng._REQUIRED_DAEMON_VERSION == 40
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_broken_respect_daily_bias"] is True
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_broken_trail_be_enabled"] is True
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_risk_pct"] == 2.0
+    assert "v40_box_hardening_migrated" in eng._DURABLE_AUTOTRADE_KEYS
+
+    # 1. Breakout displacement buffer (0.30%)
+    sh, sl_lvl = 100.0, 90.0
+    tiny_up = [{"close": 100.10}, {"close": 100.20}]  # +0.10% / +0.20% < 0.30%
+    real_up = [{"close": 100.35}, {"close": 100.50}]  # +0.35% / +0.50% > 0.30%
+    tiny_dn = [{"close": 89.85}, {"close": 89.80}]    # -0.17% / -0.22% > -0.30%
+    real_dn = [{"close": 89.70}, {"close": 89.60}]    # -0.33% / -0.44% < -0.30%
+    assert st_mod._check_30m_box_breakout(tiny_up, sh, sl_lvl, buffer_pct=0.30)[:2] == (False, False)
+    assert st_mod._check_30m_box_breakout(real_up, sh, sl_lvl, buffer_pct=0.30)[:2] == (True, False)
+    assert st_mod._check_30m_box_breakout(tiny_dn, sh, sl_lvl, buffer_pct=0.30)[:2] == (False, False)
+    assert st_mod._check_30m_box_breakout(real_dn, sh, sl_lvl, buffer_pct=0.30)[:2] == (False, True)
+
+    # 2. Monotonic Broken-Box Step-Trail (+1R -> BE +0.25%, +1.5R -> +0.5R, +2R -> +1R)
+    sl_0, st_0 = st_mod.compute_broken_box_trail_sl(True, 100.0, 96.0, 96.0, 103.9)
+    assert sl_0 == 96.0 and st_0 == 0
+    sl_1, st_1 = st_mod.compute_broken_box_trail_sl(True, 100.0, 96.0, 96.0, 104.0)  # +1.0R
+    assert abs(sl_1 - 100.25) < 1e-4 and st_1 == 1, (sl_1, st_1)
+    sl_2, st_2 = st_mod.compute_broken_box_trail_sl(True, 100.0, 96.0, sl_1, 106.0)  # +1.5R
+    assert abs(sl_2 - 102.0) < 1e-4 and st_2 == 2, (sl_2, st_2)
+    sl_3, st_3 = st_mod.compute_broken_box_trail_sl(True, 100.0, 96.0, sl_2, 108.0)  # +2.0R
+    assert abs(sl_3 - 104.0) < 1e-4 and st_3 == 3, (sl_3, st_3)
+    # Never loosens on pullback
+    sl_pb, st_pb = st_mod.compute_broken_box_trail_sl(True, 100.0, 96.0, sl_3, 104.5)
+    assert sl_pb == sl_3 and st_pb == 0, (sl_pb, st_pb)
+    # SHORT mirror
+    s_sl1, s_st1 = st_mod.compute_broken_box_trail_sl(False, 100.0, 104.0, 104.0, 96.0)
+    assert abs(s_sl1 - 99.75) < 1e-4 and s_st1 == 1, (s_sl1, s_st1)
+
+    # 3. Live/paper broken-box lock trailing inside get_active_portfolio_trade_status + migration idempotency + bias guard + risk sizing
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=False), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(eng, "fetch_coindcx_open_orders", return_value=[]):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "enabled": True,
+                "single_trade_margin_inr": 8000.0,
+                "user_custom_margin": True,
+                "leverage": 5,
+                "v40_box_hardening_migrated": False,
+                "email_alerts_enabled": False,
+            })
+            ran, cfg_v40 = eng.migrate_v40_box_hardening_if_needed()
+            assert ran is True and cfg_v40["enabled"] is True and cfg_v40["single_trade_margin_inr"] == 8000.0
+            assert cfg_v40["strategy_tuning"]["box_risk_pct"] == 2.0
+            assert cfg_v40["strategy_tuning"]["box_breakout_buf_pct"] == 0.30
+            assert eng.migrate_v40_box_hardening_if_needed()[0] is False
+
+            # Daily Bias Guard blocks counter-trend BROKEN_BOX_RETEST in execute_autotrade_two_entry_signal
+            w_30k = {"is_live_api": True, "total_inr": 30000.0, "available_inr": 30000.0}
+            with patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_30k), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "ok", {})), \
+                 patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=90.0):
+                ok_bias, msg_bias, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT",
+                    sig={
+                        "strategy_id": "box_theory", "signal": "LONG", "signal_kind": "BROKEN_BOX_RETEST",
+                        "single_tp_only": True, "entry": 100.0, "stop_loss": 96.0, "tp1": 112.0, "tp2": 112.0,
+                        "levels": {"trend_bias": "BEARISH", "RH": 99.0, "RL": 92.0, "SH": 100.0, "SL": 90.0},
+                    },
+                    single_trade_margin_inr=25000.0, leverage=5, usd_inr=90.0,
+                )
+                assert (not ok_bias) and ("Daily Bias Guard" in msg_bias), (ok_bias, msg_bias)
+
+            # Paper Broken-Box Step-Trail triggers TP/SL update to BE (+0.25%) at +1.0R
+            lock_brk = {
+                "pair": "B-ETH_USDT", "direction": "LONG", "strategy_id": "box_theory",
+                "entry": 100.0, "stop_loss": 96.0, "initial_sl": 96.0, "tp1": 112.0, "tp2": 112.0,
+                "margin_inr": 5000.0, "leverage": 5, "qty1": 2.0, "opened_ts": time.time() - 600,
+                "is_live_exchange": False, "is_manual": False, "tp1_order_id": "BOX_SINGLE_TP_ONLY",
+            }
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": lock_brk}, "active_trade_lock": lock_brk})
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 104.2}), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "ok", {})):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            l_after = eng._get_active_locks_map()["B-ETH_USDT"]
+            assert l_after["be_ratcheted"] is True and abs(float(l_after["stop_loss"]) - 100.25) < 1e-4, l_after
+
+            # Risk-based sizing + dynamic leverage step-down (8.5% SL -> 3x, 2% of ₹30k = ₹600 risk)
+            eng.clear_autotrade_active_lock("B-ETH_USDT")
+            placed_kw = {}
+            with patch.object(eng, "compute_market_bias", return_value={"bias": "BULLISH"}), \
+                 patch.object(eng, "is_staging_environment", return_value=True), \
+                 patch.object(eng, "get_paper_wallet_snapshot", return_value={"is_paper_wallet": True, "total_inr": 30000.0, "available_inr": 30000.0}), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_30k), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "ok", {})), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0}), \
+                 patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=90.0), \
+                 patch.object(eng, "compute_maker_limit_entry_price", return_value=100.0), \
+                 patch.object(eng, "place_coindcx_futures_order", side_effect=lambda **kw: (placed_kw.update(kw), (True, "ok", {"order_id": "o1"}))[-1]):
+                ok_rk, msg_rk, det_rk = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT",
+                    sig={
+                        "strategy_id": "box_theory", "signal": "LONG", "signal_kind": "BROKEN_BOX_RETEST",
+                        "single_tp_only": True, "entry": 100.0, "stop_loss": 91.5, "tp1": 120.0, "tp2": 120.0,
+                        "levels": {"trend_bias": "BULLISH", "RH": 99.0, "RL": 92.0, "SH": 100.0, "SL": 90.0},
+                    },
+                    single_trade_margin_inr=25000.0, leverage=5, usd_inr=90.0,
+                )
+                assert ok_rk, msg_rk
+                assert det_rk["lock"]["leverage"] == 3, det_rk["lock"]
+                # Risk = ₹600, sl_dist = 8.5%, fee+slip ~0.183% -> notional ~₹6,910 -> margin ~₹2,303 (capped way below ₹25k!)
+                assert 2000.0 <= float(det_rk["lock"]["margin_inr"]) <= 2600.0, det_rk["lock"]
+
+    print("  -> PASS: v40 Box Hardening (+1R BE/+1.5R/+2R Trail, 2% Risk Sizing + Dyn Lev, 0.30% Buf & Daily Bias) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -4429,6 +4563,7 @@ if __name__ == "__main__":
     test_32_manual_orders_never_cancelled_by_daemon()
     test_33_gcp_headless_daemon_heartbeat_and_lock_guard()
     test_34_v39_box_30m_broken_single_tp_and_daily_guards()
+    test_35_v40_box_hardening_trail_risk_buf_bias()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

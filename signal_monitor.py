@@ -246,8 +246,9 @@ def _note(strategy_id: str, sig: dict) -> str:
         )
     if sig.get("single_tp_only") or str(sig.get("signal_kind") or "") == "BROKEN_BOX_RETEST":
         return (
-            f"Broken-Box Single-TP Plan (2x 30m Break): Place 100% Maker Limit @ ${e1:,.4f} | "
-            f"SL @ ${sl_px:,.4f} (0.5% from pre-shift RH/RL) | "
+            f"Broken-Box Single-TP Plan (2x 30m Break + Buf): Place 100% Maker Limit @ ${e1:,.4f} | "
+            f"Initial SL @ ${sl_px:,.4f} (0.5% from pre-shift RH/RL) | "
+            f"Step-Trail: +1R->BE(+0.25%), +1.5R->+0.5R, +2R->+1R | "
             f"Single 100% Take Profit @ ${tp2:,.4f} (next 30d sweep/rejection level, no partial TP1)."
         )
     if e2 > 0:

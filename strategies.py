@@ -238,7 +238,11 @@ DAILY_WIN_ROE_LOCK_PCT = 9999.0     # Legacy daily win-lock removed per discipli
 # ----------------------------------------------------------------------------------------------
 STRATEGY_TUNING_DEFAULTS: dict = {
     "box_max_sweep_atr15": 0.0,             # >0: skip Box sweeps deeper than X x 15m ATR14 beyond the swept level
-    "box_disable_daily_ema50_touch": True,   # Rule 1 (v39): Daily 50 EMA Pullback Reversal (2.2) permanently disabled for AutoTrade
+    "box_disable_daily_ema50_touch": True,   # Rule 1 (v39/v40): Daily 50 EMA Pullback Reversal (2.2) permanently disabled for AutoTrade
+    "box_breakout_buf_pct": 0.30,            # v40: min % displacement beyond SH/SL for 2x30m broken-box confirmation (0 = raw close)
+    "box_broken_respect_daily_bias": True,   # v40: block counter-trend BROKEN_BOX_RETEST against Daily 50/200 EMA bias
+    "box_broken_trail_be_enabled": True,     # v40: +1R->BE (+0.25%), +1.5R->+0.5R, +2R->+1R step-trail on broken-box trades
+    "box_risk_pct": 2.0,                     # v40: fee-inclusive risk sizing % of wallet for Box AutoTrade w/ dynamic 5x/3x/2x lev (0 = fixed margin)
     "box_sweep_candle_sl": False,            # True: SL just beyond the sweep candles' extreme instead of beyond SH/SL
     "box_min_tp1_r": 0.0,                    # >0: skip Box setups whose TP1 distance < X x SL distance
     "box_v23_manual_mode": False,            # True: exact v23 Manual Box Sweep rules (Setup 0 + 15m wick confirm, Single-Slot)
@@ -275,7 +279,7 @@ UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_cost_mode",
 )
 UI_BACKTEST_MODE_CHOICES: list[tuple[str, str]] = [
-    ("box_theory", "v39 Box Theory Sweep (30m Broken-Box + 30d Single TP — AutoTrade)"),
+    ("box_theory", "v40 Hardened Box Sweep (BE/R-Trail + 2% Risk + 0.3% Buf + Bias — AutoTrade)"),
     ("mtf_ema50_1d_4h_1h", "v37 MTF 50 EMA Trend (1D/4H/1H — Archived on backup/mtf-v38)"),
 ]
 MTF_EXIT_MODE_CHOICES: dict = {
@@ -304,6 +308,10 @@ TRADE_WINDOW_CHOICES: dict = {
 STRATEGY_TUNING_LABELS: dict = {
     "box_max_sweep_atr15": "Box: max sweep depth (x 15m ATR14, 0 = off)",
     "box_disable_daily_ema50_touch": "Box: disable Daily 50 EMA touch entries",
+    "box_breakout_buf_pct": "Box: min 2x30m breakout buffer beyond SH/SL (%)",
+    "box_broken_respect_daily_bias": "Box: enforce Daily 50/200 EMA bias on broken-box retests",
+    "box_broken_trail_be_enabled": "Box: +1R BE / +1.5R / +2R step-trail on broken-box trades",
+    "box_risk_pct": "Box: risk per trade (% of wallet, 0 = fixed margin)",
     "box_sweep_candle_sl": "Box: SL beyond sweep candle (not SH/SL)",
     "box_min_tp1_r": "Box: min TP1 reward:risk (0 = off)",
     "btc_1h_trend_gate": "BTC 1H EMA50/200 trend gate",
@@ -338,6 +346,10 @@ def _clean_tuning(raw: dict | None) -> dict:
                     val = min(50.0, max(0.0, val))
                 elif k == "mtf_sl_atr_buf":
                     val = min(2.0, max(0.0, val))
+                elif k == "box_breakout_buf_pct":
+                    val = min(5.0, max(0.0, val))
+                elif k == "box_risk_pct":
+                    val = min(5.0, max(0.0, val))
                 out[k] = val
             elif k == "trade_window_utc":
                 out[k] = str(v or "").strip() if str(v or "").strip() in TRADE_WINDOW_CHOICES else ""
@@ -713,13 +725,71 @@ class Strategy:
 # ----------------------------------------------------------------------------------------------
 # Strategy 1: Box Theory + 50/200 EMA Trend, 15m Rejection & Broken-Box Invalidation Guard
 # ----------------------------------------------------------------------------------------------
-def _check_30m_box_breakout(recs_30m: list, sh: float, sl: float, lookback: int = 8) -> tuple[bool, bool, int, int]:
+def compute_broken_box_trail_sl(
+    is_long: bool,
+    entry: float,
+    initial_sl: float,
+    cur_sl: float,
+    px: float,
+    fee_be_pct: float = 0.0025,
+) -> tuple[float, int]:
     """
-    Rule 2 (v39 Box Sweep Broken-Box Rule):
-    ONLY two consecutive closed 30m candles closing above SH (upper broken) or below SL (lower broken)
-    qualifies a box as broken. Returns `(sh_broken_30m, sl_broken_30m, consec_above_sh, consec_below_sl)`.
+    v40 Monotonic Step-Trail for Broken-Box Single-TP trades (`BOX_SINGLE_TP_ONLY`):
+      - < +1.0R favorable move  -> no change (stage 0)
+      - >= +1.0R favorable move -> Fee-Protected BE (`entry * (1 +/- fee_be_pct)`, stage 1)
+      - >= +1.5R favorable move -> lock `+0.5R` (min BE, stage 2)
+      - >= +2.0R favorable move -> lock `+1.0R` (min BE, stage 3)
+    Never loosens an existing stop loss. Returns `(new_sl, stage)`.
+    """
+    e = float(entry or 0.0)
+    isl = float(initial_sl or 0.0)
+    csl = float(cur_sl or 0.0)
+    p = float(px or 0.0)
+    if e <= 0 or isl <= 0 or p <= 0:
+        return csl, 0
+    r_dist = abs(e - isl)
+    if r_dist <= 1e-12:
+        return csl, 0
+    fav_r = ((p - e) / r_dist) if is_long else ((e - p) / r_dist)
+    be_px = e * (1.0 + fee_be_pct) if is_long else max(1e-12, e * (1.0 - fee_be_pct))
+    if fav_r >= 2.0:
+        cand = max(be_px, e + 1.0 * r_dist) if is_long else min(be_px, max(1e-12, e - 1.0 * r_dist))
+        stage = 3
+    elif fav_r >= 1.5:
+        cand = max(be_px, e + 0.5 * r_dist) if is_long else min(be_px, max(1e-12, e - 0.5 * r_dist))
+        stage = 2
+    elif fav_r >= 1.0:
+        cand = be_px
+        stage = 1
+    else:
+        return csl, 0
+    cand = eng.round_asset_price(cand, e)
+    if is_long:
+        if csl > 0 and cand <= csl:
+            return csl, 0
+        return cand, stage
+    if csl > 0 and cand >= csl:
+        return csl, 0
+    return cand, stage
+
+
+def _check_30m_box_breakout(
+    recs_30m: list,
+    sh: float,
+    sl: float,
+    lookback: int = 8,
+    buffer_pct: float = 0.0,
+) -> tuple[bool, bool, int, int]:
+    """
+    Rule 2 (v39/v40 Box Sweep Broken-Box Rule):
+    Two consecutive closed 30m candles closing beyond SH*(1+buffer_pct%) (upper broken)
+    or SL*(1-buffer_pct%) (lower broken) qualifies a box as broken.
+    Returns `(sh_broken_30m, sl_broken_30m, consec_above_sh, consec_below_sl)`.
     """
     window = list(recs_30m or [])[-max(2, int(lookback)):]
+    buf = max(0.0, float(buffer_pct or 0.0)) / 100.0
+    up_thresh = sh * (1.0 + buf) if sh > 0 else 0.0
+    dn_thresh = sl * (1.0 - buf) if sl > 0 else 0.0
 
     def _max_consec(seq, pred):
         best = run = 0
@@ -732,9 +802,9 @@ def _check_30m_box_breakout(recs_30m: list, sh: float, sl: float, lookback: int 
                 run = 0
         return best
 
-    c_up = _max_consec(window, lambda x: sh > 0 and float(x["close"]) > sh)
-    c_dn = _max_consec(window, lambda x: sl > 0 and float(x["close"]) < sl)
-    return bool(sh > 0 and c_up >= 2), bool(sl > 0 and c_dn >= 2), int(c_up), int(c_dn)
+    c_up = _max_consec(window, lambda x: up_thresh > 0 and float(x["close"]) > up_thresh)
+    c_dn = _max_consec(window, lambda x: dn_thresh > 0 and float(x["close"]) < dn_thresh)
+    return bool(up_thresh > 0 and c_up >= 2), bool(dn_thresh > 0 and c_dn >= 2), int(c_up), int(c_dn)
 
 
 def _check_box_breakout_state(
@@ -748,6 +818,7 @@ def _check_box_breakout_state(
     lookback: int = 16,
     recs_30m: list | None = None,
     levels: dict | None = None,
+    breakout_buf_pct: float | None = None,
 ) -> dict:
     """
     Inspects closed candles to detect broken-box state:
@@ -811,8 +882,17 @@ def _check_box_breakout_state(
 
     use_strict_30m = recs_30m is not None
     consec_30m_up, consec_30m_dn = 0, 0
+    _eff_buf_pct = 0.0
     if use_strict_30m:
-        sh_broken, sl_broken, consec_30m_up, consec_30m_dn = _check_30m_box_breakout(recs_30m, sh, sl, lookback=8)
+        _eff_buf_pct = float(
+            get_strategy_tuning().get("box_breakout_buf_pct", 0.30)
+            if breakout_buf_pct is None
+            else breakout_buf_pct
+        )
+        _eff_buf_pct = max(0.0, _eff_buf_pct)
+        sh_broken, sl_broken, consec_30m_up, consec_30m_dn = _check_30m_box_breakout(
+            recs_30m, sh, sl, lookback=8, buffer_pct=_eff_buf_pct
+        )
         upper_box_broken = sh_broken
         lower_box_broken = sl_broken
         rh_accepted = False
@@ -843,7 +923,7 @@ def _check_box_breakout_state(
             new_sh = new_rh + up_band
             reconfig = {
                 "state": "SHIFTED_UP",
-                "trigger": f"2x 30m Closes > SH ({consec_30m_up} bars)" if use_strict_30m else ("SH Broken" if sh_broken else f"RH Accepted ({max(consec_above_rh, above_rh_8)} bars > RH)"),
+                "trigger": (f"2x 30m Closes > SH +{_eff_buf_pct:g}% ({consec_30m_up} bars)" if _eff_buf_pct > 0 else f"2x 30m Closes > SH ({consec_30m_up} bars)") if use_strict_30m else ("SH Broken" if sh_broken else f"RH Accepted ({max(consec_above_rh, above_rh_8)} bars > RH)"),
                 "RL": eng.round_asset_price(new_rl, rh),
                 "SL": eng.round_asset_price(new_sl, rh),
                 "MID": eng.round_asset_price(new_mid, rh),
@@ -864,7 +944,7 @@ def _check_box_breakout_state(
             new_sl = max(new_rl * 0.50, new_rl - dn_band)
             reconfig = {
                 "state": "SHIFTED_DOWN",
-                "trigger": f"2x 30m Closes < SL ({consec_30m_dn} bars)" if use_strict_30m else ("SL Broken" if sl_broken else f"RL Accepted ({max(consec_below_rl, below_rl_8)} bars < RL)"),
+                "trigger": (f"2x 30m Closes < SL -{_eff_buf_pct:g}% ({consec_30m_dn} bars)" if _eff_buf_pct > 0 else f"2x 30m Closes < SL ({consec_30m_dn} bars)") if use_strict_30m else ("SL Broken" if sl_broken else f"RL Accepted ({max(consec_below_rl, below_rl_8)} bars < RL)"),
                 "RL": eng.round_asset_price(new_rl, rl),
                 "SL": eng.round_asset_price(new_sl, rl),
                 "MID": eng.round_asset_price(new_mid, rl),
@@ -1174,7 +1254,10 @@ class BoxTheorySweep(Strategy):
         #          * Single 100% TP = Next 30-day sweep/rejection low below SL (`NEXT_SL_30D`)
         # ------------------------------------------------------------------
         box_h_brk = max(rh - rl, rh * 0.015)
-        if upper_box_broken and not lower_box_broken:
+        respect_brk_bias = bool(tuning.get("box_broken_respect_daily_bias", True))
+        _brk_long_bias_ok = (not respect_brk_bias) or (trend_bias in ("BULLISH", "NEUTRAL"))
+        _brk_short_bias_ok = (not respect_brk_bias) or (trend_bias in ("BEARISH", "NEUTRAL"))
+        if upper_box_broken and not lower_box_broken and _brk_long_bias_ok:
             new_rl = sh
             new_sl = rh
             retested_new_buy = (
@@ -1206,7 +1289,7 @@ class BoxTheorySweep(Strategy):
                     out.update(position_metrics(pair, entry, stop, single_tp, single_tp, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
                     return self._stamp(out)
 
-        if lower_box_broken and not upper_box_broken:
+        if lower_box_broken and not upper_box_broken and _brk_short_bias_ok:
             new_rh = sl
             new_sh = rl
             retested_new_sell = (
