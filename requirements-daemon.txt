@@ -1,0 +1,9 @@
+# Lean dependencies for the 24/7 headless GCP VM daemon (`signal_scanner.py`).
+# Kept separate from `requirements.txt` so Streamlit Cloud never rebuilds packages.
+requests>=2.31.0
+pandas>=2.0.0
+numpy>=1.24.0
+pytz>=2024.1
+gspread>=6.0.0
+oauth2client>=4.1.3
+python-dotenv>=1.0.0

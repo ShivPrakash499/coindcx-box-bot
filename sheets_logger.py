@@ -771,11 +771,12 @@ def save_live_account_sync_to_sheet(
     positions: list | None = None,
     pinned_ip: str = "",
     proxy_url: str | None = None,
+    daemon_heartbeat: dict | None = None,
 ) -> bool:
     """
-    Saves the latest verified live CoinDCX Futures wallet & positions snapshot (plus optional Static IP Proxy URL)
-    into the '_Live_Account_Sync' worksheet of 'Crypto_Trades_Journal' so that any other deployment (e.g. main vs staging)
-    can stay 100% synced even when Google Cloud NAT rotates egress IPs on one node.
+    Saves the latest verified live CoinDCX Futures wallet & positions snapshot (plus optional Static IP Proxy URL
+    and external 24/7 daemon heartbeat) into the '_Live_Account_Sync' worksheet of 'Crypto_Trades_Journal' so that
+    any other deployment (e.g. main vs staging vs GCP VM daemon) stays 100% synced.
     """
     try:
         if isinstance(wallet, dict) and wallet.get("is_live_api"):
@@ -810,6 +811,12 @@ def save_live_account_sync_to_sheet(
         if eff_proxy:
             _SHEET_SYNC_CACHE["proxy_url"] = eff_proxy
 
+        eff_hb = (
+            dict(daemon_heartbeat)
+            if isinstance(daemon_heartbeat, dict)
+            else (dict(existing_payload["daemon_heartbeat"]) if isinstance(existing_payload.get("daemon_heartbeat"), dict) else None)
+        )
+
         now_ts = _time.time()
         ist_str = _dt.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
         payload = {
@@ -819,6 +826,8 @@ def save_live_account_sync_to_sheet(
             "wallet": eff_wallet,
             "positions": eff_positions if isinstance(eff_positions, list) else [],
         }
+        if isinstance(eff_hb, dict):
+            payload["daemon_heartbeat"] = eff_hb
         headers = ["Live_Account_JSON", "Static_Proxy_URL", "Updated_IST", "Pinned_IP"]
         row2 = [json.dumps(payload, separators=(",", ":")), eff_proxy, ist_str, eff_ip]
         ws.update("A1:D2", [headers, row2])

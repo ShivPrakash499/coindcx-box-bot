@@ -220,13 +220,12 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 37
+_DAEMON_VERSION = 38
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
-@st.cache_resource
-def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
-    """Starts the 24/7 background monitor daemon once per version,
-    BEFORE check_authentication() so alerts and AutoTrade run 24/7 even when no browser session is logged in."""
+
+def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
+    """Spawns one named CryptoTradeAssistantDaemon_v{N} worker thread."""
     def _monitor_worker():
         time.sleep(15)  # Let browser static JS chunks finish loading before first background scan
         while sys.__dict__.get("_active_daemon_version") == daemon_version:
@@ -237,14 +236,24 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
                 _reload_if_updated(signal_monitor)
                 _is_exp_worker = coindcx_engine.is_experiment_environment()
                 _is_stg_worker = coindcx_engine.is_staging_environment()
+                _gcp_daemon_active = False
+                if not _is_exp_worker and not _is_stg_worker and hasattr(coindcx_engine, "is_external_daemon_active"):
+                    _gcp_daemon_active, _ = coindcx_engine.is_external_daemon_active(
+                        max_age_sec=240.0, deployment="main"
+                    )
                 if not _is_exp_worker:
                     if not coindcx_engine._PERSIST.get("session_verified") or (time.time() - float(coindcx_engine._WALLET_BALANCE_CACHE.get("ts", 0.0))) > 25.0:
                         coindcx_engine._fetch_coindcx_futures_balance_sync()
                     if (time.time() - float(coindcx_engine._ACTIVE_POSITIONS_CACHE.get("ts", 0.0))) > 25.0:
                         coindcx_engine._fetch_coindcx_active_positions_sync()
-                    if not _is_stg_worker:
+                    if not _is_stg_worker and not _gcp_daemon_active:
                         coindcx_engine._trigger_bg_sheet_account_publish()
                 if signal_monitor and not _is_exp_worker:
+                    if _gcp_daemon_active:
+                        # External 24/7 GCP VM daemon is active and leading AutoTrade on main;
+                        # keep Streamlit in warm standby so we never double-execute orders or emails.
+                        time.sleep(60)
+                        continue
                     if _is_stg_worker:
                         coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
                         coindcx_engine.rebalance_staging_paper_wallet_if_due()
@@ -295,9 +304,37 @@ def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
 
     th = threading.Thread(target=_monitor_worker, daemon=True, name=f"CryptoTradeAssistantDaemon_v{daemon_version}")
     th.start()
-    return daemon_version
+    return th
 
-_ensure_background_monitor(_DAEMON_VERSION)
+
+@st.cache_resource
+def _ensure_background_monitor(daemon_version: int = _DAEMON_VERSION):
+    """Starts the 24/7 background monitor daemon once per version and returns its thread registry
+    so the watchdog below can verify `th.is_alive()` on every rerun and auto-respawn if needed."""
+    return {
+        "version": daemon_version,
+        "thread": _spawn_background_monitor_thread(daemon_version),
+        "lock": threading.Lock(),
+    }
+
+
+def _ensure_background_monitor_alive(daemon_version: int = _DAEMON_VERSION):
+    """Watchdog: checks `th.is_alive()` on every rerun and respawns the daemon thread if it ever died."""
+    reg = _ensure_background_monitor(daemon_version)
+    if isinstance(reg, dict):
+        th = reg.get("thread")
+        if th is None or not th.is_alive():
+            lk = reg.get("lock")
+            if lk is not None:
+                with lk:
+                    if reg.get("thread") is None or not reg["thread"].is_alive():
+                        reg["thread"] = _spawn_background_monitor_thread(daemon_version)
+            else:
+                reg["thread"] = _spawn_background_monitor_thread(daemon_version)
+    return reg
+
+
+_ensure_background_monitor_alive(_DAEMON_VERSION)
 
 # ----------------- SECURITY & AUTHENTICATION GATE -----------------
 def get_security_pin():
@@ -1017,6 +1054,16 @@ elif not _is_experiment_env:
         coindcx_engine._fetch_coindcx_futures_balance_sync()
         coindcx_engine._fetch_coindcx_active_positions_sync()
         st.rerun()
+
+if not _is_staging_env and not _is_experiment_env and hasattr(coindcx_engine, "get_cached_external_daemon_status"):
+    _gcp_alive_ui, _gcp_hb_ui = coindcx_engine.get_cached_external_daemon_status(max_age_sec=240.0, deployment="main")
+    if _gcp_alive_ui:
+        _gcp_ts_lbl = str(_gcp_hb_ui.get("updated_ist") or "").replace(" IST", "")[-8:] or "Live"
+        st.sidebar.html(
+            f'<div style="font-size:0.76rem;color:{_sb_sub};margin:-4px 0 8px 0;">'
+            f'{ui_icons.orb_3d("bull", size=8)} <b style="color:{_sb_txt};">24/7 GCP Daemon:</b> Active ({_gcp_ts_lbl} IST)'
+            f'</div>'
+        )
 
 if _is_staging_env:
     _w_withdrawn = float(wallet_data.get("withdrawn_inr", 0.0) or 0.0)

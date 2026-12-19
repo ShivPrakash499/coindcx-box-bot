@@ -8,7 +8,32 @@ on:
 jobs:
   scan_and_wake:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Wake Streamlit Cloud App (Keep 24/7 Stateful Daemon Alive)
+      - name: Wake Streamlit Cloud App via Real Browser WebSocket
         run: |
-          curl -s -L -o /dev/null -w "Streamlit HTTP Status: %{http_code}\n" "https://shiv-prakash-trade-assistant.streamlit.app" || true
+          python3 -m pip install --quiet playwright
+          python3 -m playwright install chromium
+          python3 - <<'PY'
+          import sys
+          from playwright.sync_api import sync_playwright
+
+          URL = "https://shiv-prakash-trade-assistant.streamlit.app"
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page()
+              page.goto(URL, wait_until="domcontentloaded", timeout=45000)
+              page.wait_for_timeout(5000)
+              # If Streamlit Community Cloud put the app to sleep, click the wake button automatically
+              for label in ("Yes, get this app back up!", "Wake up", "Get this app back up"):
+                  btn = page.get_by_role("button", name=label)
+                  if btn.count() > 0:
+                      print(f"Found hibernation wake button ({label}); clicking...")
+                      btn.first.click()
+                      page.wait_for_timeout(15000)
+                      break
+              # Keep WebSocket session open long enough for app.py & background daemon watchdog to execute
+              page.wait_for_timeout(10000)
+              print("Page title:", page.title(), "| URL:", page.url)
+              browser.close()
+          PY

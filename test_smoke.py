@@ -1814,17 +1814,17 @@ def test_16_three_tier_main_staging_experiment_parity():
 
 
 def test_17_paper_trading_journal_fixes():
-    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v37 Tag)...")
+    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v38 Tag)...")
     import tempfile
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 37, f"Expected v37, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 38, f"Expected v38, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
         list(sl.STAGING_TRADES_HEADERS),
-        ["2026-11-26 06:01:07 IST", "B-APT_USDT", "SHORT", "0.376", "0.3883", "0.3679", "0.3484", "200", "802.47", "10x", "", "", "PAPER_AUTOTRADE_OPEN", "Strategy 1", "[v37] open", "", "", "", "", "18499.48", ""],
+        ["2026-11-26 06:01:07 IST", "B-APT_USDT", "SHORT", "0.376", "0.3883", "0.3679", "0.3484", "200", "802.47", "10x", "", "", "PAPER_AUTOTRADE_OPEN", "Strategy 1", "[v38] open", "", "", "", "", "18499.48", ""],
     ]
     updated_cells = []
     appended_rows = []
@@ -1897,7 +1897,7 @@ def test_17_paper_trading_journal_fixes():
                 "active_trade_lock": None,
             })
 
-            # Open 2 paper trades via register_app_trade_lock -> verify [v37] tag stamped
+            # Open 2 paper trades via register_app_trade_lock -> verify [v38] tag stamped
             eng.register_app_trade_lock(
                 pair="B-ETH_USDT", direction="SHORT", entry=1700.0, tp1=1680.0, tp2=1650.0, stop_loss=1750.0,
                 margin_inr=5000.0, leverage=10, qty1=0.3, mode="Staging Paper AutoTrade (Live Market)",
@@ -1908,7 +1908,7 @@ def test_17_paper_trading_journal_fixes():
                 margin_inr=5000.0, leverage=10, qty1=160.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="ema50_200",
             )
-            assert len(opened_payloads) == 2 and all("[v37]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
+            assert len(opened_payloads) == 2 and all("[v38]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
 
             # Age BOTH filled paper locks to 10 hours old (> 8h) -> MUST NOT be silently evicted!
             cfg_now = eng.get_autotrade_config()
@@ -1935,7 +1935,7 @@ def test_17_paper_trading_journal_fixes():
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
             assert len(closed_payloads) == 2, closed_payloads
-            assert all("[STAGING PAPER | v37]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
+            assert all("[STAGING PAPER | v38]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
             # Verify paper_wallet_inr settled BOTH trades accurately!
             expected_net = round(sum(float(cp["net_pnl_inr"]) for cp in closed_payloads), 2)
             cfg_end = eng.get_autotrade_config()
@@ -3401,10 +3401,10 @@ def test_28_main_box_fixed_rr_strategy1_live_and_backtest():
                 assert len(placed_orders) == 0, f"Box Fixed 1:3 R:R MUST NEVER place 50% TP1 reduce! Got {placed_orders}"
                 assert not mock_exit.called, "Box Fixed 1:3 R:R MUST NEVER fire 6h time-stop!"
 
-            # 6a. TP2 Hit -> Releases Lock + Sets Daily TP Lock -> Blocks same-day trade -> Cleared by Unlock!
+            # 6a. TP2 Hit (CoinDCX TP2 closed position -> live_positions=[]) -> Releases Lock + Sets Daily TP Lock -> Blocks same-day trade -> Cleared by Unlock!
             with patch.object(eng, "is_staging_environment", return_value=False), \
                  patch.object(eng, "is_experiment_environment", return_value=False), \
-                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=live_pos_85), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
                  patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_mock), \
                  patch.object(eng, "fetch_live_ticker", return_value={"last_price": (100.0 - strat.BOX_FIXED_RR_MULT * 3.0) - 0.2}), \
                  patch.object(eng, "cancel_coindcx_open_entry_orders"):
@@ -4047,6 +4047,150 @@ def test_32_manual_orders_never_cancelled_by_daemon():
     print("  -> PASS: Manual Orders Are 100% Protected From Daemon Cancellation, Expiry & Blanket Sweeps!")
 
 
+def test_33_gcp_headless_daemon_heartbeat_and_lock_guard():
+    print("[33/33] Verifying GCP 24/7 Headless Daemon, Direct Egress, Heartbeat Failover & No-Orphan Live Lock Guard...")
+    import tempfile
+    import threading
+    import coindcx_engine as eng
+    import sheets_logger as sl
+    import signal_monitor as sm
+    import signal_scanner as scanner
+
+    # 1. Direct egress bypasses proxy on allowlisted GCP VM (35.230.95.39)
+    with patch.dict(os.environ, {"COINDCX_DIRECT_EGRESS": "1"}, clear=False):
+        assert eng._get_coindcx_proxy_url() == "", "COINDCX_DIRECT_EGRESS=1 must bypass HTTP proxy"
+    with patch.dict(os.environ, {"COINDCX_DIRECT_EGRESS": "0", "COINDCX_PROXY_URL": "direct"}, clear=False):
+        assert eng._get_coindcx_proxy_url() == "", "COINDCX_PROXY_URL=direct must bypass HTTP proxy"
+
+    # 2. Heartbeat freshness, stale expiry, and graceful-stop immediate failover
+    fresh_hb = eng.build_external_daemon_heartbeat(host="gcp_vm", deployment="main", autotrade_enabled=True, watch_pairs=["B-ETH_USDT"])
+    stale_hb = dict(fresh_hb, ts=time.time() - 600.0)
+    stopped_hb = dict(fresh_hb, status="stopped")
+    with patch.object(sl, "load_live_account_sync_from_sheet", return_value={"ts": time.time(), "daemon_heartbeat": fresh_hb}):
+        ok_f, hb_f = eng.is_external_daemon_active(max_age_sec=240.0, deployment="main")
+        assert ok_f and hb_f.get("host") == "gcp_vm", (ok_f, hb_f)
+    with patch.object(sl, "load_live_account_sync_from_sheet", return_value={"ts": time.time(), "daemon_heartbeat": stale_hb}):
+        ok_s, _ = eng.is_external_daemon_active(max_age_sec=240.0, deployment="main")
+        assert not ok_s, "Stale GCP heartbeat (>240s) must trigger Streamlit failover"
+    with patch.object(sl, "load_live_account_sync_from_sheet", return_value={"ts": time.time(), "daemon_heartbeat": stopped_hb}):
+        ok_st, _ = eng.is_external_daemon_active(max_age_sec=240.0, deployment="main")
+        assert not ok_st, "Stopped GCP heartbeat must immediately release leader lease"
+
+    # 0ms cached UI helper check
+    prev_cache = sl._SHEET_SYNC_CACHE.get("data")
+    try:
+        sl._SHEET_SYNC_CACHE["data"] = {"ts": time.time(), "daemon_heartbeat": fresh_hb}
+        ok_ui, _ = eng.get_cached_external_daemon_status(max_age_sec=240.0, deployment="main")
+        assert ok_ui, "get_cached_external_daemon_status must read fresh heartbeat from cache in 0ms"
+    finally:
+        sl._SHEET_SYNC_CACHE["data"] = prev_cache
+
+    # 3. sync_durable_config_from_sheet pulls UI toggles without clobbering active daemon locks
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.dict(os.environ, {"APP_ENV": "main", "APP_DEPLOYMENT_ID": "main"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng._PERSIST["last_sheet_cfg_pull_ts"] = 0.0
+            local_lock = {"pair": "B-ETH_USDT", "direction": "SHORT", "entry": 1424.0, "stop_loss": 1528.65, "opened_ts": time.time()}
+            eng.save_autotrade_config({
+                "enabled": False,
+                "manual_trade_enabled": False,
+                "active_trade_locks": {"B-ETH_USDT": local_lock},
+                "active_trade_lock": local_lock,
+            })
+            remote_state = {
+                "enabled": True,
+                "manual_trade_enabled": True,
+                "strategy_tuning": {"mtf_autotrade_universe": "top4_highbeta"},
+                "active_trade_locks": {},  # Sheet has empty locks -> local daemon lock must NOT be wiped!
+            }
+            with patch.object(sl, "load_autotrade_state_from_sheet", return_value=remote_state):
+                synced = eng.sync_durable_config_from_sheet(deployment_id="main", force=True)
+            assert synced.get("enabled") is True and synced.get("manual_trade_enabled") is True, synced
+            assert synced.get("strategy_tuning", {}).get("mtf_autotrade_universe") == "top4_highbeta", synced
+            assert "B-ETH_USDT" in eng._get_active_locks_map(synced), "Local daemon lock must NOT be clobbered by Sheet pull"
+
+            # 4. No-orphan live lock guard: when live CoinDCX position is STILL OPEN past SL, lock MUST be preserved!
+            mtf_live_lock = {
+                "pair": "B-ETH_USDT",
+                "direction": "SHORT",
+                "strategy_id": "mtf_ema50_1d_4h_1h",
+                "tp1_order_id": "MTF_SPLIT_4H_1D",
+                "entry": 1424.0,
+                "tp1": 0.0,
+                "tp2": 924.29,
+                "stop_loss": 1528.65,
+                "initial_sl": 1528.65,
+                "qty1": 0.023,
+                "leverage": 3,
+                "leverage_used": 3,
+                "opened_ts": time.time() - 3600,
+                "is_live_exchange": True,
+                "entry1_pending": False,
+            }
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": mtf_live_lock}, "active_trade_lock": mtf_live_lock})
+            open_eth_pos = [{"id": "pos_eth_1", "pair": "B-ETH_USDT", "direction": "SHORT", "quantity": 0.023, "entry_price": 1424.0, "stop_loss": None, "leverage": 3}]
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=open_eth_pos), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1558.20}), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=0), \
+                 patch.object(eng, "update_coindcx_position_tpsl") as mock_tpsl, \
+                 patch("strategies.live_mtf_ema50_exit_check", return_value={"scale_out_50": False, "exit_runner_1d": False}):
+                st_open = eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert "B-ETH_USDT" in eng._get_active_locks_map(), f"Lock was prematurely cleared while live ETH position is open! {st_open}"
+            assert not mock_tpsl.called, "Must preserve 9a9c2b5 rule (never auto-heal/overwrite SL on open positions)"
+
+            # Fail-closed when live API returns None (transient error) -> lock MUST also be preserved!
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=None), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1558.20}), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=0), \
+                 patch("strategies.live_mtf_ema50_exit_check", return_value={"scale_out_50": False, "exit_runner_1d": False}):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert "B-ETH_USDT" in eng._get_active_locks_map(), "Lock must be preserved when live positions API returns None"
+
+            # Once CoinDCX explicitly confirms [] (position closed), lock clears cleanly!
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1558.20}), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=0), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert "B-ETH_USDT" not in eng._get_active_locks_map(), "Lock must clear cleanly after CoinDCX confirms position closed"
+
+    # 5. signal_scanner.run_one_cycle runs under CryptoTradeAssistantDaemon_v38 thread name cleanly
+    seen_thread_names = []
+    seen_strat_ids = []
+
+    def _fake_scan_and_alert(pairs=None, strategy_ids=None, **kw):
+        seen_thread_names.append(threading.current_thread().name)
+        seen_strat_ids.append(list(strategy_ids or []))
+        return []
+
+    with patch.object(sm, "scan_and_alert", side_effect=_fake_scan_and_alert), \
+         patch.object(eng, "get_autotrade_config", return_value={"enabled": True, "manual_trade_enabled": False, "email_alerts_enabled": True, "single_trade_margin_inr": 13500.0, "leverage": 5}), \
+         patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=92.0):
+        cyc = scanner.run_one_cycle(deployment="main", pairs_override=["B-ETH_USDT"], dry_run=True, publish_heartbeat=False)
+    assert not cyc.get("error"), cyc
+    assert seen_thread_names == [f"CryptoTradeAssistantDaemon_v{eng._REQUIRED_DAEMON_VERSION}"], seen_thread_names
+    assert seen_strat_ids == [["mtf_ema50_1d_4h_1h"]], seen_strat_ids
+
+    # 6. Static checks on app.py watchdog, Playwright workflow, and GCP installer scripts
+    with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f:
+        app_src = f.read()
+    assert "_ensure_background_monitor_alive" in app_src and "is_alive()" in app_src
+    assert "is_external_daemon_active" in app_src and "24/7 GCP Daemon:" in app_src
+
+    with open(os.path.join(ROOT_DIR, ".github", "workflows", "signal_scanner.yml"), "r", encoding="utf-8") as f:
+        wf_src = f.read()
+    assert "playwright" in wf_src and "Yes, get this app back up!" in wf_src
+
+    for rel_p in ("requirements-daemon.txt", "scripts/install_gcp_daemon.sh", "scripts/update_gcp_daemon.sh"):
+        assert os.path.exists(os.path.join(ROOT_DIR, rel_p)), f"Missing {rel_p}"
+
+    print("  -> PASS: GCP 24/7 Headless Daemon, Direct Egress, Heartbeat Failover & No-Orphan Live Lock Guard verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -4088,6 +4232,7 @@ if __name__ == "__main__":
     test_30_mtf_ema50_1d_4h_1h_strategy()
     test_31_v37_only_autotrade_and_v23_manual_toggle()
     test_32_manual_orders_never_cancelled_by_daemon()
+    test_33_gcp_headless_daemon_heartbeat_and_lock_guard()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

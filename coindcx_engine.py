@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 37
+_REQUIRED_DAEMON_VERSION = 38
 ENTRY1_LIMIT_EXPIRY_SEC = 45 * 60  # Auto-cancel unfilled AutoTrade Entry 1 limit orders after 45 mins (3 x 15m candles)
 MAX_EMA_CONCURRENT_TRADES = 2      # Cap 15m 50/200 EMA to max 2 of 3 slots so >=1 slot stays open for Box Theory Sweep
 
@@ -542,7 +542,14 @@ def _get_coindcx_proxy_url() -> str:
     Returns the configured Static IP Proxy URL (`http://user:pass@IP:8888` or `http://IP:8888`)
     for CoinDCX signed requests from Streamlit Secrets, environment variables, autotrade_config.json,
     or the shared `_Live_Account_Sync` Google Sheet tab.
+    Returns "" immediately when `COINDCX_DIRECT_EGRESS=1` (used when running directly on the
+    allowlisted GCP Static IP VM `35.230.95.39` so traffic exits directly without a proxy loop).
     """
+    if str(os.getenv("COINDCX_DIRECT_EGRESS", "") or "").strip().lower() in ("1", "true", "yes", "on"):
+        return ""
+    _env_proxy_raw = str(os.getenv("COINDCX_PROXY_URL", "") or "").strip().strip('"').strip("'")
+    if _env_proxy_raw.lower() in ("direct", "none", "off", "false"):
+        return ""
     proxy_url = ""
     try:
         import streamlit as _st
@@ -647,6 +654,131 @@ def _trigger_bg_sheet_account_publish(wallet_data: dict | None = None, positions
             pass
 
     _threading.Thread(target=_pub_worker, daemon=True, name="CoinDCXSheetSyncPub").start()
+
+
+def build_external_daemon_heartbeat(
+    host: str = "gcp_vm",
+    deployment: str = "main",
+    autotrade_enabled: bool = False,
+    watch_pairs: list | None = None,
+    status: str = "running",
+) -> dict:
+    """Builds a structured heartbeat dict stamped into `_Live_Account_Sync` by the 24/7 external GCP VM daemon."""
+    import socket as _sock
+    now_ts = time.time()
+    return {
+        "host": str(host or "gcp_vm"),
+        "hostname": _sock.gethostname(),
+        "deployment": str(deployment or _get_deployment_id() or "main"),
+        "daemon_version": int(_REQUIRED_DAEMON_VERSION),
+        "ts": round(now_ts, 2),
+        "updated_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+        "pid": int(os.getpid()),
+        "status": str(status or "running"),
+        "autotrade_enabled": bool(autotrade_enabled),
+        "watch_pairs": list(watch_pairs or []),
+    }
+
+
+def publish_external_daemon_heartbeat(
+    wallet_data: dict | None = None,
+    positions_data: list | None = None,
+    host: str = "gcp_vm",
+    deployment: str = "main",
+    autotrade_enabled: bool = False,
+    watch_pairs: list | None = None,
+    status: str = "running",
+) -> bool:
+    """Synchronously publishes live wallet, positions, and external 24/7 daemon heartbeat to `_Live_Account_Sync`."""
+    try:
+        import sheets_logger as _sl
+        hb = build_external_daemon_heartbeat(
+            host=host,
+            deployment=deployment,
+            autotrade_enabled=autotrade_enabled,
+            watch_pairs=watch_pairs,
+            status=status,
+        )
+        pinned_ip = str(_PERSIST.get("pinned_ip") or os.getenv("COINDCX_STATIC_IP", "") or "")
+        return bool(_sl.save_live_account_sync_to_sheet(
+            wallet=wallet_data if isinstance(wallet_data, dict) else _WALLET_BALANCE_CACHE.get("data"),
+            positions=positions_data if isinstance(positions_data, list) else _ACTIVE_POSITIONS_CACHE.get("data"),
+            pinned_ip=pinned_ip,
+            daemon_heartbeat=hb,
+        ))
+    except Exception as _hb_e:
+        print(f"[External Daemon Heartbeat Publish Notice]: {_hb_e}")
+        return False
+
+
+def is_external_daemon_active(
+    max_age_sec: float = 240.0,
+    deployment: str = "main",
+    force: bool = False,
+) -> tuple[bool, dict]:
+    """
+    Returns `(True, heartbeat_dict)` when an external 24/7 GCP VM daemon for `deployment`
+    has published a fresh heartbeat within `max_age_sec` seconds (default 4 minutes).
+    Used by Streamlit Cloud on `main` to stand down from duplicate AutoTrade execution
+    while retaining automatic warm failover if the external daemon ever stops heartbeating.
+    """
+    try:
+        import sheets_logger as _sl
+        snap = _sl.load_live_account_sync_from_sheet(max_age_sec=max(900.0, float(max_age_sec)), force=bool(force))
+        if not isinstance(snap, dict):
+            return False, {}
+        hb = snap.get("daemon_heartbeat")
+        if not isinstance(hb, dict):
+            return False, {}
+        hb_host = str(hb.get("host") or "").strip().lower()
+        hb_dep = str(hb.get("deployment") or "").strip().lower()
+        hb_status = str(hb.get("status") or "running").strip().lower()
+        hb_ts = float(hb.get("ts", 0.0) or 0.0)
+        age = time.time() - hb_ts
+        is_fresh = (
+            hb_host == "gcp_vm"
+            and hb_dep == str(deployment or "main").strip().lower()
+            and hb_status != "stopped"
+            and hb_ts > 0
+            and -60.0 <= age <= float(max_age_sec)
+        )
+        out = dict(hb)
+        out["age_sec"] = round(max(0.0, age), 1) if hb_ts > 0 else None
+        return bool(is_fresh), out
+    except Exception:
+        return False, {}
+
+
+def get_cached_external_daemon_status(max_age_sec: float = 240.0, deployment: str = "main") -> tuple[bool, dict]:
+    """
+    0ms non-blocking UI helper: checks the in-memory `_Live_Account_Sync` cache for a fresh
+    GCP VM daemon heartbeat without making any network/Google Sheets calls on the UI thread.
+    """
+    try:
+        import sheets_logger as _sl
+        cached = _sl._SHEET_SYNC_CACHE.get("data")
+        if not isinstance(cached, dict):
+            return False, {}
+        hb = cached.get("daemon_heartbeat")
+        if not isinstance(hb, dict):
+            return False, {}
+        hb_host = str(hb.get("host") or "").strip().lower()
+        hb_dep = str(hb.get("deployment") or "").strip().lower()
+        hb_status = str(hb.get("status") or "running").strip().lower()
+        hb_ts = float(hb.get("ts", 0.0) or 0.0)
+        age = time.time() - hb_ts
+        is_fresh = (
+            hb_host == "gcp_vm"
+            and hb_dep == str(deployment or "main").strip().lower()
+            and hb_status != "stopped"
+            and hb_ts > 0
+            and -60.0 <= age <= float(max_age_sec)
+        )
+        out = dict(hb)
+        out["age_sec"] = round(max(0.0, age), 1) if hb_ts > 0 else None
+        return bool(is_fresh), out
+    except Exception:
+        return False, {}
 
 
 def _try_load_sheet_account_bridge(api_key: str, max_age_sec: float = 900.0) -> dict | None:
@@ -5400,6 +5532,78 @@ def _persist_autotrade_state_bg(cfg: dict, sync: bool = False) -> None:
         _threading.Thread(target=_worker, daemon=True, name="AutoTradeStatePersist").start()
 
 
+_UI_SYNCED_AUTOTRADE_KEYS = (
+    "enabled",
+    "manual_trade_enabled",
+    "email_alerts_enabled",
+    "autotrade_strategy_mode",
+    "strategy_tuning",
+    "one_trade_per_day",
+    "daily_session_enabled",
+    "daily_target_pct",
+    "daily_loss_pct",
+    "session_risk_frac",
+    "fixed_risk_sizing_enabled",
+    "fixed_risk_pct",
+    "box_fixed_risk_pct",
+    "box_time_stop_hours",
+    "single_trade_margin_inr",
+    "user_custom_margin",
+    "leverage",
+    "daily_loss_stop_hit",
+    "daily_session_locked_day",
+    "daily_session_locked_reason",
+)
+
+
+def sync_durable_config_from_sheet(deployment_id: str | None = None, force: bool = False) -> dict:
+    """
+    Pulls UI-controlled AutoTrade settings (`enabled`, `manual_trade_enabled`, `strategy_tuning`,
+    `email_alerts_enabled`, margin/leverage) from `_AutoTrade_State[deployment_id]` into local config
+    without clobbering active daemon-owned `active_trade_locks` (hydrates locks only if local is empty).
+    Used by the 24/7 external GCP VM daemon (`signal_scanner.py`) so Streamlit sidebar toggles take
+    effect on the GCP VM within one 60-second scan cycle.
+    """
+    dep_id = str(deployment_id or _get_deployment_id() or "").strip()
+    local_cfg = get_autotrade_config()
+    if not dep_id:
+        return local_cfg
+    now_t = time.time()
+    last_sync_ts = float(_PERSIST.get("last_sheet_cfg_pull_ts", 0.0) or 0.0)
+    if not force and (now_t - last_sync_ts) < 45.0:
+        return local_cfg
+    _PERSIST["last_sheet_cfg_pull_ts"] = now_t
+    try:
+        import sheets_logger as _sl
+        remote = _sl.load_autotrade_state_from_sheet(dep_id)
+        if not isinstance(remote, dict) or not remote:
+            return local_cfg
+        updates = {}
+        for k in _UI_SYNCED_AUTOTRADE_KEYS:
+            if k in remote and remote.get(k) != local_cfg.get(k):
+                updates[k] = remote.get(k)
+        # Hydrate active_trade_locks from Sheet ONLY when local daemon has no active locks yet (e.g. cold boot)
+        if not _get_active_locks_map(local_cfg):
+            rem_locks = _get_active_locks_map(remote)
+            if rem_locks:
+                updates["active_trade_locks"] = rem_locks
+                updates["active_trade_lock"] = max(rem_locks.values(), key=lambda x: float(x.get("opened_ts", 0.0) or 0.0))
+        if updates:
+            # Write directly to local cache without echoing back to Sheet (prevents ping-pong writes)
+            merged = dict(local_cfg)
+            merged.update(updates)
+            merged["updated_at"] = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+            os.makedirs(os.path.dirname(AUTOTRADE_CONFIG_FILE), exist_ok=True)
+            with open(AUTOTRADE_CONFIG_FILE, "w", encoding="utf-8") as f:
+                json.dump(merged, f, indent=2)
+            _AUTOTRADE_CFG_MEM_CACHE["data"] = dict(merged)
+            _AUTOTRADE_CFG_MEM_CACHE["mtime"] = os.path.getmtime(AUTOTRADE_CONFIG_FILE)
+            return merged
+    except Exception as _sc_e:
+        print(f"[Sheet Config Pull Notice] ({dep_id}): {_sc_e}")
+    return local_cfg
+
+
 def get_autotrade_config() -> dict:
     """
     Loads persistent AutoTrade & Single-Trade Margin settings shared between the Streamlit UI
@@ -6727,11 +6931,15 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             save_autotrade_config({"active_trade_lock": lock})
 
                         # Auto-heal too-near TP1 (<0.59% from Entry 1) OR attach resting TP1 limit order once a Limit Entry 1 fills
-                        # (NEVER runs for Box Fixed 1:3 R:R, which uses 100% Bracket TP2 + fixed structural SL!)
+                        # (NEVER runs for Box Fixed 1:3 R:R or MTF 1D/4H/1H Split Exit, which manage exits dynamically!)
                         _cur_tp1_oid = str(lock.get("tp1_order_id", "") or "")
-                        _needs_tp1_limit_attach = (_cur_tp1_oid in ("", "DAEMON_50PCT_REDUCE_AT_TP1")) and (str(lock.get("strategy_id", "box_theory")) != "ema9_retest") and (not is_fixed_rr_lock)
-                        _tp1_too_near = (not is_fixed_rr_lock) and (l_entry > 0 and abs(l_tp1 - l_entry) / l_entry < 0.0059)
-                        if not is_fixed_rr_lock and not tp1_already_hit and (_tp1_too_near or _needs_tp1_limit_attach):
+                        _is_mtf_lock_early = (
+                            str(lock.get("strategy_id", "")) == "mtf_ema50_1d_4h_1h"
+                            or _cur_tp1_oid == "MTF_SPLIT_4H_1D"
+                        )
+                        _needs_tp1_limit_attach = (_cur_tp1_oid in ("", "DAEMON_50PCT_REDUCE_AT_TP1")) and (str(lock.get("strategy_id", "box_theory")) != "ema9_retest") and (not is_fixed_rr_lock) and (not _is_mtf_lock_early)
+                        _tp1_too_near = (not is_fixed_rr_lock) and (not _is_mtf_lock_early) and (l_entry > 0 and abs(l_tp1 - l_entry) / l_entry < 0.0059)
+                        if not is_fixed_rr_lock and not _is_mtf_lock_early and not tp1_already_hit and (_tp1_too_near or _needs_tp1_limit_attach):
                             try:
                                 _box_lvls = calculate_daily_box_levels(l_pair)
                             except Exception:
@@ -6987,6 +7195,31 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                         if hit_tp2 or hit_sl:
                             if is_live_ex:
                                 cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
+                                if live_positions is None or matched_live_pos is not None:
+                                    # Fail-closed: NEVER clear the active lock if live positions couldn't be verified
+                                    # OR while the CoinDCX position is STILL OPEN on the exchange!
+                                    if matched_live_pos is not None:
+                                        print(
+                                            f"[Live Lock Preserved] {l_pair}: price ${px:,.4f} crossed "
+                                            f"{'TP2' if hit_tp2 else 'SL'} (${l_tp2 if hit_tp2 else l_sl:,.4f}) "
+                                            f"but CoinDCX position is still open — retaining lock until exchange confirms close."
+                                        )
+                                    if not is_mtf_split_lock:
+                                        managed_locks[l_pair] = lock
+                                        continue
+                                    # For MTF split locks, fall through so 4H scale-out / 1D 50 EMA runner exit stays active.
+                                else:
+                                    if _day_lock_after_trade and not is_mtf_split_lock:
+                                        _trade_won = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
+                                        set_daily_session_lock(
+                                            ("Daily Target Hit (1:3 R:R TP)" if hit_tp2 else "Daily Stop Loss Hit (Fixed SH/SL)") if is_fixed_rr_lock
+                                            else ("Daily Win: trade closed in profit" if _trade_won else "Daily Loss: trade stopped out"),
+                                            pair=l_pair,
+                                            sync_sheet=True,
+                                        )
+                                    clear_autotrade_active_lock(l_pair, sync_sheet=True)
+                                    closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
+                                    continue
                             else:
                                 if is_fixed_rr_lock:
                                     _exit_r = "Fixed 1:3 R:R Target Hit (100%)" if hit_tp2 else "Fixed Structural Stop Loss Hit"
@@ -6995,17 +7228,17 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 else:
                                     _exit_r = "TP2 Target Hit" if hit_tp2 else ("Profit-Locked SL Hit" if tp1_already_hit else ("80% TP1 Breakeven SL Hit" if lock.get("tp1_80pct_be_ratcheted") else "Stop Loss Hit"))
                                 _log_paper_close(l_sl if (is_mtf_split_lock and hit_sl and l_sl > 0) else px, _exit_r)
-                            if _day_lock_after_trade and not is_mtf_split_lock:
-                                _trade_won = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
-                                set_daily_session_lock(
-                                    ("Daily Target Hit (1:3 R:R TP)" if hit_tp2 else "Daily Stop Loss Hit (Fixed SH/SL)") if is_fixed_rr_lock
-                                    else ("Daily Win: trade closed in profit" if _trade_won else "Daily Loss: trade stopped out"),
-                                    pair=l_pair,
-                                    sync_sheet=True,
-                                )
-                            clear_autotrade_active_lock(l_pair, sync_sheet=not is_live_ex)
-                            closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
-                            continue
+                                if _day_lock_after_trade and not is_mtf_split_lock:
+                                    _trade_won = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
+                                    set_daily_session_lock(
+                                        ("Daily Target Hit (1:3 R:R TP)" if hit_tp2 else "Daily Stop Loss Hit (Fixed SH/SL)") if is_fixed_rr_lock
+                                        else ("Daily Win: trade closed in profit" if _trade_won else "Daily Loss: trade stopped out"),
+                                        pair=l_pair,
+                                        sync_sheet=True,
+                                    )
+                                clear_autotrade_active_lock(l_pair, sync_sheet=True)
+                                closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
+                                continue
 
                         # Box Fixed 1:3 R:R: STRICTLY NO TP1 50% partial book, NO breakeven trail,
                         # NO runner SL ratchet, and NO 6h time-stop — hold untouched until fixed TP2 or fixed SL!
