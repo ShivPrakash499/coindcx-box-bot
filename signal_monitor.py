@@ -181,6 +181,8 @@ def _autotrade_signal_eligible(strategy_id: str, direction: str, auto_mode: str,
     m = strat_registry.resolve_autotrade_mode(auto_mode)
     d = str(direction or "").upper()
     if m == "mtf_ema50_1d_4h_1h":
+        if strategy_id == "box_theory":
+            return bool(eng.get_autotrade_config().get("box_autotrade_enabled", False))
         if strategy_id != "mtf_ema50_1d_4h_1h":
             return False
         if pair:
@@ -294,8 +296,11 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
     email_cfg_enabled = bool(auto_cfg.get("email_alerts_enabled", False if _non_live_env else True))
     send = bool(send) and email_cfg_enabled
 
+    # Dual AutoTrade flag: `autotrade` gates MTF V1a; `box_autotrade` independently gates Box Sweep (all-12 coins)
+    box_autotrade_on = bool(auto_cfg.get("box_autotrade_enabled", False))
+    any_autotrade_on = bool(autotrade) or (auto_mode == "mtf_ema50_1d_4h_1h" and box_autotrade_on)
     if not pairs:
-        if auto_mode == "mtf_ema50_1d_4h_1h":
+        if auto_mode == "mtf_ema50_1d_4h_1h" and not box_autotrade_on:
             pairs = list(strat_registry.mtf_allowed_autotrade_pairs())
         else:
             pairs = eng.get_high_volatility_watchlist(top_n=12)
@@ -304,7 +309,9 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
         vol_order = {m["pair"]: idx for idx, m in enumerate(eng.fetch_top_volatility_movers(pairs, top_n=len(pairs)))}
         pairs = sorted(list(pairs), key=lambda p: vol_order.get(p, 999))
 
-    strategy_ids = strategy_ids or enabled_strategy_ids()
+    strategy_ids = list(strategy_ids or enabled_strategy_ids())
+    if auto_mode == "mtf_ema50_1d_4h_1h" and box_autotrade_on and "box_theory" not in strategy_ids:
+        strategy_ids.append("box_theory")
     today_ist = datetime.now(eng.IST).strftime("%Y-%m-%d")
     is_daemon_thread = threading.current_thread().name.startswith("CryptoTradeAssistantDaemon")
 
@@ -337,7 +344,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
             if _ap:
                 open_live_pairs.add(_ap)
                 open_live_bases.add(_canon_pair(_ap))
-        if len(open_live_bases) >= max_slots_now:
+        if int(slot_status.get("count", len(open_live_bases)) or len(open_live_bases)) >= max_slots_now:
             portfolio_occupied = True
             if not active_Slot_pair:
                 active_Slot_pair = next(iter(open_live_pairs), None)
@@ -442,8 +449,26 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                     results.append({**row, "message": f"skipped: TP ROE ({sig.get('roe_tp1')}%) < 3% minimum"})
                     continue
 
-                # Skip sending duplicate setup alerts or opening trades on assets ALREADY in a Live Trade
+                # Skip duplicate same-strategy / opposite-direction trades on assets already active.
+                # Same-direction cross-strategy entries (e.g. MTF + Box) pass through on Staging Paper only.
+                _sig_dir_n = "LONG" if str(sig.get("signal", "")).upper() in ("LONG", "BUY") else "SHORT"
+                _cur_locks_scan = eng._get_active_locks_map(auto_cfg) if hasattr(eng, "_get_active_locks_map") else {}
+                _same_pair_blk = False
                 if pair in open_live_pairs or (pair_base and pair_base in open_live_bases):
+                    _matching_lks = [
+                        v for k, v in _cur_locks_scan.items()
+                        if _canon_pair(str(v.get("pair") or str(k).split("::")[0])) == pair_base
+                        and bool(v.get("is_live_exchange")) == (not _is_stg_scan)
+                    ]
+                    if _is_stg_scan and _matching_lks:
+                        _same_pair_blk = any(
+                            str(v.get("strategy_id") or "box_theory") == sid
+                            or (("LONG" if str(v.get("direction", "")).upper() in ("LONG", "BUY") else "SHORT") != _sig_dir_n)
+                            for v in _matching_lks
+                        )
+                    else:
+                        _same_pair_blk = True
+                if _same_pair_blk:
                     results.append({
                         **row,
                         "message": f"skipped: {pair} is already in an active Live Trade"
@@ -552,11 +577,16 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                 # If AutoTrade is toggled ON in Sidebar and no other coin is active, place the 2-Entry + Runner trade!
                 # Even if a SIGNAL email was already sent earlier while AutoTrade was OFF, execute immediately
                 # as long as this confirmed signal has not already been autotraded!
-                if autotrade and daily_stop_hit:
+                _strat_auto_enabled = (
+                    box_autotrade_on
+                    if (auto_mode == "mtf_ema50_1d_4h_1h" and str(sig.get("strategy_id") or s.id) == "box_theory")
+                    else bool(autotrade)
+                )
+                if any_autotrade_on and _strat_auto_enabled and daily_stop_hit:
                     autotrade_error = daily_stop_msg
                     msg = f"{msg} | 🛑 {daily_stop_msg}"
                 elif (
-                    autotrade
+                    _strat_auto_enabled
                     and _autotrade_signal_eligible(str(sig.get("strategy_id") or s.id), sig.get("signal"), auto_mode, pair)
                     and not portfolio_occupied
                     and not already_autotraded_candle

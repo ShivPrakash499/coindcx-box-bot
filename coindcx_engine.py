@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 42
+_REQUIRED_DAEMON_VERSION = 43
 _AUTOTRADE_SHORT_NAME = "MTF V1a"
 _MANUAL_BOX_VERSION = 40
 _MANUAL_SHORT_NAME = "Box Sweep"
@@ -4398,7 +4398,7 @@ STAGING_ALLOCATION_FRACTION = 1.0
 STAGING_DEFAULT_LEVERAGE = 5
 
 
-DEFAULT_DAILY_PROFIT_TARGET_PCT = 10.0  # Exit ALL AutoTrade trades & lock day when unrealized PnL >= +10% of day-start wallet
+DEFAULT_DAILY_PROFIT_TARGET_PCT = 0.0   # Removed per user request (only Daily Loss Stop remains active)
 DEFAULT_DAILY_LOSS_LIMIT_PCT = 5.0      # Close ALL AutoTrade trades & lock day when realized/wallet loss >= 5% of day-start wallet
 DEFAULT_BOX_RISK_PCT = 2.0              # v40: Default fee-inclusive wallet risk % per Box AutoTrade (0 = fixed margin)
 DEFAULT_BOX_BREAKOUT_BUF_PCT = 0.30     # v40: Default min displacement % past SH/SL for 2x30m broken-box rule
@@ -4936,17 +4936,18 @@ def build_historical_regime_map(pairs: list[str] = None, duration_days: int = 30
 
 
 def _get_active_locks_map(cfg: dict = None) -> dict[str, dict]:
-    """Returns a normalized {pair: lock_dict} map combining multi-pair `active_trade_locks` and legacy `active_trade_lock`."""
+    """Returns a normalized {lock_key: lock_dict} map combining multi-pair/multi-strategy `active_trade_locks` and legacy `active_trade_lock`."""
     cfg = cfg if isinstance(cfg, dict) else get_autotrade_config()
     out: dict[str, dict] = {}
     raw_map = cfg.get("active_trade_locks")
     if isinstance(raw_map, dict):
-        for _, lk in raw_map.items():
+        for raw_k, lk in raw_map.items():
             if isinstance(lk, dict) and lk.get("pair"):
-                out[str(lk["pair"])] = dict(lk)
+                _lk_key = str(lk.get("lock_key") or (raw_k if "::" in str(raw_k) else lk["pair"]))
+                out[_lk_key] = dict(lk)
     legacy = cfg.get("active_trade_lock")
     if isinstance(legacy, dict) and legacy.get("pair"):
-        lp = str(legacy["pair"])
+        lp = str(legacy.get("lock_key") or legacy["pair"])
         if lp not in out:
             out[lp] = dict(legacy)
     return out
@@ -5050,6 +5051,7 @@ _AUTOTRADE_CFG_MEM_CACHE = _PERSIST.setdefault("autotrade_cfg_cache", {"mtime": 
 # Keys that must survive a Streamlit Cloud restart (persisted per deployment to the Google Sheet)
 _DURABLE_AUTOTRADE_KEYS = (
     "enabled",
+    "box_autotrade_enabled",
     "manual_trade_enabled",
     "recommended_autotrade_v3_migrated",
     "mtf_ema50_v2_eth_solo_migrated",
@@ -5058,6 +5060,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "v40_box_hardening_migrated",
     "v41_mtf_auto_v40_manual_migrated",
     "v42_v1a_rule_ab_migrated",
+    "v43_dual_autotrade_migrated",
     "mtf_sl_streak_state",
     "max_concurrent_trades",
     "daily_profit_target_pct",
@@ -5527,6 +5530,33 @@ def migrate_v42_v1a_rule_ab_if_needed() -> tuple[bool, dict]:
     return True, save_autotrade_config(updates, sync_sheet=True)
 
 
+def migrate_v43_dual_autotrade_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent migration enabling dual AutoTrade controls (MTF V1a + Box Sweep):
+      - Shared pool of `max_concurrent_trades = 3` (first-come first-served, no Box slot cap).
+      - Removes the old +10% daily profit exit guard (`daily_profit_target_pct = 0.0`).
+      - Box Sweep AutoTrade (`box_autotrade_enabled`, all-12 coins, 2.0% risk/trade):
+          * `staging` (Paper): ON (`True`)
+          * `main` (Live): OFF (`False`)
+      - Preserves `enabled`, `paper_autotrade_enabled`, `manual_trade_enabled`, custom margin, leverage, and open locks.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v43_dual_autotrade_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning["box_risk_pct"] = 2.0
+    updates = {
+        "box_autotrade_enabled": bool(is_staging_environment()),
+        "daily_profit_target_pct": 0.0,
+        "max_concurrent_trades": 3,
+        "strategy_tuning": cur_tuning,
+        "v43_dual_autotrade_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
 def check_mtf_sl_cooldown(
     pair: str,
     direction: str,
@@ -5897,6 +5927,7 @@ def get_autotrade_config() -> dict:
     _eff_alloc = get_effective_allocation_fraction()
     default_cfg = {
         "enabled": False,
+        "box_autotrade_enabled": False,
         "manual_trade_enabled": False,
         "paper_autotrade_enabled": True if _is_stg else False,
         "email_alerts_enabled": False if (_is_stg or _is_exp) else True,
@@ -6014,8 +6045,9 @@ def clear_autotrade_active_lock(pair: str = None, sync_sheet: bool = False) -> d
                     if p_ts <= 0 or abs(float(h.get("opened_ts", 0.0) or 0.0) - p_ts) < 5.0:
                         h["closed"] = True
             try:
-                import signal_monitor as _sm_clr
-                _sm_clr.clear_mtf_position_state(p_pair)
+                if "::" not in str(p_pair):
+                    import signal_monitor as _sm_clr
+                    _sm_clr.clear_mtf_position_state(p_pair)
             except Exception:
                 pass
         next_primary = (
@@ -6542,19 +6574,29 @@ def register_app_trade_lock(
             pass
     cfg = get_autotrade_config()
     locks_map = _get_active_locks_map(cfg)
-    prev_lock = locks_map.get(pair) or cfg.get("active_trade_lock") or {}
-    if pair in locks_map and float(locks_map[pair].get("target_qty1", 0.0) or 0.0) > float(lock_info["target_qty1"]):
-        lock_info["target_qty1"] = float(locks_map[pair]["target_qty1"])
     is_paper_autotrade = ("Paper AutoTrade" in str(mode)) or (not is_live_exchange and is_staging_environment())
+    lock_key = str(pair)
+    if is_paper_autotrade and str(pair) in locks_map:
+        _ex_lk = locks_map[str(pair)]
+        if (
+            str(_ex_lk.get("strategy_id") or "box_theory") != str(lock_info["strategy_id"])
+            and str(_ex_lk.get("direction") or "").upper() == lock_info["direction"]
+        ):
+            lock_key = f"{pair}::{lock_info['strategy_id']}"
+    prev_lock = locks_map.get(lock_key) or cfg.get("active_trade_lock") or {}
+    if lock_key in locks_map and float(locks_map[lock_key].get("target_qty1", 0.0) or 0.0) > float(lock_info["target_qty1"]):
+        lock_info["target_qty1"] = float(locks_map[lock_key]["target_qty1"])
+    lock_info["lock_key"] = lock_key
     should_log_sheet = bool(
         (is_live_exchange or is_paper_autotrade)
         and (
             prev_lock.get("pair") != pair
+            or str(prev_lock.get("strategy_id") or "") != str(lock_info["strategy_id"])
             or str(prev_lock.get("direction", "")).upper() != str(direction).upper()
             or (time.time() - float(prev_lock.get("opened_ts", 0.0) or 0.0)) > 600
         )
     )
-    locks_map[pair] = lock_info
+    locks_map[lock_key] = lock_info
     hist = cfg.get("history", [])
     hist.insert(0, {**lock_info, "status": "APP_API_LOCK_SET"})
     save_autotrade_config(
@@ -7094,13 +7136,13 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                 else fetch_coindcx_futures_balance(force_refresh=False)
             )
             _dg_hit, _dg_msg, _dg_info = check_live_daily_loss_stop(_dl_w_mgr, live_positions=live_positions)
-            if _dg_hit and (_dg_info.get("daily_profit_target_hit") or _dg_info.get("daily_loss_hit")):
+            if _dg_hit and _dg_info.get("daily_loss_hit"):
                 _has_auto_lock = any(
                     not (bool(lk.get("is_manual", False)) or ("manual" in str(lk.get("mode") or "").lower()))
                     for _, lk in sorted_locks
                 )
                 if _has_auto_lock:
-                    _dg_type = "TP" if _dg_info.get("daily_profit_target_hit") else "SL"
+                    _dg_type = "SL"
                     close_all_autotrade_positions_for_daily_guard(
                         reason=_dg_msg,
                         lock_type=_dg_type,
@@ -7123,7 +7165,8 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
         managed_locks: dict[str, dict] = {}
         closed_notes: list[str] = []
 
-        for l_pair, lock in sorted_locks:
+        for l_key, lock in sorted_locks:
+            l_pair = str(lock.get("pair") or l_key.split("::")[0])
             try:
                 l_dir = str(lock.get("direction", "LONG")).upper()
                 l_entry = float(lock.get("entry", 0.0) or 0.0)
@@ -7169,7 +7212,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                         elif lock.get("missing_count", 0) > 0:
                             lock["missing_count"] = 0
                             save_autotrade_config({"active_trade_lock": lock})
-                    managed_locks[l_pair] = lock
+                    managed_locks[l_key] = lock
                     continue
 
                 # Never silently evict an open filled paper trade (or verified open live position) after 8h!
@@ -7530,7 +7573,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                             f"but CoinDCX position is still open — retaining lock until exchange confirms close."
                                         )
                                     if not is_mtf_split_lock:
-                                        managed_locks[l_pair] = lock
+                                        managed_locks[l_key] = lock
                                         continue
                                     # For MTF split locks, fall through so 4H scale-out / 1D 50 EMA runner exit stays active.
                                 else:
@@ -7545,7 +7588,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     if is_mtf_split_lock:
                                         _is_w_mtf = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
                                         record_mtf_trade_outcome(l_pair, l_dir, is_full_sl=(hit_sl and not tp1_already_hit), is_win=_is_w_mtf)
-                                    clear_autotrade_active_lock(l_pair, sync_sheet=True)
+                                    clear_autotrade_active_lock(l_key, sync_sheet=True)
                                     closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
                                     continue
                             else:
@@ -7569,13 +7612,13 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                         pair=l_pair,
                                         sync_sheet=True,
                                     )
-                                clear_autotrade_active_lock(l_pair, sync_sheet=True)
+                                clear_autotrade_active_lock(l_key, sync_sheet=True)
                                 closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
                                 continue
 
                         # Box Fixed 1:3 R:R: STRICTLY NO TP1 50% partial book, NO breakeven trail, NO runner ratchet.
                         if is_fixed_rr_lock:
-                            managed_locks[l_pair] = lock
+                            managed_locks[l_key] = lock
                             continue
 
                         # v40 Broken-Box Single-TP (`BOX_SINGLE_TP_ONLY`): NO partial TP1, but monotonic step-trail
@@ -7614,7 +7657,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                             closed_notes.append(f"{l_pair} broken-box SL trailed (stage {_brk_stage}) -> ${_next_brk_sl}")
                             except Exception as _be_err:
                                 print(f"[v{_MANUAL_BOX_VERSION} Broken-Box Trail Notice] {l_pair}: {_be_err}")
-                            managed_locks[l_pair] = lock
+                            managed_locks[l_key] = lock
                             continue
 
                         if is_mtf_split_lock:
@@ -7741,7 +7784,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                         update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=_be_sl, pair=l_pair)
                             except Exception as _mtf_e:
                                 print(f"[MTF Split Exit Notice] {l_pair}: {_mtf_e}")
-                            managed_locks[l_pair] = lock
+                            managed_locks[l_key] = lock
                             continue
 
                         # Stage 1: Price reaches TP1 -> Book 50%, Cancel Entry 2, Ratchet SL to Profit Lock
@@ -7880,19 +7923,20 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
                                 else:
                                     _log_paper_close(px, f"{_ts_hrs_cfg:g}h Stagnant Box Time-Stop")
-                                clear_autotrade_active_lock(l_pair, sync_sheet=not is_live_ex)
+                                clear_autotrade_active_lock(l_key, sync_sheet=not is_live_ex)
                                 closed_notes.append(f"{l_pair} closed ({_ts_hrs_cfg:g}h Stagnant Box Time-Stop)")
                                 continue
 
-                managed_locks[l_pair] = lock
+                managed_locks[l_key] = lock
             except Exception:
-                managed_locks[l_pair] = lock
+                managed_locks[l_key] = lock
 
         # Safeguard any OTHER live CoinDCX positions that don't have a local lock entry
         if any_live_lock and live_positions:
+            _managed_base_pairs = {str(lk.get("pair") or k.split("::")[0]) for k, lk in managed_locks.items()}
             for other_pos in live_positions:
                 o_pair = other_pos.get("pair")
-                if not o_pair or o_pair in managed_locks:
+                if not o_pair or o_pair in _managed_base_pairs:
                     continue
                 try:
                     _auto_protect_live_position_tp1_sl(other_pos)
@@ -7908,12 +7952,15 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                 if eo.get("pair")
             ]
             _pos_src = [] if _is_stg_env else (live_positions if isinstance(live_positions, list) else (_ACTIVE_POSITIONS_CACHE.get("data") or []))
-            _act_pairs2 = list(dict.fromkeys(
+            _slot_keys = list(dict.fromkeys(
                 [p.get("pair") for p in _pos_src if isinstance(p, dict) and p.get("pair")]
                 + _eo_pairs
                 + list(managed_locks.keys())
             ))
-            _cnt2 = max(1, len(_act_pairs2))
+            _act_pairs2 = list(dict.fromkeys(
+                [str(k).split("::")[0] for k in _slot_keys]
+            ))
+            _cnt2 = max(1, len(_slot_keys))
             return {
                 "is_occupied": _cnt2 >= _max_slots_eff,
                 "has_active_trade": True,
@@ -8361,11 +8408,6 @@ def check_live_daily_loss_stop(wallet: dict | None = None, live_positions: list 
         _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Staging Paper")
         if _tgt_hit:
             return True, _tgt_msg, {**info, "daily_target_hit": True, "lock_type": "TP"}
-        if auto_mode == "box_theory" and profit_pct > 0 and profit_limit > 0 and (unreal_pnl >= profit_limit or (cur - start) >= profit_limit):
-            return True, (
-                f"Daily Profit Target Hit (+{profit_pct:.1f}% Staging Paper): Unrealized PnL ₹{unreal_pnl:,.2f} "
-                f"(target ₹{profit_limit:,.2f} of day-start ₹{start:,.2f}). Exiting all AutoTrade positions for {today}."
-            ), {**info, "daily_profit_target_hit": True, "daily_session_locked": True, "lock_type": "TP"}
         if loss_pct > 0 and loss >= limit:
             if cfg.get("daily_loss_stop_hit") != today:
                 save_autotrade_config({"daily_loss_stop_hit": today})
@@ -8402,11 +8444,6 @@ def check_live_daily_loss_stop(wallet: dict | None = None, live_positions: list 
     _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Live")
     if _tgt_hit:
         return True, _tgt_msg, {**info, "daily_target_hit": True, "lock_type": "TP"}
-    if auto_mode == "box_theory" and profit_pct > 0 and profit_limit > 0 and (unreal_pnl >= profit_limit or (cur - start) >= profit_limit):
-        return True, (
-            f"Daily Profit Target Hit (+{profit_pct:.1f}%): Unrealized PnL ₹{unreal_pnl:,.2f} "
-            f"(target ₹{profit_limit:,.2f} of day-start ₹{start:,.2f}). Exiting all AutoTrade positions for {today}."
-        ), {**info, "daily_profit_target_hit": True, "daily_session_locked": True, "lock_type": "TP"}
     if loss_pct > 0 and loss >= limit:
         if cfg.get("daily_loss_stop_hit") != today:
             save_autotrade_config({"daily_loss_stop_hit": today})
@@ -8530,24 +8567,67 @@ def execute_autotrade_two_entry_signal(
             f"is below CoinDCX's ₹2,448 minimum. {_cap_note}"
         ), {"wallet": _wallet_now}
 
+    direction = str(sig.get("signal") or sig.get("direction", "LONG")).upper()
+    norm_dir = "LONG" if direction in ("LONG", "BUY") else "SHORT"
+    _req_strat_id = str(sig.get("strategy_id") or "box_theory")
+
+    def _same_pair_lock_check(lock_map: dict, live_pos_list: list | None = None) -> tuple[bool, str]:
+        _same_dir_diff_strat = False
+        _existing_strats: list[str] = []
+        for _lk_k, _lk_v in lock_map.items():
+            if bool(_lk_v.get("is_live_exchange")) != (not staging_paper_only):
+                continue
+            _lk_pair = str(_lk_v.get("pair") or str(_lk_k).split("::")[0])
+            if _lk_pair != pair:
+                continue
+            if not staging_paper_only and (time.time() - float(_lk_v.get("opened_ts", 0.0) or 0.0)) >= ENTRY1_LIMIT_EXPIRY_SEC:
+                continue
+            _lk_dir = "LONG" if str(_lk_v.get("direction", "")).upper() in ("LONG", "BUY") else "SHORT"
+            _lk_sid = str(_lk_v.get("strategy_id") or "box_theory")
+            if _lk_dir != norm_dir:
+                return True, (
+                    f"Opposite-Direction Hedge Guard: {pair} already has an open {_lk_dir} ({_lk_sid}); "
+                    f"blocking opposite {norm_dir} ({_req_strat_id})."
+                )
+            if _lk_sid == _req_strat_id:
+                return True, f"Duplicate Pair Guard: {pair} already has an active {_req_strat_id} {norm_dir} trade/order."
+            _same_dir_diff_strat = True
+            _existing_strats.append(_lk_sid)
+        if not staging_paper_only and live_pos_list:
+            for _lp_c in live_pos_list:
+                if isinstance(_lp_c, dict) and str(_lp_c.get("pair") or "") == pair:
+                    _lp_dir = "LONG" if str(_lp_c.get("direction", "")).upper() in ("LONG", "BUY") else "SHORT"
+                    if _lp_dir != norm_dir:
+                        return True, f"Opposite-Direction Hedge Guard: Live CoinDCX already holds {_lp_dir} on {pair}; blocking {norm_dir}."
+                    if _same_dir_diff_strat:
+                        return True, (
+                            f"CoinDCX One-Way Netting Guard: Live {pair} already holds a {_lp_dir} position "
+                            f"(shared position-level SL/TP); blocking 2nd live strategy ({_req_strat_id}) to protect existing SL/TP."
+                        )
+                    return True, f"Duplicate Pair Guard: CoinDCX already has an open {_lp_dir} position on {pair}. Skipping duplicate {pair} order."
+        if _same_dir_diff_strat and not staging_paper_only:
+            return True, (
+                f"CoinDCX One-Way Netting Guard: Live {pair} already has an active {', '.join(_existing_strats)} "
+                f"{norm_dir} order (shared position-level SL/TP); blocking {_req_strat_id}."
+            )
+        return False, ""
+
     slot = get_active_portfolio_trade_status()
     slot_pairs = list(slot.get("active_pairs") or ([slot.get("active_pair")] if slot.get("active_pair") else []))
-    if pair in slot_pairs:
-        return False, (
-            f"Duplicate Pair Guard: Active trade or resting limit order already open on {pair} ({slot.get('source')}). "
-            f"Skipping duplicate {pair} order."
-        ), {"slot_status": slot}
+    _blk_dup_0, _msg_dup_0 = _same_pair_lock_check(_get_active_locks_map(cfg), None)
+    if _blk_dup_0:
+        return False, _msg_dup_0, {"slot_status": slot}
     if slot.get("is_occupied"):
         act_p = slot.get("active_pair") or ", ".join(slot_pairs[:max_slots])
         slot_cnt = int(slot.get("count", len(slot_pairs)) or 1)
-        if act_p == pair or slot_cnt >= max_slots:
+        if slot_cnt >= max_slots:
             return False, (
                 f"Portfolio Slot Guard ({slot_cnt}/{max_slots} active): Active trades/orders already open on {act_p} ({slot.get('source')}). "
                 f"Skipping {pair}."
             ), {"slot_status": slot}
 
     # Mandatory synchronous live CoinDCX position + resting open-order check (Main live only;
-    # on Staging Paper-Only, only count Staging's own paper locks so Main's live positions never block Staging's 1 paper slot!)
+    # on Staging Paper-Only, only count Staging's own paper locks so Main's live positions never block Staging's paper slots!)
     live_ex_pos = None if staging_paper_only else _fetch_coindcx_active_positions_sync(return_none_on_error=True)
     if live_ex_pos is None and os.getenv("COINDCX_API_KEY") and not staging_paper_only:
         return False, (
@@ -8556,45 +8636,39 @@ def execute_autotrade_two_entry_signal(
         ), {"live_ex_pos": None}
 
     open_entry_orders = None
-    occupied_pairs: list[str] = []
+    occupied_slots: list[str] = []
     if not staging_paper_only:
         for _lp in (live_ex_pos or []):
             _p_n = _lp.get("pair") if isinstance(_lp, dict) else None
-            if _p_n and _p_n not in occupied_pairs:
-                occupied_pairs.append(str(_p_n))
+            if _p_n and _p_n not in occupied_slots:
+                occupied_slots.append(str(_p_n))
         if isinstance(_wallet_now, dict) and _wallet_now.get("is_live_api"):
             try:
                 open_entry_orders = get_open_entry_limit_orders(live_positions=live_ex_pos, cfg=cfg)
                 for _eo in (open_entry_orders or []):
                     _ep = _eo.get("pair")
-                    if _ep and _ep not in occupied_pairs:
-                        occupied_pairs.append(str(_ep))
+                    if _ep and _ep not in occupied_slots:
+                        occupied_slots.append(str(_ep))
             except Exception:
                 open_entry_orders = None
     _now_chk = time.time()
     for _lkp, _lkv in _get_active_locks_map(cfg).items():
         if bool(_lkv.get("is_live_exchange")) == (not staging_paper_only):
-            # On Staging paper locks are filled simulated positions (never expire after 4h);
-            # on Main keep ENTRY1_LIMIT_EXPIRY_SEC guard for pending local locks
             if staging_paper_only or (_now_chk - float(_lkv.get("opened_ts", 0.0) or 0.0)) < ENTRY1_LIMIT_EXPIRY_SEC:
-                if _lkp not in occupied_pairs:
-                    occupied_pairs.append(str(_lkp))
+                if _lkp not in occupied_slots:
+                    occupied_slots.append(str(_lkp))
 
-    if pair in occupied_pairs:
-        return False, (
-            f"Duplicate Pair Guard: CoinDCX already has an open position or resting limit order on {pair}. Skipping duplicate {pair} order."
-        ), {"live_ex_pos": live_ex_pos, "occupied_pairs": occupied_pairs}
-    if len(occupied_pairs) >= max_slots:
-        open_names = ", ".join(occupied_pairs[:max_slots])
+    _blk_dup_1, _msg_dup_1 = _same_pair_lock_check(_get_active_locks_map(cfg), live_ex_pos)
+    if _blk_dup_1:
+        return False, _msg_dup_1, {"live_ex_pos": live_ex_pos, "occupied_slots": occupied_slots}
+    if len(occupied_slots) >= max_slots:
+        open_names = ", ".join(occupied_slots[:max_slots])
         _guard_src = "Staging Paper" if staging_paper_only else "CoinDCX"
         return False, (
-            f"{max_slots}-Slot Wallet Guard ({len(occupied_pairs)}/{max_slots} active, incl. resting limit orders): "
-            f"{_guard_src} already has {len(occupied_pairs)} active trades/orders ({open_names}). "
+            f"{max_slots}-Slot Wallet Guard ({len(occupied_slots)}/{max_slots} active, incl. resting limit orders): "
+            f"{_guard_src} already has {len(occupied_slots)} active trades/orders ({open_names}). "
             f"Skipping {pair} (max {max_slots} concurrent trades)."
-        ), {"live_ex_pos": live_ex_pos, "occupied_pairs": occupied_pairs}
-
-    direction = str(sig.get("signal") or sig.get("direction", "LONG")).upper()
-    norm_dir = "LONG" if direction in ("LONG", "BUY") else "SHORT"
+        ), {"live_ex_pos": live_ex_pos, "occupied_pairs": occupied_slots}
 
     # Hard Daily 50 & 200 EMA Bias Guard before placing any AutoTrade order
     # Always verify against fresh compute_market_bias(pair) if sig_levels is missing or to prevent stale signals
@@ -8634,9 +8708,12 @@ def execute_autotrade_two_entry_signal(
         ), {"strategy_id": sig_strat_id}
     if not allow_mode_override:
         if auto_mode == "mtf_ema50_1d_4h_1h" and sig_strat_id != "mtf_ema50_1d_4h_1h":
-            return False, (
-                f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is MTF 50 EMA (1D/4H/1H); skipping {sig_strat_id} on {pair}."
-            ), {"strategy_id": sig_strat_id, "mode": auto_mode}
+            _box_auto_on = bool(cfg.get("box_autotrade_enabled", False))
+            if not (sig_strat_id == "box_theory" and _box_auto_on):
+                return False, (
+                    f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is MTF 50 EMA (1D/4H/1H) "
+                    f"(Box Sweep AutoTrade is OFF); skipping {sig_strat_id} on {pair}."
+                ), {"strategy_id": sig_strat_id, "mode": auto_mode}
         if sig_strat_id == "mtf_ema50_1d_4h_1h":
             _mtf_allowed = _strat_mod.mtf_allowed_autotrade_pairs()
             if pair not in _mtf_allowed:

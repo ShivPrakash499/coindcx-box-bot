@@ -100,8 +100,9 @@ def run_one_cycle(
             eng.migrate_v40_box_hardening_if_needed()
             eng.migrate_v41_mtf_auto_v40_manual_if_needed()
             eng.migrate_v42_v1a_rule_ab_if_needed()
+            eng.migrate_v43_dual_autotrade_if_needed()
 
-        # 4. Resolve AutoTrade parameters (v42 MTF V1a 1D/4H/1H; v40 Box Sweep is Manual-Only)
+        # 4. Resolve AutoTrade parameters (MTF V1a + optional Box Sweep AutoTrade)
         auto_cfg = eng.get_autotrade_config()
         _is_stg = eng.is_staging_environment()
         _def_lev = eng.get_effective_default_leverage()
@@ -111,9 +112,10 @@ def run_one_cycle(
         lev = int(auto_cfg.get("leverage") or _def_lev)
         u_inr = float(eng.get_coindcx_live_usdt_inr_rate())
         _auto_mode = strategy_registry.UI_AUTOTRADE_MODE
+        _box_auto_on = bool(auto_cfg.get("box_autotrade_enabled", False))
         if pairs_override:
             watch_pairs = list(pairs_override)
-        elif _auto_mode == "mtf_ema50_1d_4h_1h":
+        elif _auto_mode == "mtf_ema50_1d_4h_1h" and not _box_auto_on:
             watch_pairs = list(strategy_registry.mtf_allowed_autotrade_pairs())
         else:
             watch_pairs = eng.get_high_volatility_watchlist(top_n=12)
@@ -127,18 +129,21 @@ def run_one_cycle(
             )
         )
         _send_flag = False if dry_run else bool(auto_cfg.get("email_alerts_enabled", False if _is_stg else True))
+        _scan_strat_ids = list(strategy_registry.autotrade_mode_strategy_ids(_auto_mode))
+        if _auto_mode == "mtf_ema50_1d_4h_1h" and _box_auto_on and "box_theory" not in _scan_strat_ids:
+            _scan_strat_ids.append("box_theory")
 
-        summary["autotrade_enabled"] = _auto_flag
+        summary["autotrade_enabled"] = bool(_auto_flag or (not dry_run and _box_auto_on))
         summary["watch_pairs"] = watch_pairs
 
-        # 5. Run AutoTrade scan + active position management (4H scale-out / 1D exit)
+        # 5. Run AutoTrade scan + active position management
         res = sm.scan_and_alert(
             pairs=watch_pairs,
             margin_inr=m_inr,
             leverage=lev,
             usd_inr=u_inr,
             send=_send_flag,
-            strategy_ids=strategy_registry.autotrade_mode_strategy_ids(_auto_mode),
+            strategy_ids=_scan_strat_ids,
             autotrade=_auto_flag,
         ) or []
         summary["signals_processed"] = len(res)

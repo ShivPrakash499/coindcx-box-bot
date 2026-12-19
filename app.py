@@ -220,7 +220,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 42
+_DAEMON_VERSION = 43
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -267,6 +267,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     coindcx_engine.migrate_v40_box_hardening_if_needed()
                     coindcx_engine.migrate_v41_mtf_auto_v40_manual_if_needed()
                     coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
+                    coindcx_engine.migrate_v43_dual_autotrade_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -275,9 +276,10 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     lev = int(auto_cfg.get("leverage") or _def_lev_w)
                     u_inr = float(coindcx_engine.get_coindcx_live_usdt_inr_rate())
                     _auto_mode_w = strategy_registry.UI_AUTOTRADE_MODE
+                    _box_auto_w = bool(auto_cfg.get("box_autotrade_enabled", False))
                     watch_pairs = (
                         list(strategy_registry.mtf_allowed_autotrade_pairs())
-                        if _auto_mode_w == "mtf_ema50_1d_4h_1h"
+                        if (_auto_mode_w == "mtf_ema50_1d_4h_1h" and not _box_auto_w)
                         else coindcx_engine.get_high_volatility_watchlist(top_n=12)
                     )
                     _auto_flag = (
@@ -286,13 +288,16 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                         else bool(auto_cfg.get("enabled", False))
                     )
                     _send_flag = bool(auto_cfg.get("email_alerts_enabled", False if _is_stg_worker else True))
+                    _strat_ids_w = list(strategy_registry.autotrade_mode_strategy_ids(_auto_mode_w))
+                    if _auto_mode_w == "mtf_ema50_1d_4h_1h" and _box_auto_w and "box_theory" not in _strat_ids_w:
+                        _strat_ids_w.append("box_theory")
                     _safe_scan_and_alert(
                         pairs=watch_pairs,
                         margin_inr=m_inr,
                         leverage=lev,
                         usd_inr=u_inr,
                         send=_send_flag,
-                        strategy_ids=strategy_registry.autotrade_mode_strategy_ids(_auto_mode_w),
+                        strategy_ids=_strat_ids_w,
                         autotrade=_auto_flag,
                     )
                     # Scan v23 Box Sweep Manual Trade Signals ONLY when not already scanning box_theory for AutoTrade
@@ -986,13 +991,15 @@ if _is_staging_env:
     _stg_v40_migrated, _ = coindcx_engine.migrate_v40_box_hardening_if_needed()
     _stg_v41_migrated, _ = coindcx_engine.migrate_v41_mtf_auto_v40_manual_if_needed()
     _stg_v42_migrated, _ = coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
-    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated:
+    _stg_v43_migrated, _ = coindcx_engine.migrate_v43_dual_autotrade_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated:
         st.session_state.pop("bt_multi_strat_mode", None)
-    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated:
+    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated:
         st.session_state.pop("sidebar_box_risk_pct", None)
         st.session_state.pop("sidebar_box_breakout_buf_pct", None)
         st.session_state.pop("sidebar_mtf_universe", None)
         st.session_state.pop("sidebar_max_concurrent_trades", None)
+        st.session_state.pop("sidebar_box_autotrade_toggle", None)
     if _stg_migrated:
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_leverage_slider", None)
@@ -1007,15 +1014,17 @@ elif not _is_experiment_env:
     _v40_migrated, _ = coindcx_engine.migrate_v40_box_hardening_if_needed()
     _v41_migrated, _ = coindcx_engine.migrate_v41_mtf_auto_v40_manual_if_needed()
     _v42_migrated, _ = coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
-    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated:
+    _v43_migrated, _ = coindcx_engine.migrate_v43_dual_autotrade_if_needed()
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
-        if _v40_migrated or _v41_migrated or _v42_migrated:
+        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated:
             st.session_state.pop("sidebar_box_risk_pct", None)
             st.session_state.pop("sidebar_box_breakout_buf_pct", None)
             st.session_state.pop("sidebar_mtf_universe", None)
             st.session_state.pop("sidebar_max_concurrent_trades", None)
+            st.session_state.pop("sidebar_box_autotrade_toggle", None)
         st.session_state.pop("bt_multi_strat_mode", None)
 _auto_cfg = coindcx_engine.get_autotrade_config()
 
@@ -1334,15 +1343,45 @@ else:
         value=_disk_auto_enabled,
         key="sidebar_autotrade_toggle",
         on_change=_on_sidebar_autotrade_toggle_change,
-        help=f"Main LIVE v{_DAEMON_VERSION} MTF V1a: Trades {_sb_auto_univ} up to {_sb_auto_slots} concurrent slots{_sb_auto_sd_txt} @ {_sb_auto_risk:.1f}% risk/trade with Dynamic 5x/3x/2x leverage & {_sb_auto_loss:g}% Daily SL Lock on CoinDCX Futures.",
+        help=f"Main LIVE {strategy_registry.active_autotrade_label()}: Trades {_sb_auto_univ} up to {_sb_auto_slots} shared slots{_sb_auto_sd_txt} @ {_sb_auto_risk:.1f}% risk/trade with Dynamic 5x/3x/2x leverage & {_sb_auto_loss:g}% Daily SL Lock on CoinDCX Futures.",
     )
     st.sidebar.html(
         f'<div style="font-size:0.78rem;color:{_sb_sub};line-height:1.4;margin-bottom:6px;">'
-        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Main LIVE (v{_DAEMON_VERSION} MTF V1a):</b> {_sb_auto_univ} • {_sb_auto_slots}-Slot{_sb_auto_sd_txt} • {_sb_auto_risk:.1f}% risk • Dynamic 5x/3x/2x • {_sb_auto_loss:g}% Daily SL Lock → <code>Live_Trades</code> / <code>Closed_Trades</code>.'
+        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Main LIVE ({strategy_registry.active_autotrade_label()}):</b> {_sb_auto_univ} • {_sb_auto_slots}-Slot{_sb_auto_sd_txt} • {_sb_auto_risk:.1f}% risk • Dynamic 5x/3x/2x • {_sb_auto_loss:g}% Daily SL Lock → <code>Live_Trades</code> / <code>Closed_Trades</code>.'
         f'</div>'
     )
 
-# AutoTrade is v42 MTF V1a (4H ST(10,3) + 1D EMA50 • ADX>=20 • Rule A/B); Box Sweep v40 is Manual-Only
+# Independent 2nd AutoTrade Toggle: Box Sweep (All-12 • 2.0% Risk • Shared Slot Pool)
+_sb_box_risk_disp = float(dict(_auto_cfg.get("strategy_tuning") or {}).get("box_risk_pct", coindcx_engine.DEFAULT_BOX_RISK_PCT) or coindcx_engine.DEFAULT_BOX_RISK_PCT)
+if _is_experiment_env:
+    box_autotrade_on = False
+else:
+    _disk_box_auto_on = bool(_auto_cfg.get("box_autotrade_enabled", False))
+
+    def _on_sidebar_box_autotrade_toggle_change():
+        new_b_val = bool(st.session_state.get("sidebar_box_autotrade_toggle", False))
+        coindcx_engine.save_autotrade_config({"box_autotrade_enabled": new_b_val}, sync_sheet=True)
+        get_cached_signals_scan.clear()
+        get_cached_positions.clear()
+
+    box_autotrade_on = st.sidebar.toggle(
+        f"Enable {strategy_registry.active_manual_label()} AutoTrade (All-12 • {_sb_box_risk_disp:.1f}% Risk)",
+        value=_disk_box_auto_on,
+        key="sidebar_box_autotrade_toggle",
+        on_change=_on_sidebar_box_autotrade_toggle_change,
+        help=(
+            f"Runs {strategy_registry.active_manual_label()} alongside {strategy_registry.active_autotrade_label()} "
+            f"in the shared {_sb_auto_slots}-slot pool (first-come first-served) across all 12 high-vol coins @ {_sb_box_risk_disp:.1f}% risk. "
+            "Same-direction stacking is enabled on Staging Paper only (blocked on Main Live due to CoinDCX one-way netting); opposite hedges are always blocked."
+        ),
+    )
+    if box_autotrade_on:
+        st.sidebar.caption(
+            f"**{strategy_registry.active_manual_label()} AutoTrade ON:** All-12 coins • `{_sb_box_risk_disp:.1f}% risk` • Shared `{_sb_auto_slots}-Slot` pool • "
+            + ("Same-dir stacking allowed (Paper) • No opposite hedge." if _is_staging_env else "No opposite hedge • 1 live strategy/pair (CoinDCX netting).")
+        )
+
+# Active AutoTrade strategy identity resolved from single source of truth
 selected_autotrade_mode = strategy_registry.UI_AUTOTRADE_MODE
 if _auto_cfg.get("autotrade_strategy_mode") != selected_autotrade_mode:
     _auto_cfg = coindcx_engine.save_autotrade_config({"autotrade_strategy_mode": selected_autotrade_mode})
@@ -1508,18 +1547,7 @@ with _sb_strategy_slot:
             on_change=_on_sidebar_box_breakout_buf_pct_change,
             help="Minimum % displacement past SH/SL required on both closed 30m candles for a broken box.",
         ))
-        _sb_pl1, _sb_pl2 = st.columns(2)
-        daily_profit_pct_cfg = float(_sb_pl1.number_input(
-            "Daily Profit %",
-            min_value=0.0,
-            max_value=100.0,
-            step=0.5,
-            format="%.1f",
-            key="sidebar_daily_profit_pct",
-            on_change=_on_sidebar_daily_profit_pct_change,
-            help="Box Sweep only: exits AutoTrade positions when unrealized PnL >= +X% (0 = off; never cuts MTF runners).",
-        ))
-        daily_loss_pct_cfg = float(_sb_pl2.number_input(
+        daily_loss_pct_cfg = float(st.number_input(
             "Daily Loss %",
             min_value=0.0,
             max_value=50.0,
@@ -1527,7 +1555,7 @@ with _sb_strategy_slot:
             format="%.1f",
             key="sidebar_daily_loss_pct",
             on_change=_on_sidebar_daily_loss_pct_change,
-            help="Closes AutoTrade positions & locks day when realized/overall loss >= X% (0 = off).",
+            help="Closes AutoTrade positions & locks day when realized/overall loss >= X% (0 = off). Note: the +10% daily profit exit guard has been removed.",
         ))
 
 _live_regime_info = get_cached_market_regime()
@@ -1543,10 +1571,10 @@ _sb_strategy_slot.html(
     f'<div style="font-size:0.77rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
     f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>{strategy_registry.active_autotrade_label()}</code> ({_sb_sc_v42} + 1D EMA50 • ADX&ge;{float(_sb_tuning_saved.get("mtf_adx_min", 20.0)):g})</div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> <code>{_sb_risk_v37:.1f}% risk</code> • <code>Rule A &le;{_sb_ext_v42:g}x ATR</code> • <code>Rule B {_sb_cd_v42:g}d CD</code></div>'
-    f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">Manual Only:</b> <code>{strategy_registry.active_manual_label()} + Rule A/Vol</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>) • Max <code>{max_trades_cfg}</code></div>'
+    f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">{strategy_registry.active_manual_label()}:</b> <code>{"AutoTrade ON (All-12)" if box_autotrade_on else "Manual Only"}</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>) • Shared <code>{max_trades_cfg}-Slot</code></div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
     f'(<code>14d {_live_regime_info.get("median_14d_pct", 0.0):+.1f}%</code> • <code>2d {_live_regime_info.get("median_2d_pct", 0.0):+.1f}%</code>)</div>'
-    f'<div style="margin-top:2px;font-size:0.71rem;">MTF backup: <code>backup/mtf-v38</code> • {strategy_registry.active_manual_label()} is Manual-Only.</div>'
+    f'<div style="margin-top:2px;font-size:0.71rem;">MTF backup: <code>backup/mtf-v38</code> • Daily +10% exit removed ({_sb_auto_loss:g}% SL stop active).</div>'
     f'</div>'
 )
 
@@ -1698,6 +1726,8 @@ with st.sidebar.expander("Watchlist & Tools", expanded=False, icon=":material/tu
         help="Persisted across logins & restarts. Defaults to OFF on Staging so Staging never sends duplicate emails alongside Main.",
     )
     monitor_strategy_ids = [strategy_registry.UI_AUTOTRADE_MODE]
+    if box_autotrade_on and "box_theory" not in monitor_strategy_ids:
+        monitor_strategy_ids.append("box_theory")
     _default_watch = list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE)
     monitor_pairs = st.multiselect(
         f"Manual Watchlist ({strategy_registry.active_manual_label()})",
@@ -2778,19 +2808,24 @@ if active_section == "⚡ Signals":
 
         _v37_scope_pairs = (
             list(strategy_registry.mtf_allowed_autotrade_pairs())
-            if selected_autotrade_mode == "mtf_ema50_1d_4h_1h"
+            if (selected_autotrade_mode == "mtf_ema50_1d_4h_1h" and not box_autotrade_on)
             else list(monitor_pairs)
         )
-        with st.spinner(f"Scanning live {strategy_registry.active_manual_label()} AutoTrade signals..."):
+        _scan_lbl = (
+            f"{strategy_registry.active_autotrade_label()} + {strategy_registry.active_manual_label()}"
+            if box_autotrade_on
+            else strategy_registry.active_autotrade_label()
+        )
+        with st.spinner(f"Scanning live {_scan_lbl} AutoTrade signals..."):
             results = get_cached_signals_scan(
                 tuple(_v37_scope_pairs), round(float(margin_inr), 0), int(leverage), round(float(usd_inr), 0),
                 tuple(monitor_strategy_ids), bool(monitor_on), bool(autotrade_on)
             )
         active_signals = [r for r in results if r.get("signal") and r["signal"].get("signal") not in (None, "NEUTRAL")]
 
-        # If AutoTrade is ON and the 1-Slot is still free (e.g., scan came from 45s cache before AutoTrade ran),
+        # If AutoTrade is ON and a slot is still free,
         # immediately execute the highest-priority confirmed signal so already-confirmed signals trigger right away!
-        if autotrade_on and active_signals and not _slot_status.get("is_occupied"):
+        if (autotrade_on or box_autotrade_on) and active_signals and not _slot_status.get("is_occupied"):
             _just_autotraded = next((r for r in results if r.get("autotraded")), None)
             if _just_autotraded:
                 st.session_state["last_autotrade_banner"] = (

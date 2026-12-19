@@ -1819,7 +1819,7 @@ def test_17_paper_trading_journal_fixes():
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 42, f"Expected v42, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 43, f"Expected v43, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -1908,7 +1908,7 @@ def test_17_paper_trading_journal_fixes():
                 margin_inr=5000.0, leverage=10, qty1=160.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="ema50_200",
             )
-            assert len(opened_payloads) == 2 and all("[v42]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
+            assert len(opened_payloads) == 2 and all(f"[v{eng._REQUIRED_DAEMON_VERSION}]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
 
             # Age BOTH filled paper locks to 10 hours old (> 8h) -> MUST NOT be silently evicted!
             cfg_now = eng.get_autotrade_config()
@@ -1935,14 +1935,14 @@ def test_17_paper_trading_journal_fixes():
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
             assert len(closed_payloads) == 2, closed_payloads
-            assert all("[STAGING PAPER | v42]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
+            assert all(f"[STAGING PAPER | v{eng._REQUIRED_DAEMON_VERSION}]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
             # Verify paper_wallet_inr settled BOTH trades accurately!
             expected_net = round(sum(float(cp["net_pnl_inr"]) for cp in closed_payloads), 2)
             cfg_end = eng.get_autotrade_config()
             assert abs(float(cfg_end["paper_realized_pnl_inr"]) - expected_net) < 0.05, (cfg_end["paper_realized_pnl_inr"], expected_net)
             assert abs(float(cfg_end["paper_wallet_inr"]) - round(20000.0 + expected_net, 2)) < 0.05, cfg_end["paper_wallet_inr"]
 
-    print("  -> PASS: Paper Trading Journal Fixes verified (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v37 Tag)!")
+    print(f"  -> PASS: Paper Trading Journal Fixes verified (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v{eng._REQUIRED_DAEMON_VERSION} Tag)!")
 
 
 def test_18_broken_box_acceptance_guard_and_shifted_flip():
@@ -3949,7 +3949,7 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
         "v{_DAEMON_VERSION} MTF Settings",
         "{strategy_registry.active_manual_label()} Manual Settings",
         "Max Trades",
-        "Daily Profit %",
+        "Enable {strategy_registry.active_manual_label()} AutoTrade",
         "Daily Loss %",
         "backup/mtf-v38",
         "UI_BACKTEST_MODE_CHOICES",
@@ -4340,13 +4340,13 @@ def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
             ran_m, cfg_m = eng.migrate_v39_box_auto_rules_if_needed()
             assert ran_m is True and cfg_m["autotrade_strategy_mode"] == "box_theory"
             assert cfg_m["enabled"] is True and cfg_m["single_trade_margin_inr"] == 4500.0
-            assert cfg_m["daily_profit_target_pct"] == 10.0 and cfg_m["daily_loss_limit_pct"] == 5.0
+            assert cfg_m["daily_profit_target_pct"] == 0.0 and cfg_m["daily_loss_limit_pct"] == 5.0
             assert eng.migrate_v39_box_auto_rules_if_needed()[0] is False  # idempotent
 
             eng.save_autotrade_config({"max_concurrent_trades": 3, "daily_profit_target_pct": 10.0, "daily_loss_limit_pct": 5.0})
             assert eng.get_effective_max_concurrent_trades() == 3
 
-            # 8. Rule 4a: +10% Unrealized PnL exits ALL AutoTrade positions (NOT manual!), locks day as TP!
+            # 8. Rule 4a (v43): +10% daily profit exit guard is REMOVED — even +10.5% unreal MUST NOT force-close positions!
             today = eng.get_box_trading_day_str()
             locks_3 = {
                 "B-ETH_USDT": {"pair": "B-ETH_USDT", "direction": "LONG", "entry": 100.0, "stop_loss": 95.0, "tp1": 110.0, "tp2": 110.0, "opened_ts": time.time() - 600, "is_live_exchange": True, "is_manual": False, "tp1_order_id": "BOX_SINGLE_TP_ONLY"},
@@ -4362,8 +4362,8 @@ def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
             })
             live_3 = [
                 {"id": "id_eth", "pair": "B-ETH_USDT", "direction": "LONG", "pnl_inr": 600.0},
-                {"id": "id_sol", "pair": "B-SOL_USDT", "direction": "LONG", "pnl_inr": 450.0},  # Total AutoTrade unreal = +1,050 >= 10% (1,000)!
-                {"id": "id_xrp", "pair": "B-XRP_USDT", "direction": "LONG", "pnl_inr": 200.0},  # Manual trade -> MUST NOT BE EXITED!
+                {"id": "id_sol", "pair": "B-SOL_USDT", "direction": "LONG", "pnl_inr": 450.0},
+                {"id": "id_xrp", "pair": "B-XRP_USDT", "direction": "LONG", "pnl_inr": 200.0},
             ]
             exited_ids = []
             w_10k = {"is_live_api": True, "total_inr": 10000.0, "available_inr": 5000.0}
@@ -4371,10 +4371,9 @@ def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
                  patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_10k), \
                  patch.object(eng, "exit_coindcx_position", side_effect=lambda pid, pair=None: (exited_ids.append(pair), eng.clear_autotrade_active_lock(pair), (True, "ok"))[-1]):
                 eng.get_active_portfolio_trade_status(manage_exchange=True)
-            assert set(exited_ids) == {"B-ETH_USDT", "B-SOL_USDT"}, f"Must exit ONLY AutoTrade positions on +10% unreal! {exited_ids}"
-            assert "B-XRP_USDT" in eng._get_active_locks_map(), "Manual trade MUST NOT be closed by daily profit exit!"
-            blk_tp, _, info_tp = eng.check_live_daily_loss_stop(w_10k)
-            assert blk_tp is True and info_tp.get("lock_type") == "TP", info_tp
+            assert not exited_ids, f"Removed +10% profit exit guard MUST NOT close positions! {exited_ids}"
+            blk_tp, _, info_tp = eng.check_live_daily_loss_stop(w_10k, live_positions=live_3)
+            assert blk_tp is False and not info_tp.get("daily_profit_target_hit"), info_tp
 
             # 9. Rule 4b: -5% Realized/Overall wallet loss closes ALL AutoTrade positions (NOT manual!), locks day as SL!
             locks_sl = {
@@ -4413,7 +4412,7 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 42
+    assert eng._REQUIRED_DAEMON_VERSION == 43
     assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
     assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
@@ -4578,7 +4577,7 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 42
+    assert eng._REQUIRED_DAEMON_VERSION == 43
     assert "v42_v1a_rule_ab_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert "mtf_sl_streak_state" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
@@ -4770,6 +4769,102 @@ def test_37_no_stale_hardcoded_labels():
     print("  -> PASS: Zero hardcoded stale labels across app.py, strategies.py, coindcx_engine.py, signal_monitor.py & signal_scanner.py!")
 
 
+def test_38_v43_dual_autotrade_and_no_10pct_profit_guard():
+    print("[38/38] Verifying v43 Dual AutoTrade (MTF V1a + Box Sweep, Shared 3-Slot, All-12, Same-Dir Paper, +10% Removed)...")
+    import tempfile
+    import coindcx_engine as eng
+    import signal_monitor as sm
+    import sheets_logger as sl
+
+    assert eng.DEFAULT_DAILY_PROFIT_TARGET_PCT == 0.0
+    assert "box_autotrade_enabled" in eng._DURABLE_AUTOTRADE_KEYS
+    assert "v43_dual_autotrade_migrated" in eng._DURABLE_AUTOTRADE_KEYS
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True):
+            # 1. Migration on MAIN -> box_autotrade_enabled=False, daily_profit_target_pct=0.0, shared 3 slots, 2.0% risk
+            with patch.object(eng, "is_staging_environment", return_value=False):
+                eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+                eng.save_autotrade_config({
+                    "enabled": True, "manual_trade_enabled": True, "daily_profit_target_pct": 10.0,
+                    "single_trade_margin_inr": 8000.0, "user_custom_margin": True,
+                    "v43_dual_autotrade_migrated": False,
+                })
+                ran_m, cfg_m = eng.migrate_v43_dual_autotrade_if_needed()
+                assert ran_m is True and cfg_m["box_autotrade_enabled"] is False
+                assert cfg_m["daily_profit_target_pct"] == 0.0 and cfg_m["max_concurrent_trades"] == 3
+                assert cfg_m["strategy_tuning"]["box_risk_pct"] == 2.0
+                assert cfg_m["enabled"] is True and cfg_m["manual_trade_enabled"] is True and cfg_m["single_trade_margin_inr"] == 8000.0
+                assert eng.migrate_v43_dual_autotrade_if_needed()[0] is False
+                assert sm._autotrade_signal_eligible("box_theory", "LONG", "mtf_ema50_1d_4h_1h", "B-APT_USDT") is False
+
+                # Main Live blocks opposite hedge AND blocks 2nd live strategy same-dir (CoinDCX one-way netting)
+                w_30k = {"is_live_api": True, "total_inr": 30000.0, "available_inr": 25000.0}
+                eng.save_autotrade_config({
+                    "box_autotrade_enabled": True,
+                    "active_trade_locks": {
+                        "B-ETH_USDT": {"pair": "B-ETH_USDT", "direction": "LONG", "strategy_id": "mtf_ema50_1d_4h_1h", "is_live_exchange": True, "opened_ts": time.time() - 60}
+                    },
+                })
+                with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[{"id": "p1", "pair": "B-ETH_USDT", "direction": "LONG"}]), \
+                     patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_30k), \
+                     patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "ok", {})), \
+                     patch.object(eng, "fetch_coindcx_open_orders", return_value=[]):
+                    ok_opp, msg_opp, _ = eng.execute_autotrade_two_entry_signal(
+                        pair="B-ETH_USDT", sig={"strategy_id": "box_theory", "signal": "SHORT", "entry": 1600.0, "stop_loss": 1660.0, "tp1": 1500.0, "tp2": 1450.0},
+                        single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
+                    )
+                    assert (not ok_opp) and ("Opposite-Direction Hedge" in msg_opp), (ok_opp, msg_opp)
+                    ok_net, msg_net, _ = eng.execute_autotrade_two_entry_signal(
+                        pair="B-ETH_USDT", sig={"strategy_id": "box_theory", "signal": "LONG", "entry": 1600.0, "stop_loss": 1540.0, "tp1": 1700.0, "tp2": 1750.0},
+                        single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
+                    )
+                    assert (not ok_net) and ("One-Way Netting" in msg_net), (ok_net, msg_net)
+
+            # 2. Migration on STAGING -> box_autotrade_enabled=True, all-12 eligible, same-dir stacking allowed in shared 3-slot pool!
+            with patch.object(eng, "is_staging_environment", return_value=True):
+                eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+                eng.save_autotrade_config({
+                    "paper_autotrade_enabled": True, "paper_wallet_inr": 30000.0, "paper_starting_wallet_inr": 30000.0,
+                    "v43_dual_autotrade_migrated": False, "active_trade_locks": {}, "active_trade_lock": None,
+                })
+                ran_s, cfg_s = eng.migrate_v43_dual_autotrade_if_needed()
+                assert ran_s is True and cfg_s["box_autotrade_enabled"] is True
+                assert cfg_s["daily_profit_target_pct"] == 0.0 and cfg_s["max_concurrent_trades"] == 3
+                assert sm._autotrade_signal_eligible("box_theory", "LONG", "mtf_ema50_1d_4h_1h", "B-APT_USDT") is True
+
+                # Register MTF LONG ETH + Box LONG ETH on Staging Paper -> composite key keeps both, counts 2/3 slots!
+                eng.register_app_trade_lock(
+                    pair="B-ETH_USDT", direction="LONG", entry=1600.0, stop_loss=1540.0, tp1=1720.0, tp2=2000.0,
+                    margin_inr=3000.0, leverage=5, qty1=0.1, mode="Staging Paper AutoTrade", is_live_exchange=False,
+                    strategy_id="mtf_ema50_1d_4h_1h", tp1_order_id="MTF_SPLIT_4H_1D",
+                )
+                with patch.object(eng, "compute_market_bias", return_value={"bias": "BULLISH"}), \
+                     patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1600.0, "bid": 1599.9, "ask": 1600.1}):
+                    ok_sd_p, msg_sd_p, meta_sd_p = eng.execute_autotrade_two_entry_signal(
+                        pair="B-ETH_USDT",
+                        sig={"strategy_id": "box_theory", "signal": "LONG", "entry": 1600.0, "stop_loss": 1540.0, "tp1": 1680.0, "tp2": 1750.0, "levels": {"trend_bias": "BULLISH"}},
+                        single_trade_margin_inr=10000.0, leverage=5, usd_inr=90.0,
+                    )
+                    assert ok_sd_p and meta_sd_p["lock"]["lock_key"] == "B-ETH_USDT::box_theory", (ok_sd_p, msg_sd_p, meta_sd_p)
+                locks_now = eng._get_active_locks_map()
+                assert "B-ETH_USDT" in locks_now and "B-ETH_USDT::box_theory" in locks_now, locks_now
+                assert eng.get_active_portfolio_trade_status()["count"] == 2
+
+                # Opposite direction SHORT ETH still blocked on Staging Paper!
+                with patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}):
+                    ok_opp_p, msg_opp_p, _ = eng.execute_autotrade_two_entry_signal(
+                        pair="B-ETH_USDT", sig={"strategy_id": "ema_cross_trend", "signal": "SHORT", "entry": 1600.0, "stop_loss": 1660.0, "tp1": 1500.0, "tp2": 1450.0},
+                        single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
+                    )
+                    assert (not ok_opp_p) and ("Opposite-Direction Hedge" in msg_opp_p), (ok_opp_p, msg_opp_p)
+
+    print("  -> PASS: v43 Dual AutoTrade (MTF V1a + Box Sweep, Shared 3-Slot, All-12, Same-Dir Paper, +10% Removed) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -4816,6 +4911,7 @@ if __name__ == "__main__":
     test_35_v40_box_hardening_trail_risk_buf_bias()
     test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff()
     test_37_no_stale_hardcoded_labels()
+    test_38_v43_dual_autotrade_and_no_10pct_profit_guard()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
