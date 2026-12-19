@@ -1264,11 +1264,20 @@ st.sidebar.html(
     )
 )
 
+_sb_auto_slots = max(1, int(_auto_cfg.get("max_concurrent_trades") or coindcx_engine.get_effective_max_concurrent_trades(_auto_cfg)))
+_sb_auto_tun = dict(_auto_cfg.get("strategy_tuning") or {})
+_sb_auto_risk = float(_sb_auto_tun.get("mtf_risk_pct", 1.5) or 1.5)
+_sb_auto_sd = int(float(_sb_auto_tun.get("mtf_max_same_dir_slots", 2) or 0))
+_sb_auto_univ = "Top-4" if str(_sb_auto_tun.get("mtf_autotrade_universe", "top4_highbeta")) == "top4_highbeta" else "ETH Solo"
+_sb_auto_sd_txt = f" (max {_sb_auto_sd} same-dir)" if _sb_auto_sd > 0 else ""
+_sb_auto_loss_raw = _auto_cfg.get("daily_loss_limit_pct")
+_sb_auto_loss = float(coindcx_engine.DEFAULT_DAILY_LOSS_LIMIT_PCT if _sb_auto_loss_raw is None else _sb_auto_loss_raw)
+
 if _is_experiment_env:
     if _auto_cfg.get("enabled") or _auto_cfg.get("paper_autotrade_enabled"):
         _auto_cfg = coindcx_engine.save_autotrade_config({"enabled": False, "paper_autotrade_enabled": False})
     st.sidebar.toggle(
-        "Enable AutoTrade (1-Coin • 5x Maker Limit) [LIVE]",
+        f"Enable AutoTrade ({_sb_auto_univ} • {_sb_auto_slots}-Slot) [DISABLED]",
         value=False,
         disabled=True,
         key="sidebar_live_autotrade_disabled_exp",
@@ -1295,13 +1304,16 @@ elif _is_staging_env:
         get_cached_positions.clear()
 
     autotrade_on = st.sidebar.toggle(
-        "Enable Paper AutoTrade (1-Coin • 5x)",
+        f"Enable Paper AutoTrade ({_sb_auto_univ} • {_sb_auto_slots}-Slot)",
         value=_disk_paper_auto,
         key="sidebar_paper_autotrade_toggle",
         on_change=_on_sidebar_paper_autotrade_change,
-        help="Staging Variation C (Row #2): Trades 1 coin at a time using 100% of ₹30k daily-reset Paper Wallet @ 5x with 5% Daily SL Lock (₹1,500) on live market data, logging to 'Staging_Trades'.",
+        help=f"Staging Paper v{_DAEMON_VERSION} MTF V1a: Trades {_sb_auto_univ} up to {_sb_auto_slots} concurrent slots{_sb_auto_sd_txt} @ {_sb_auto_risk:.1f}% risk/trade (Dynamic 5x/3x/2x), logging to 'Staging_Trades'.",
     )
-    st.sidebar.caption("**Staging Variation C (Row #2):** 1 coin at a time • **100% ₹30k @ 5x** • **5% Daily SL Lock (`₹1,500`)** • Daily `05:30 IST` reset → **`Staging_Trades`**.")
+    st.sidebar.caption(
+        f"**Staging PAPER (v{_DAEMON_VERSION}):** {_sb_auto_univ} • `{_sb_auto_slots}-Slot`{_sb_auto_sd_txt} • "
+        f"**{_sb_auto_risk:.1f}% risk** • Dynamic `5x/3x/2x` • `{_sb_auto_loss:g}%` Daily SL Lock → **`Staging_Trades`**."
+    )
 else:
     # Sync stale browser session toggle state if v9 disarmed AutoTrade on disk
     _disk_auto_enabled = bool(_auto_cfg.get("enabled", False))
@@ -1316,19 +1328,19 @@ else:
         get_cached_positions.clear()
 
     autotrade_on = st.sidebar.toggle(
-        "Enable AutoTrade (1-Coin • 5x Maker Limit)",
+        f"Enable AutoTrade ({_sb_auto_univ} • {_sb_auto_slots}-Slot • Dynamic 5x/3x/2x)",
         value=_disk_auto_enabled,
         key="sidebar_autotrade_toggle",
         on_change=_on_sidebar_autotrade_toggle_change,
-        help="Main LIVE Variation C (Row #2): Trades 1 coin at a time using full Futures Wallet (98% fee-safe cap) @ 5x with 5% Daily SL Lock on CoinDCX Futures.",
+        help=f"Main LIVE v{_DAEMON_VERSION} MTF V1a: Trades {_sb_auto_univ} up to {_sb_auto_slots} concurrent slots{_sb_auto_sd_txt} @ {_sb_auto_risk:.1f}% risk/trade with Dynamic 5x/3x/2x leverage & {_sb_auto_loss:g}% Daily SL Lock on CoinDCX Futures.",
     )
     st.sidebar.html(
         f'<div style="font-size:0.78rem;color:{_sb_sub};line-height:1.4;margin-bottom:6px;">'
-        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Main LIVE (Row #2):</b> 1 coin at a time • Full Wallet @ 5x • 5% Daily SL Lock → <code>Live_Trades</code> / <code>Closed_Trades</code>.'
+        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Main LIVE (v{_DAEMON_VERSION} MTF V1a):</b> {_sb_auto_univ} • {_sb_auto_slots}-Slot{_sb_auto_sd_txt} • {_sb_auto_risk:.1f}% risk • Dynamic 5x/3x/2x • {_sb_auto_loss:g}% Daily SL Lock → <code>Live_Trades</code> / <code>Closed_Trades</code>.'
         f'</div>'
     )
 
-# AutoTrade is v40 Hardened Box Sweep (BE/+R trail • 2% risk sizing • 0.3% breakout buf • Daily EMA bias enforced)
+# AutoTrade is v42 MTF V1a (4H ST(10,3) + 1D EMA50 • ADX>=20 • Rule A/B); Box Sweep v40 is Manual-Only
 selected_autotrade_mode = strategy_registry.UI_AUTOTRADE_MODE
 if _auto_cfg.get("autotrade_strategy_mode") != selected_autotrade_mode:
     _auto_cfg = coindcx_engine.save_autotrade_config({"autotrade_strategy_mode": selected_autotrade_mode})

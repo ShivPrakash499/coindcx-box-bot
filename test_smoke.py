@@ -2764,8 +2764,8 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
         "btn_staging_rebalance_30k",
         "btn_staging_fresh_reset_30k",
         "AutoTrade (v{_DAEMON_VERSION} MTF V1a)",
-        "Enable AutoTrade (1-Coin • 5x Maker Limit)",
-        "Paper AutoTrade (1-Coin • 5x)",
+        "Enable AutoTrade ({_sb_auto_univ} • {_sb_auto_slots}-Slot • Dynamic 5x/3x/2x)",
+        "Enable Paper AutoTrade ({_sb_auto_univ} • {_sb_auto_slots}-Slot)",
     ):
         assert marker in app_src, f"Missing Variation C UI marker in app.py: {marker}"
 
