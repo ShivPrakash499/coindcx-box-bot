@@ -98,7 +98,7 @@ def run_one_cycle(
             eng.migrate_v37_clean_ui_if_needed()
             eng.migrate_v39_box_auto_rules_if_needed()
 
-        # 4. Resolve v39 Box Sweep AutoTrade parameters
+        # 4. Resolve AutoTrade parameters (v37 MTF 50 EMA 1D/4H/1H; v40 Box Sweep is Manual-Only)
         auto_cfg = eng.get_autotrade_config()
         _is_stg = eng.is_staging_environment()
         _def_lev = eng.get_effective_default_leverage()
@@ -128,7 +128,7 @@ def run_one_cycle(
         summary["autotrade_enabled"] = _auto_flag
         summary["watch_pairs"] = watch_pairs
 
-        # 5. Run v39 Box Sweep AutoTrade scan + active position management (incl. daily +10%/-5% exit guard)
+        # 5. Run v37 MTF 50 EMA AutoTrade scan + active position management (4H scale-out / 1D exit)
         res = sm.scan_and_alert(
             pairs=watch_pairs,
             margin_inr=m_inr,
@@ -144,7 +144,7 @@ def run_one_cycle(
             tag = f"{sig.get('signal', '?')} ({sig.get('strategy_name', sig.get('strategy_id', 'box_theory'))})"
             print(f"[{now_ist}] {r.get('pair', '?')} {tag} -> {r.get('message', '')}", flush=True)
 
-        # 6. Optional v23 Box Sweep Manual Trade signal alerts (skip duplicate scan when AutoTrade already scans box_theory)
+        # 6. Optional v40 Hardened Box Sweep Manual Trade signal alerts (NEVER AutoTraded)
         if (
             _auto_mode != "box_theory"
             and bool(auto_cfg.get("manual_trade_enabled", False))

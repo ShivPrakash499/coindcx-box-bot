@@ -264,7 +264,7 @@ MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
     "top5_majors": "Top-5 High-Vol Majors (BTC, ETH, SOL, XRP, DOGE)",
     "all_12": "All 12 High-Vol Watchlist Coins",
 }
-UI_AUTOTRADE_MODE = "box_theory"
+UI_AUTOTRADE_MODE = "mtf_ema50_1d_4h_1h"
 UI_MANUAL_STRATEGY_ID = "box_theory"
 UI_MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
     "eth_solo": "ETH Solo (B-ETH_USDT — Recommended)",
@@ -279,8 +279,8 @@ UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_cost_mode",
 )
 UI_BACKTEST_MODE_CHOICES: list[tuple[str, str]] = [
-    ("box_theory", "v40 Hardened Box Sweep (BE/R-Trail + 2% Risk + 0.3% Buf + Bias — AutoTrade)"),
-    ("mtf_ema50_1d_4h_1h", "v37 MTF 50 EMA Trend (1D/4H/1H — Archived on backup/mtf-v38)"),
+    ("mtf_ema50_1d_4h_1h", "v37 MTF 50 EMA Trend (1D/4H/1H — AutoTrade)"),
+    ("box_theory", "v40 Hardened Box Sweep (BE/R-Trail + 2% Risk + 0.3% Buf + Bias — Manual Only)"),
 ]
 MTF_EXIT_MODE_CHOICES: dict = {
     "split_4h_1d_be": "Split 4H+1D + BE Lock (50% on 2x4H Cross + 50% on 1D Cross)",

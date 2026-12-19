@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 40
+_REQUIRED_DAEMON_VERSION = 41
 ENTRY1_LIMIT_EXPIRY_SEC = 45 * 60  # Auto-cancel unfilled AutoTrade Entry 1 limit orders after 45 mins (3 x 15m candles)
 MAX_EMA_CONCURRENT_TRADES = 2      # Cap 15m 50/200 EMA to max 2 of 3 slots so >=1 slot stays open for Box Theory Sweep
 
@@ -5037,6 +5037,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "v37_clean_ui_migrated",
     "v39_box_auto_rules_migrated",
     "v40_box_hardening_migrated",
+    "v41_mtf_auto_v40_manual_migrated",
     "max_concurrent_trades",
     "daily_profit_target_pct",
     "daily_loss_limit_pct",
@@ -5426,6 +5427,39 @@ def migrate_v40_box_hardening_if_needed() -> tuple[bool, dict]:
         "autotrade_strategy_mode": "box_theory",
         "strategy_tuning": cur_tuning,
         "v40_box_hardening_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
+def migrate_v41_mtf_auto_v40_manual_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent migration for `staging` and `main`:
+      - Restores proven All-Weather `mtf_ema50_1d_4h_1h` (v37/v38 MTF 50 EMA 1D/4H/1H) as AutoTrade.
+      - Keeps `v40` Hardened Box Sweep (`box_theory`: +1R BE/+1.5R/+2R trail, 2% risk + dyn lev,
+        0.30% breakout buf, Daily EMA bias enforced, no 2.2 touch) strictly for Manual Trade ONLY.
+      - Preserves `enabled`, `paper_autotrade_enabled`, `manual_trade_enabled`, custom margin, leverage,
+        and all open live/paper locks.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v41_mtf_auto_v40_manual_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning["box_disable_daily_ema50_touch"] = True
+    cur_tuning["box_v23_manual_mode"] = False
+    cur_tuning.setdefault("box_breakout_buf_pct", DEFAULT_BOX_BREAKOUT_BUF_PCT)
+    cur_tuning["box_broken_respect_daily_bias"] = True
+    cur_tuning["box_broken_trail_be_enabled"] = True
+    cur_tuning.setdefault("box_risk_pct", DEFAULT_BOX_RISK_PCT)
+    if str(cur_tuning.get("mtf_autotrade_universe", "eth_solo") or "eth_solo").strip().lower() not in ("eth_solo", "top4_highbeta"):
+        cur_tuning["mtf_autotrade_universe"] = "eth_solo"
+    cur_tuning.setdefault("mtf_risk_pct", 2.0)
+    cur_tuning.setdefault("mtf_sl_atr_buf", 0.50)
+    updates = {
+        "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+        "strategy_tuning": cur_tuning,
+        "v41_mtf_auto_v40_manual_migrated": True,
     }
     return True, save_autotrade_config(updates, sync_sheet=True)
 
@@ -8197,7 +8231,7 @@ def check_live_daily_loss_stop(wallet: dict | None = None, live_positions: list 
         _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Staging Paper")
         if _tgt_hit:
             return True, _tgt_msg, {**info, "daily_target_hit": True, "lock_type": "TP"}
-        if profit_pct > 0 and profit_limit > 0 and (unreal_pnl >= profit_limit or (auto_mode == "box_theory" and (cur - start) >= profit_limit)):
+        if auto_mode == "box_theory" and profit_pct > 0 and profit_limit > 0 and (unreal_pnl >= profit_limit or (cur - start) >= profit_limit):
             return True, (
                 f"Daily Profit Target Hit (+{profit_pct:.1f}% Staging Paper): Unrealized PnL ₹{unreal_pnl:,.2f} "
                 f"(target ₹{profit_limit:,.2f} of day-start ₹{start:,.2f}). Exiting all AutoTrade positions for {today}."
@@ -8238,7 +8272,7 @@ def check_live_daily_loss_stop(wallet: dict | None = None, live_positions: list 
     _tgt_hit, _tgt_msg = _session_target_hit(session, start, cur, "Live")
     if _tgt_hit:
         return True, _tgt_msg, {**info, "daily_target_hit": True, "lock_type": "TP"}
-    if profit_pct > 0 and profit_limit > 0 and (unreal_pnl >= profit_limit or (auto_mode == "box_theory" and (cur - start) >= profit_limit)):
+    if auto_mode == "box_theory" and profit_pct > 0 and profit_limit > 0 and (unreal_pnl >= profit_limit or (cur - start) >= profit_limit):
         return True, (
             f"Daily Profit Target Hit (+{profit_pct:.1f}%): Unrealized PnL ₹{unreal_pnl:,.2f} "
             f"(target ₹{profit_limit:,.2f} of day-start ₹{start:,.2f}). Exiting all AutoTrade positions for {today}."

@@ -1814,12 +1814,12 @@ def test_16_three_tier_main_staging_experiment_parity():
 
 
 def test_17_paper_trading_journal_fixes():
-    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v40 Tag)...")
+    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v41 Tag)...")
     import tempfile
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 40, f"Expected v40, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 41, f"Expected v41, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -1908,7 +1908,7 @@ def test_17_paper_trading_journal_fixes():
                 margin_inr=5000.0, leverage=10, qty1=160.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="ema50_200",
             )
-            assert len(opened_payloads) == 2 and all("[v40]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
+            assert len(opened_payloads) == 2 and all("[v41]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
 
             # Age BOTH filled paper locks to 10 hours old (> 8h) -> MUST NOT be silently evicted!
             cfg_now = eng.get_autotrade_config()
@@ -1935,7 +1935,7 @@ def test_17_paper_trading_journal_fixes():
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
             assert len(closed_payloads) == 2, closed_payloads
-            assert all("[STAGING PAPER | v40]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
+            assert all("[STAGING PAPER | v41]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
             # Verify paper_wallet_inr settled BOTH trades accurately!
             expected_net = round(sum(float(cp["net_pnl_inr"]) for cp in closed_payloads), 2)
             cfg_end = eng.get_autotrade_config()
@@ -2763,7 +2763,7 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
         "rebalance_staging_paper_wallet_if_due",
         "btn_staging_rebalance_30k",
         "btn_staging_fresh_reset_30k",
-        "AutoTrade (v39 Box Sweep)",
+        "AutoTrade (v37 MTF 50 EMA)",
         "Enable AutoTrade (1-Coin • 5x Maker Limit)",
         "Paper AutoTrade (1-Coin • 5x)",
     ):
@@ -3823,7 +3823,7 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     assert "v37_clean_ui_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert sm.MANUAL_SIGNAL_STRATEGIES == ("box_theory",), sm.MANUAL_SIGNAL_STRATEGIES
     assert list(st_mod.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES.keys()) == ["eth_solo", "top4_highbeta"]
-    assert [k for k, _ in st_mod.UI_BACKTEST_MODE_CHOICES] == ["box_theory", "mtf_ema50_1d_4h_1h"]
+    assert [k for k, _ in st_mod.UI_BACKTEST_MODE_CHOICES] == ["mtf_ema50_1d_4h_1h", "box_theory"]
 
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
@@ -3935,16 +3935,18 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
         app_src = f_app.read()
     for must_have in (
-        "Enable Manual Trade (v23 Box Sweep)",
+        "Enable Manual Trade (v40 Box Sweep)",
         "AutoTrade Margin (INR)",
+        "AutoTrade Coin Scope",
+        "v37 MTF Settings",
+        "v40 Manual Box Settings",
         "Max Trades",
         "Daily Profit %",
         "Daily Loss %",
         "backup/mtf-v38",
         "UI_BACKTEST_MODE_CHOICES",
         "Manual Trade is Currently OFF",
-        "v39 Box Sweep AutoTrade Watchlist Matrix",
-        "migrate_v39_box_auto_rules_if_needed",
+        "migrate_v41_mtf_auto_v40_manual_if_needed",
     ):
         assert must_have in app_src, f"Missing expected v39 UI marker in app.py: {must_have}"
     for must_not_have in (
@@ -4185,7 +4187,7 @@ def test_33_gcp_headless_daemon_heartbeat_and_lock_guard():
         cyc = scanner.run_one_cycle(deployment="main", pairs_override=["B-ETH_USDT"], dry_run=True, publish_heartbeat=False)
     assert not cyc.get("error"), cyc
     assert seen_thread_names == [f"CryptoTradeAssistantDaemon_v{eng._REQUIRED_DAEMON_VERSION}"], seen_thread_names
-    assert seen_strat_ids == [["box_theory"]], seen_strat_ids
+    assert seen_strat_ids == [["mtf_ema50_1d_4h_1h"]], seen_strat_ids
 
     # 6. Static checks on app.py watchdog, Playwright workflow, and GCP installer scripts
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f:
@@ -4211,7 +4213,8 @@ def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert st_mod.UI_AUTOTRADE_MODE == "box_theory"
+    assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
+    assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_disable_daily_ema50_touch"] is True
     for k in ("max_concurrent_trades", "daily_profit_target_pct", "daily_loss_limit_pct", "v39_box_auto_rules_migrated"):
         assert k in eng._DURABLE_AUTOTRADE_KEYS, f"Missing durable key {k}"
@@ -4343,6 +4346,7 @@ def test_34_v39_box_30m_broken_single_tp_and_daily_guards():
                 "B-XRP_USDT": {"pair": "B-XRP_USDT", "direction": "LONG", "entry": 1.0, "stop_loss": 0.9, "tp1": 1.2, "tp2": 1.2, "opened_ts": time.time() - 600, "is_live_exchange": True, "is_manual": True, "mode": "Manual Execute"},
             }
             eng.save_autotrade_config({
+                "autotrade_strategy_mode": "box_theory",
                 "daily_start_wallet": {"date": today, "inr": 10000.0},
                 "daily_session_locked_day": "", "daily_session_locked_reason": "", "daily_loss_stop_hit": "",
                 "active_trade_locks": locks_3, "active_trade_lock": locks_3["B-ETH_USDT"],
@@ -4401,12 +4405,15 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 40
+    assert eng._REQUIRED_DAEMON_VERSION == 41
+    assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
+    assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_broken_respect_daily_bias"] is True
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_broken_trail_be_enabled"] is True
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_risk_pct"] == 2.0
     assert "v40_box_hardening_migrated" in eng._DURABLE_AUTOTRADE_KEYS
+    assert "v41_mtf_auto_v40_manual_migrated" in eng._DURABLE_AUTOTRADE_KEYS
 
     # 1. Breakout displacement buffer (0.30%)
     sh, sl_lvl = 100.0, 90.0
@@ -4516,6 +4523,40 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
                 assert det_rk["lock"]["leverage"] == 3, det_rk["lock"]
                 # Risk = ₹600, sl_dist = 8.5%, fee+slip ~0.183% -> notional ~₹6,910 -> margin ~₹2,303 (capped way below ₹25k!)
                 assert 2000.0 <= float(det_rk["lock"]["margin_inr"]) <= 2600.0, det_rk["lock"]
+
+            # v41 Migration: AutoTrade -> MTF 50 EMA, v40 Box Sweep -> Manual-Only, preserves enabled/margin/manual toggle
+            eng.save_autotrade_config({
+                "enabled": True, "manual_trade_enabled": True, "single_trade_margin_inr": 7500.0,
+                "autotrade_strategy_mode": "box_theory", "v41_mtf_auto_v40_manual_migrated": False,
+                "daily_profit_target_pct": 10.0, "daily_start_wallet": {"date": eng.get_box_trading_day_str(), "inr": 10000.0},
+                "daily_session_locked_day": "", "daily_session_locked_reason": "",
+            })
+            ran41, cfg41 = eng.migrate_v41_mtf_auto_v40_manual_if_needed()
+            assert ran41 is True and cfg41["autotrade_strategy_mode"] == "mtf_ema50_1d_4h_1h", cfg41
+            assert cfg41["enabled"] is True and cfg41["manual_trade_enabled"] is True and cfg41["single_trade_margin_inr"] == 7500.0
+            assert cfg41["strategy_tuning"]["box_risk_pct"] == 2.0 and cfg41["strategy_tuning"]["box_breakout_buf_pct"] == 0.30
+            assert eng.migrate_v41_mtf_auto_v40_manual_if_needed()[0] is False
+            # v40 Box Sweep is blocked from AutoTrade when AutoTrade is MTF 50 EMA!
+            with patch.object(eng, "compute_market_bias", return_value={"bias": "BULLISH"}), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_30k), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "ok", {})):
+                eng.clear_autotrade_active_lock("B-ETH_USDT")
+                ok_blk_box, msg_blk_box, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT",
+                    sig={"strategy_id": "box_theory", "signal": "LONG", "entry": 100.0, "stop_loss": 96.0, "tp1": 105.0, "tp2": 110.0},
+                    single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
+                )
+                assert (not ok_blk_box) and ("MTF 50 EMA" in msg_blk_box), (ok_blk_box, msg_blk_box)
+            # +10% Box unrealized profit exit MUST NOT cut MTF AutoTrade runners!
+            eng.save_autotrade_config({
+                "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h", "daily_profit_target_pct": 10.0,
+                "active_trade_locks": {"B-ETH_USDT": {"pair": "B-ETH_USDT", "direction": "LONG", "is_live_exchange": True, "is_manual": False}},
+            })
+            blk_mtf_tp, _, _ = eng.check_live_daily_loss_stop(
+                w_30k, live_positions=[{"id": "p1", "pair": "B-ETH_USDT", "direction": "LONG", "pnl_inr": 5000.0}]
+            )
+            assert blk_mtf_tp is False, "Daily +10% Box profit exit must NOT kill MTF runners!"
 
     print("  -> PASS: v40 Box Hardening (+1R BE/+1.5R/+2R Trail, 2% Risk Sizing + Dyn Lev, 0.30% Buf & Daily Bias) verified!")
 

@@ -697,15 +697,15 @@ def scan_manual_trade_signals(
             is_brk_cont = str(sig.get("signal_kind") or "") == "BREAKOUT_CONTINUATION"
             is_manual_strat = bool(sig.get("manual_only", False)) or bool(getattr(s, "manual_only", False)) or is_flip
             at_elig = (not is_manual_strat) and _autotrade_signal_eligible(sid, sig.get("signal"), auto_mode, pair)
-            exec_tag = "🤖 AutoTrade + Manual" if at_elig else "✋ Manual Only — v23 Box Sweep (No AutoTrade)"
+            exec_tag = "🤖 AutoTrade + Manual" if at_elig else "✋ Manual Only — v40 Box Sweep (No AutoTrade)"
             if is_brk_cont:
-                exec_tag = "🔄 v23 Breakout-Retest Continuation (Manual Only)"
+                exec_tag = "🔄 v40 Breakout-Retest Continuation (Manual Only)"
             elif is_flip:
-                exec_tag = "🔄 v23 Shifted-Box Polarity Flip (Manual Only)"
+                exec_tag = "🔄 v40 Shifted-Box Polarity Flip (Manual Only)"
             elif sid == "ema9_vwap_15m":
                 exec_tag = "✋ Manual Only (No AutoTrade)"
             elif not at_elig:
-                exec_tag = "✋ v23 Box Sweep — Manual Only (No AutoTrade)"
+                exec_tag = "✋ v40 Hardened Box Sweep — Manual Only (No AutoTrade)"
 
             emailed = False
             email_msg = ""
