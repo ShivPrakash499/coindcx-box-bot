@@ -453,7 +453,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                 if auto_mode == "box_plus_ema50_200_regime" and s.id in ("box_theory", "ema50_200"):
                     if not _autotrade_signal_eligible(s.id, sig.get("signal"), auto_mode):
                         reg_lbl = eng.compute_market_regime().get("label", "RANGING / CHOP")
-                        results.append({**row, "signal": None, "message": f"paused by v33 Regime-Adaptive mode ({reg_lbl})"})
+                        results.append({**row, "signal": None, "message": f"paused by Regime-Adaptive mode ({reg_lbl})"})
                         continue
 
                 # 1-Crypto-at-a-Time Guard: If any crypto is already active, do not alert/open another crypto
@@ -697,15 +697,16 @@ def scan_manual_trade_signals(
             is_brk_cont = str(sig.get("signal_kind") or "") == "BREAKOUT_CONTINUATION"
             is_manual_strat = bool(sig.get("manual_only", False)) or bool(getattr(s, "manual_only", False)) or is_flip
             at_elig = (not is_manual_strat) and _autotrade_signal_eligible(sid, sig.get("signal"), auto_mode, pair)
-            exec_tag = "🤖 AutoTrade + Manual" if at_elig else "✋ Manual Only — v40 Box Sweep (No AutoTrade)"
+            _man_lbl = strat_registry.active_manual_label()
+            exec_tag = "🤖 AutoTrade + Manual" if at_elig else f"✋ Manual Only — {_man_lbl} (No AutoTrade)"
             if is_brk_cont:
-                exec_tag = "🔄 v40 Breakout-Retest Continuation (Manual Only)"
+                exec_tag = f"🔄 {_man_lbl} Breakout-Retest Continuation (Manual Only)"
             elif is_flip:
-                exec_tag = "🔄 v40 Shifted-Box Polarity Flip (Manual Only)"
+                exec_tag = f"🔄 {_man_lbl} Shifted-Box Polarity Flip (Manual Only)"
             elif sid == "ema9_vwap_15m":
                 exec_tag = "✋ Manual Only (No AutoTrade)"
             elif not at_elig:
-                exec_tag = "✋ v40 Hardened Box Sweep — Manual Only (No AutoTrade)"
+                exec_tag = f"✋ {_man_lbl} — Manual Only (No AutoTrade)"
 
             emailed = False
             email_msg = ""

@@ -272,8 +272,47 @@ MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
 }
 UI_AUTOTRADE_MODE = "mtf_ema50_1d_4h_1h"
 UI_MANUAL_STRATEGY_ID = "box_theory"
+DAEMON_VERSION: int = int(getattr(eng, "_REQUIRED_DAEMON_VERSION", 42))
+MANUAL_BOX_VERSION: int = int(getattr(eng, "_MANUAL_BOX_VERSION", 40))
+
+
+def active_autotrade_label() -> str:
+    return f"v{int(getattr(eng, '_REQUIRED_DAEMON_VERSION', DAEMON_VERSION))} {getattr(eng, '_AUTOTRADE_SHORT_NAME', 'MTF V1a')}"
+
+
+def active_manual_label() -> str:
+    return f"v{int(getattr(eng, '_MANUAL_BOX_VERSION', MANUAL_BOX_VERSION))} {getattr(eng, '_MANUAL_SHORT_NAME', 'Box Sweep')}"
+
+
+def active_autotrade_summary(tuning: dict | None = None) -> str:
+    t = tuning if isinstance(tuning, dict) else get_strategy_tuning()
+    adx = float(t.get("mtf_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_adx_min"]) or 0.0)
+    sc = "4H ST(10,3.0)" if str(t.get("mtf_scale_out_mode", STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"])) == "supertrend_4h" else "2x 4H 50 EMA"
+    ext = float(t.get("mtf_ext_atr_cap", STRATEGY_TUNING_DEFAULTS["mtf_ext_atr_cap"]) if t.get("mtf_ext_atr_cap") is not None else 0.0)
+    cd = float(t.get("mtf_sl_cooldown_days", STRATEGY_TUNING_DEFAULTS["mtf_sl_cooldown_days"]) if t.get("mtf_sl_cooldown_days") is not None else 0.0)
+    parts = [f"1D Bias (ADX≥{adx:g})" if adx > 0 else "1D Bias", f"{sc} Scale-Out", "1D EMA50 Runner"]
+    if ext > 0:
+        parts.append(f"Rule A ≤{ext:g}x ATR")
+    if cd > 0:
+        parts.append(f"Rule B {cd:g}d CD")
+    return " • ".join(parts)
+
+
+def active_manual_summary(tuning: dict | None = None) -> str:
+    t = tuning if isinstance(tuning, dict) else get_strategy_tuning()
+    ext = float(t.get("box_ext_atr_override", STRATEGY_TUNING_DEFAULTS["box_ext_atr_override"]) if t.get("box_ext_atr_override") is not None else 0.0)
+    vol = float(t.get("box_broken_vol_mult", STRATEGY_TUNING_DEFAULTS["box_broken_vol_mult"]) if t.get("box_broken_vol_mult") is not None else 0.0)
+    parts = ["Daily 50/200 EMA Bias"]
+    if ext > 0:
+        parts.append(f"Rule A ±{ext:g}x ATR")
+    if vol > 0:
+        parts.append(f"Wyckoff Vol {vol:g}x")
+    parts.append("Manual Only")
+    return " • ".join(parts)
+
+
 UI_MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
-    "top4_highbeta": "Top-4 High-Beta (ETH, SOL, DOGE, XRP — v42 V1a Default)",
+    "top4_highbeta": f"Top-4 High-Beta (ETH, SOL, DOGE, XRP — {active_autotrade_label()} Default)",
     "eth_solo": "ETH Solo (B-ETH_USDT — Conservative)",
 }
 UI_MTF_TUNING_KEYS: tuple[str, ...] = (
@@ -289,12 +328,12 @@ UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_cost_mode",
 )
 UI_BACKTEST_MODE_CHOICES: list[tuple[str, str]] = [
-    ("mtf_ema50_1d_4h_1h", "v42 MTF V1a (4H ST(10,3) + 1D EMA50 + Rule A/B — AutoTrade)"),
-    ("box_theory", "v40 Hardened Box Sweep (+Rule A & Wyckoff Vol — Manual Only)"),
+    ("mtf_ema50_1d_4h_1h", f"{active_autotrade_label()} (4H ST(10,3) + 1D EMA50 + Rule A/B — AutoTrade)"),
+    ("box_theory", f"{active_manual_label()} (+Rule A & Wyckoff Vol — Manual Only)"),
 ]
 MTF_SCALE_OUT_MODE_CHOICES: dict = {
-    "supertrend_4h": "4H Supertrend(10, 3.0) Flip (v42 V1a)",
-    "ema50_4h": "2x 4H Close Across 4H 50 EMA (v37 Classic)",
+    "supertrend_4h": f"4H Supertrend(10, 3.0) Flip ({active_autotrade_label()})",
+    "ema50_4h": "2x 4H Close Across 4H 50 EMA (Classic)",
 }
 MTF_EXIT_MODE_CHOICES: dict = {
     "split_4h_1d_be": "Split 4H+1D + BE Lock (50% on 2x4H Cross + 50% on 1D Cross)",
@@ -1719,8 +1758,8 @@ class BoxTheorySweep(Strategy):
                     "direction": "LONG", "entry": c_close, "entry2_sweep": 0.0,
                     "stop": plan["stop"], "tp1": plan["tp1"], "tp2": plan["tp2"],
                     "tp1_label": plan["tp1_label"], "tp2_label": plan["tp2_label"],
-                    "reason": "v23 Box Breakout & Retest Continuation (RH-SH Flip)",
-                    "strategy_tag": "v23 Box Sweep (Manual)",
+                    "reason": f"{active_manual_label()} Breakout & Retest Continuation (RH-SH Flip)",
+                    "strategy_tag": f"{active_manual_label()} (Manual)",
                 }
         if _v23_manual and brk_bt.get("bear_breakdown_retest"):
             scale_in_lvl = max(rl, float(brk_bt["retest_high"]), c_close * 1.008)
@@ -1736,8 +1775,8 @@ class BoxTheorySweep(Strategy):
                     "direction": "SHORT", "entry": c_close, "entry2_sweep": 0.0,
                     "stop": plan["stop"], "tp1": plan["tp1"], "tp2": plan["tp2"],
                     "tp1_label": plan["tp1_label"], "tp2_label": plan["tp2_label"],
-                    "reason": "v23 Box Breakdown & Retest Continuation (SL-RL Flip)",
-                    "strategy_tag": "v23 Box Sweep (Manual)",
+                    "reason": f"{active_manual_label()} Breakdown & Retest Continuation (SL-RL Flip)",
+                    "strategy_tag": f"{active_manual_label()} (Manual)",
                 }
 
         # 1. SHORT SETUPS (only when Upper Box is NOT already broken):
@@ -3771,9 +3810,9 @@ class BoxPlusEma50200Strategy(Strategy):
         self.allow_bull_ema = allow_bull_ema
         self.regime_adaptive = regime_adaptive
         if regime_adaptive:
-            self.timeframe = "Regime-Adaptive (v33): Box Sweep (All Regimes) + Auto Bull/Bear 15m 50/200 EMA in Strong Trends"
+            self.timeframe = "Regime-Adaptive: Box Sweep (All Regimes) + Auto Bull/Bear 15m 50/200 EMA in Strong Trends"
             self.description = (
-                "Daemon v33 Regime-Adaptive Routing: always runs Strategy 1 (15m Box Theory Sweep L+S in all regimes); "
+                "Regime-Adaptive Routing: always runs Strategy 1 (15m Box Theory Sweep L+S in all regimes); "
                 "automatically activates Bull 15m 50/200 EMA Longs in STRONG UPTREND, Bear 15m 50/200 EMA Shorts "
                 "in STRONG DOWNTREND, and pauses EMA trend entries during RANGING / CHOP markets."
             )
@@ -5192,7 +5231,7 @@ class MtfEma50TrendStrategy(Strategy):
         dyn_lev, est_liq_dist_pct = mtf_dynamic_leverage(sl_dist_pct, max_leverage=min(5, int(leverage or 5)))
         if raw_sl <= 0 or dyn_lev <= 0:
             out["setup"] = (
-                f"SKIP: 4H Swing SL {sl_dist_pct:.2f}% rejected by v2 Dynamic Leverage / Liquidation Guard "
+                f"SKIP: 4H Swing SL {sl_dist_pct:.2f}% rejected by Dynamic Leverage / Liquidation Guard "
                 f"(allowed [{MTF_MIN_SL_PCT:.1f}%, {MTF_MAX_SL_PCT:.1f}%], <= 50% est. liq dist)"
             )
             out["trigger_reason"] = out["setup"]
@@ -5313,10 +5352,10 @@ AUTOTRADE_MODE_CHOICES: list[tuple[str, str]] = [
     ("mtf_ema50_1d_4h_1h", "MTF 50 EMA Trend (1D Bias + Chop • 4H Pullback & 50% Exit • 1H Sniper • ETH Solo 2%) (Recommended)"),
     (ROUTER_MODE_ID, "Weekly Auto Router: Trend -> EMA Cross Trend | Range -> Box Fixed 1:3 (1 trade/day)"),
     ("box_fixed_rr", "Box Fixed 1:3 R:R (Daily 50/200 • Fixed SH/SL • No BE Trail • Daily TP/SL Lock)"),
-    ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive v33 [Box All Regimes + Auto Trend EMA]"),
+    ("box_plus_ema50_200_regime", "Combo: Regime-Adaptive [Box All Regimes + Auto Trend EMA]"),
     ("box_plus_ema50_200_bear", "Combo: Box (L+S) + Bear 15m 50/200 EMA"),
     ("box_plus_ema50_200_both", "Combo: Box + Bull & Bear 15m 50/200 EMA"),
-    ("box_theory", "Box Theory Sweep Only (v27)"),
+    ("box_theory", f"{active_manual_label()} Only"),
     ("ema50_200", "15m 50/200 EMA Pullback Only"),
     ("ema_cross_trend", "EMA Cross Trend: 7d Trend -> 50/200 Cross -> 50 EMA Bounce, 200 EMA Trailing SL (Best on both years)"),
     ("weekly_trend_ema", "Weekly Trend: 15m 50/200 EMA with 7d Trend Only"),
@@ -5377,8 +5416,8 @@ STRATEGY_REGISTRY: dict[str, Strategy] = {
     Ema9Vwap15mStrategy.id: Ema9Vwap15mStrategy(),
     "box_plus_ema50_200_regime": BoxPlusEma50200Strategy(
         sid="box_plus_ema50_200_regime",
-        name="Combo: Regime-Adaptive v33 [Box + Auto Trend EMA]",
-        short_lbl="Combo (Regime-Adaptive v33)",
+        name="Combo: Regime-Adaptive [Box + Auto Trend EMA]",
+        short_lbl="Combo (Regime-Adaptive)",
         allow_bull_ema=True,
         regime_adaptive=True,
     ),

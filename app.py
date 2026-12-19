@@ -852,7 +852,7 @@ def _switch_pair_and_nav(
             "stop_loss": float(prefill_ticket["stop_loss"]),
             "tp1": float(prefill_ticket["tp1"]),
             "tp2": float(prefill_ticket["tp2"]),
-            "trigger_reason": str(prefill_ticket.get("trigger_reason", "v23 Manual Signal")),
+            "trigger_reason": str(prefill_ticket.get("trigger_reason", f"{strategy_registry.active_manual_label()} Manual Signal")),
             "is_box_flip": bool(prefill_ticket.get("is_box_flip", False)),
             "manual_only": True,
         }
@@ -952,7 +952,7 @@ elif _is_staging_env:
         ui_icons.banner_3d_html(
             "ledger",
             f"STAGING PAPER — v{_DAEMON_VERSION} MTF V1a (All-Weather)",
-            "staging branch • 1D/4H/1H MTF AutoTrade (4H ST(10,3) + 1D EMA50 • Rule A/B) • Daily 05:30 IST ₹30k reset → Staging_Trades.",
+            f"staging branch • {strategy_registry.active_autotrade_summary()} • Daily 05:30 IST ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} reset → Staging_Trades.",
             tone="warning",
             is_light=_sb_is_light,
             compact=True,
@@ -1043,7 +1043,7 @@ if (not _is_staging_env) and float(wallet_data.get("available_inr", 0.0) or 0.0)
     wallet_data["available_inr"] = _init_wallet_inr
 
 _wallet_lbl = (
-    "Paper Wallet (Daily ₹30k Reset)"
+    f"Paper Wallet (Daily ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR) // 1000}k Reset)"
     if _is_staging_env
     else ("Backtest Wallet (Mirrors Main)" if _is_experiment_env else "Futures Wallet")
 )
@@ -1099,22 +1099,24 @@ if _is_staging_env:
     _w_withdrawn = float(wallet_data.get("withdrawn_inr", 0.0) or 0.0)
     _w_topups = float(wallet_data.get("topups_inr", 0.0) or 0.0)
     _w_pend_rst = bool(wallet_data.get("pending_morning_reset", False))
+    _stg_rst_amt = int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR)
+    _stg_rst_k = f"₹{_stg_rst_amt // 1000}k" if _stg_rst_amt % 1000 == 0 else f"₹{_stg_rst_amt:,}"
     st.sidebar.caption(
-        f"**Withdrawn:** ₹{_w_withdrawn:,.0f} • **Top-Ups:** ₹{_w_topups:,.0f} • **Reset:** `₹30k @ 05:30 IST`"
+        f"**Withdrawn:** ₹{_w_withdrawn:,.0f} • **Top-Ups:** ₹{_w_topups:,.0f} • **Reset:** `{_stg_rst_k} @ 05:30 IST`"
         + (" • *Queued after close*" if _w_pend_rst else "")
     )
     _sb_r1, _sb_r2 = st.sidebar.columns(2)
     with _sb_r1:
-        if st.button("Rebalance ₹30k", icon=":material/sync:", key="btn_staging_rebalance_30k", use_container_width=True, help="Skims profit > ₹30k to Withdrawn Vault or tops up < ₹30k back to ₹30,000 while keeping cumulative cashflow history."):
+        if st.button(f"Rebalance {_stg_rst_k}", icon=":material/sync:", key="btn_staging_rebalance_30k", use_container_width=True, help=f"Skims profit > {_stg_rst_k} to Withdrawn Vault or tops up < {_stg_rst_k} back to ₹{_stg_rst_amt:,} while keeping cumulative cashflow history."):
             _ok_rb, _msg_rb, _ = coindcx_engine.rebalance_staging_paper_wallet_if_due(force_now=True)
             st.session_state["_sb_main_sync_msg"] = (_ok_rb, _msg_rb)
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             get_cached_signals_scan.clear()
             st.rerun()
     with _sb_r2:
-        if st.button("Fresh ₹30k", icon=":material/restart_alt:", key="btn_staging_fresh_reset_30k", use_container_width=True, help="Clears any open paper locks and starts fresh at ₹30,000 @ 5x (resets Withdrawn & Top-Ups to ₹0)."):
+        if st.button(f"Fresh {_stg_rst_k}", icon=":material/restart_alt:", key="btn_staging_fresh_reset_30k", use_container_width=True, help=f"Clears any open paper locks and starts fresh at ₹{_stg_rst_amt:,} (resets Withdrawn & Top-Ups to ₹0)."):
             coindcx_engine.reset_staging_paper_wallet_fresh(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR, sync_sheet=True)
-            st.session_state["_sb_main_sync_msg"] = (True, "Fresh reset complete: ₹30,000 Paper Wallet | 1-Slot @ 5x | Locks cleared.")
+            st.session_state["_sb_main_sync_msg"] = (True, f"Fresh reset complete: ₹{_stg_rst_amt:,} Paper Wallet | Locks cleared.")
             for _k_pop in ("sidebar_single_trade_margin_input", "sidebar_leverage_slider", "sidebar_autotrade_strategy_mode"):
                 st.session_state.pop(_k_pop, None)
             get_cached_signals_scan.clear()
@@ -1482,9 +1484,9 @@ with _sb_strategy_slot:
         format="%.2f",
         key="sidebar_single_trade_margin_input",
         on_change=_on_sidebar_margin_change,
-        help=f"Used by Manual v40 Box Sweep and as max margin cap for v{_DAEMON_VERSION} MTF V1a AutoTrade.",
+        help=f"Used by Manual {strategy_registry.active_manual_label()} and as max margin cap for {strategy_registry.active_autotrade_label()} AutoTrade.",
     ))
-    with st.expander("v40 Manual Box Settings", icon=":material/tune:"):
+    with st.expander(f"{strategy_registry.active_manual_label()} Manual Settings", icon=":material/tune:"):
         _sb_rk1, _sb_rk2 = st.columns(2)
         box_risk_pct_cfg = float(_sb_rk1.number_input(
             "Risk % / Trade",
@@ -1494,7 +1496,7 @@ with _sb_strategy_slot:
             format="%.2f",
             key="sidebar_box_risk_pct",
             on_change=_on_sidebar_box_risk_pct_change,
-            help="Fee-inclusive wallet risk cap for v40 Box Sweep using dynamic 5x/3x/2x leverage (0 = fixed margin).",
+            help=f"Fee-inclusive wallet risk cap for {strategy_registry.active_manual_label()} using dynamic 5x/3x/2x leverage (0 = fixed margin).",
         ))
         box_buf_pct_cfg = float(_sb_rk2.number_input(
             "Breakout Buf %",
@@ -1539,21 +1541,21 @@ _sb_cd_v42 = float(_sb_tuning_saved.get("mtf_sl_cooldown_days", 5.0) if _sb_tuni
 _sb_sc_v42 = "4H ST(10,3)" if str(_sb_tuning_saved.get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x4H EMA50"
 _sb_strategy_slot.html(
     f'<div style="font-size:0.77rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
-    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>v42 MTF V1a</code> ({_sb_sc_v42} + 1D EMA50 • ADX&ge;{float(_sb_tuning_saved.get("mtf_adx_min", 20.0)):g})</div>'
+    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>{strategy_registry.active_autotrade_label()}</code> ({_sb_sc_v42} + 1D EMA50 • ADX&ge;{float(_sb_tuning_saved.get("mtf_adx_min", 20.0)):g})</div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> <code>{_sb_risk_v37:.1f}% risk</code> • <code>Rule A &le;{_sb_ext_v42:g}x ATR</code> • <code>Rule B {_sb_cd_v42:g}d CD</code></div>'
-    f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">Manual Only:</b> <code>v40 Box + Rule A/Vol</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>) • Max <code>{max_trades_cfg}</code></div>'
+    f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">Manual Only:</b> <code>{strategy_registry.active_manual_label()} + Rule A/Vol</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>) • Max <code>{max_trades_cfg}</code></div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
     f'(<code>14d {_live_regime_info.get("median_14d_pct", 0.0):+.1f}%</code> • <code>2d {_live_regime_info.get("median_2d_pct", 0.0):+.1f}%</code>)</div>'
-    f'<div style="margin-top:2px;font-size:0.71rem;">MTF backup: <code>backup/mtf-v38</code> • v40 Box is Manual-Only.</div>'
+    f'<div style="margin-top:2px;font-size:0.71rem;">MTF backup: <code>backup/mtf-v38</code> • {strategy_registry.active_manual_label()} is Manual-Only.</div>'
     f'</div>'
 )
 
-# Manual Trade Sidebar Toggle (v40 Hardened Box Sweep ONLY — default OFF, strictly Manual Only)
+# Manual Trade Sidebar Toggle (default OFF, strictly Manual Only)
 st.sidebar.markdown("---")
 st.sidebar.html(
     ui_icons.heading_3d_html(
         "manual",
-        "Manual Trade (v40 Box Sweep)",
+        f"Manual Trade ({strategy_registry.active_manual_label()})",
         size=22,
         font_size="0.98rem",
         text_color=_sb_txt,
@@ -1574,19 +1576,19 @@ def _on_sidebar_manual_trade_toggle_change():
 
 
 manual_trade_enabled = st.sidebar.toggle(
-    "Enable Manual Trade (v40 Box Sweep)",
+    f"Enable Manual Trade ({strategy_registry.active_manual_label()})",
     value=_disk_manual_enabled,
     key="sidebar_manual_trade_toggle",
     on_change=_on_sidebar_manual_trade_toggle_change,
-    help="Default OFF. Toggle ON to unlock manual Execute & Chart Quick-Execute for v40 Hardened Box Sweep (NEVER AutoTraded).",
+    help=f"Default OFF. Toggle ON to unlock manual Execute & Chart Quick-Execute for {strategy_registry.active_manual_label()} (NEVER AutoTraded).",
 )
 if manual_trade_enabled:
     st.sidebar.caption(
-        f"**Manual Execute ON (v40):** `₹{margin_inr:,.0f}` cap @ `{leverage}x` • "
+        f"**Manual Execute ON ({strategy_registry.active_manual_label()}):** `₹{margin_inr:,.0f}` cap @ `{leverage}x` • "
         f"`{box_risk_pct_cfg:.1f}% risk` • `+{box_buf_pct_cfg:.2f}% buf` • `+1R BE/+1.5R/+2R trail` (manual orders are never cancelled by daemon)."
     )
 else:
-    st.sidebar.caption(f"Manual Trade is **OFF** — only **v{_DAEMON_VERSION} MTF V1a** AutoTrade is active. Toggle ON anytime for **v40 Box Sweep** manual execution.")
+    st.sidebar.caption(f"Manual Trade is **OFF** — only **{strategy_registry.active_autotrade_label()}** AutoTrade is active. Toggle ON anytime for **{strategy_registry.active_manual_label()}** manual execution.")
 
 if (
     round(float(margin_inr), 2) != round(float(_auto_cfg.get("single_trade_margin_inr", 0.0)), 2)
@@ -1671,7 +1673,7 @@ if _dl_blocked_sb:
 if st.sidebar.button(
     "Unlock AutoTrade", icon=":material/lock_open:", key="btn_sidebar_unlock_autotrade",
     type="primary" if _dl_blocked_sb else "secondary", use_container_width=True,
-    help="Unlocks AutoTrade when blocked until the 05:30 AM IST Box refresh (00:00 UTC) by the 5% Daily Loss Stop (e.g. after withdrawing daily morning profit > ₹30k from Futures Wallet to INR Wallet) by syncing today's start balance to your current Futures Wallet.",
+    help=f"Unlocks AutoTrade when blocked until the 05:30 AM IST Box refresh (00:00 UTC) by the {_sb_auto_loss:g}% Daily Loss Stop by syncing today's start balance to your current Futures Wallet.",
 ):
     _new_ds = coindcx_engine.unlock_autotrade_daily_loss_stop(wallet_data)
     st.session_state["_sb_autotrade_unlocked_msg"] = f"Unlocked! Start wallet synced to ₹{float(_new_ds['inr']):,.2f}"
@@ -1698,7 +1700,7 @@ with st.sidebar.expander("Watchlist & Tools", expanded=False, icon=":material/tu
     monitor_strategy_ids = [strategy_registry.UI_AUTOTRADE_MODE]
     _default_watch = list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE)
     monitor_pairs = st.multiselect(
-        "Manual Watchlist (v23 Box Sweep)",
+        f"Manual Watchlist ({strategy_registry.active_manual_label()})",
         GLOBAL_FUTURES_PAIRS,
         default=[p for p in _default_watch if p in GLOBAL_FUTURES_PAIRS],
         key="monitor_pairs"
@@ -2779,7 +2781,7 @@ if active_section == "⚡ Signals":
             if selected_autotrade_mode == "mtf_ema50_1d_4h_1h"
             else list(monitor_pairs)
         )
-        with st.spinner("Scanning live v39 Box Sweep AutoTrade signals..."):
+        with st.spinner(f"Scanning live {strategy_registry.active_manual_label()} AutoTrade signals..."):
             results = get_cached_signals_scan(
                 tuple(_v37_scope_pairs), round(float(margin_inr), 0), int(leverage), round(float(usd_inr), 0),
                 tuple(monitor_strategy_ids), bool(monitor_on), bool(autotrade_on)
@@ -2855,7 +2857,7 @@ if active_section == "⚡ Signals":
             ):
                 st.caption(
                     "Captures CoinDCX mobile push notifications from your **iPhone Air Shortcut** (`?coindcx_alert=...`) "
-                    "or pasted text below, converts them into our **v23 Box Sweep Single-Slot** setup, "
+                    f"or pasted text below, converts them into our **{strategy_registry.active_manual_label()}** setup, "
                     "and syncs them to the `CoinDCX_Notifications` tab in Google Sheets."
                 )
                 _p_col1, _p_col2 = st.columns([3.2, 1.0])
@@ -2916,7 +2918,7 @@ if active_section == "⚡ Signals":
                                 st.session_state["_applied_push_ts"] = ""
                                 st.rerun()
                             if pb2.button(
-                                f"Execute {_p_sym} v23 Manual (₹{margin_inr:,.0f} @ {leverage}x)",
+                                f"Execute {_p_sym} Manual (₹{margin_inr:,.0f} @ {leverage}x)",
                                 icon=":material/rocket_launch:",
                                 key=f"btn_exec_push_{_idx_p}_{_p_pair}",
                                 type="primary",
@@ -2942,11 +2944,11 @@ if active_section == "⚡ Signals":
             st.html(
                 ui_icons.heading_3d_html(
                     "signals",
-                    f"Active {'v40 Box Sweep' if _is_box_auto_ui else f'v{_DAEMON_VERSION} MTF V1a'} AutoTrade Signals ({len(active_signals)})",
+                    f"Active {strategy_registry.active_manual_label() if _is_box_auto_ui else strategy_registry.active_autotrade_label()} AutoTrade Signals ({len(active_signals)})",
                     (
-                        "No 2.2 EMA50 Touch • Broken-Box = 2x 30m >SH/<SL • Rule A/Vol • Single 30d TP • Pre-Shift 0.5% SL"
+                        strategy_registry.active_manual_summary()
                         if _is_box_auto_ui
-                        else "MTF V1a (1D Bias + Chop • 4H ST(10,3) Scale-Out • 1D EMA50 Runner • Rule A/B • Dynamic 5x/3x/2x)"
+                        else f"{strategy_registry.active_autotrade_summary()} • Dynamic 5x/3x/2x"
                     ),
                     size=24,
                     font_size="1.10rem",
@@ -2967,8 +2969,8 @@ if active_section == "⚡ Signals":
                 with st.container(border=True):
                     _trig_txt = ui_icons.strip_emojis(str(sig.get("trigger_reason") or sig.get("trigger_zone") or "")).replace("$", "&#36;")
                     _card_title = (
-                        "v40 Broken-Box Single-TP" if _is_brk_single
-                        else ("v40 Box Sweep (AutoTrade)" if _sig_sid_ui == "box_theory" else f"v{_DAEMON_VERSION} MTF V1a (AutoTrade)")
+                        f"{strategy_registry.active_manual_label()} Broken-Box Single-TP" if _is_brk_single
+                        else (f"{strategy_registry.active_manual_label()} (AutoTrade)" if _sig_sid_ui == "box_theory" else f"{strategy_registry.active_autotrade_label()} (AutoTrade)")
                     )
                     st.html(
                         f"<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:4px;'>"
@@ -3038,8 +3040,8 @@ if active_section == "⚡ Signals":
                 st.html(
                     ui_icons.heading_3d_html(
                         "manual",
-                        f"Manual Trade Signals — v40 Box Sweep ({len(_manual_sigs_all)})",
-                        "Daily 50/200 EMA Bias • Rule A ±2.5x ATR • Wyckoff Vol • Single-Slot • Manual Only",
+                        f"Manual Trade Signals — {strategy_registry.active_manual_label()} ({len(_manual_sigs_all)})",
+                        strategy_registry.active_manual_summary(),
                         size=26,
                         font_size="1.12rem",
                         text_color=text_color,
@@ -3061,9 +3063,9 @@ if active_section == "⚡ Signals":
                         )
                         _em_cnt = sum(1 for _x in _em_res if _x.get("emailed"))
                         if _em_cnt > 0:
-                            st.success(f"Sent {_em_cnt} v23 Manual Signal email alert(s) with 1-click Execute & Chart links!", icon=":material/mail:")
+                            st.success(f"Sent {_em_cnt} {strategy_registry.active_manual_label()} Manual Signal email alert(s) with 1-click Execute & Chart links!", icon=":material/mail:")
                         else:
-                            st.info("No new un-emailed v23 Manual signals right now (or 24/7 Email Alerts toggle is OFF in Sidebar).", icon=":material/info:")
+                            st.info(f"No new un-emailed {strategy_registry.active_manual_label()} Manual signals right now (or 24/7 Email Alerts toggle is OFF in Sidebar).", icon=":material/info:")
 
             if _manual_sigs_all:
                 for _mi, _ms in enumerate(_manual_sigs_all):
@@ -3073,7 +3075,7 @@ if active_section == "⚡ Signals":
                     _msid = "box_theory"
                     _mis_l = _msig["signal"] == "LONG"
                     _mbadge = "badge-buy" if _mis_l else "badge-sell"
-                    _mtag = ui_icons.strip_emojis(str(_ms.get("execution_tag", "v23 Box Sweep — Manual Only (No AutoTrade)")))
+                    _mtag = ui_icons.strip_emojis(str(_ms.get("execution_tag", f"{strategy_registry.active_manual_label()} — Manual Only (No AutoTrade)")))
                     _mtag_col = "#f59e0b"
                     _mtag_icon = "sync" if ("Flip" in _mtag or "Breakout" in _mtag) else "manual"
                     with st.container(border=True):
@@ -3081,7 +3083,7 @@ if active_section == "⚡ Signals":
                         st.html(
                             f"<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:5px;'>"
                             f"<span class='{_mbadge}'>{_msig['signal']} {_mname}/USDT</span>"
-                            f"<b style='color:{text_color};font-size:0.95rem;'>v40 Box Theory Sweep</b>"
+                            f"<b style='color:{text_color};font-size:0.95rem;'>{strategy_registry.active_manual_label()}</b>"
                             f"<span style='display:inline-flex;align-items:center;gap:5px;font-size:0.75rem;padding:2px 9px;border-radius:10px;background:{_mtag_col}22;border:1px solid {_mtag_col}55;color:{_mtag_col};font-weight:700;'>"
                             f"{ui_icons.icon_3d(_mtag_icon, size=15, margin_right=0)}<span>{_mtag}</span></span>"
                             f"</div>"
@@ -3129,7 +3131,7 @@ if active_section == "⚡ Signals":
                                 zone=_msig.get("trigger_zone") or "",
                                 kind="MANUAL_SIGNAL",
                                 note=f"{_mtag}. Click below to review & execute manually on Execute or Chart tab.",
-                                strategy_name="Box Theory Sweep (v23 Manual)",
+                                strategy_name=f"{strategy_registry.active_manual_label()} (Manual)",
                                 strategy_id=_msid,
                                 trigger_reason=_msig.get("trigger_reason", ""),
                                 levels=_msig.get("levels"),
@@ -3138,18 +3140,18 @@ if active_section == "⚡ Signals":
                             (st.success if _ok_me else st.error)(_msg_me)
             else:
                 st.caption(
-                    "No live confirmed **v40 Box Theory Sweep** manual signals right now. "
-                    "You can still plan & manually execute **v40 Box Sweep** anytime on **Execute** or **Chart & Levels**."
+                    f"No live confirmed **{strategy_registry.active_manual_label()}** manual signals right now. "
+                    f"You can still plan & manually execute **{strategy_registry.active_manual_label()}** anytime on **Execute** or **Chart & Levels**."
                 )
         elif not manual_trade_enabled:
-            st.caption("Manual Trade is **OFF** — toggle **Enable Manual Trade (v40 Box Sweep)** in the Sidebar to unlock manual Execute & Chart Quick-Execute.")
+            st.caption(f"Manual Trade is **OFF** — toggle **Enable Manual Trade ({strategy_registry.active_manual_label()})** in the Sidebar to unlock manual Execute & Chart Quick-Execute.")
 
-        # v39 Box Sweep AutoTrade Watchlist Matrix (with 30m Broken-Box & Next 30d TP)
+        # Box Sweep AutoTrade Watchlist Matrix (with 30m Broken-Box & Next 30d TP)
         if selected_autotrade_mode == "box_theory":
             st.html(
                 ui_icons.heading_3d_html(
                     "watchlist",
-                    "v39 Box Sweep AutoTrade Watchlist Matrix",
+                    f"{strategy_registry.active_manual_label()} AutoTrade Watchlist Matrix",
                     size=24,
                     font_size="1.10rem",
                     text_color=text_color,
@@ -3287,7 +3289,7 @@ if active_section == "⚡ Signals":
                 )
 
         if manual_trade_enabled and selected_autotrade_mode != "box_theory":
-            with st.expander("v23 Manual Box Levels Matrix (Daily 50/200 Bias & Box Zones)", expanded=False, icon=":material/table_chart:"):
+            with st.expander(f"{strategy_registry.active_manual_label()} Manual Levels Matrix ({strategy_registry.active_manual_summary()})", expanded=False, icon=":material/table_chart:"):
                 _tone_of = {"BULLISH": "bull", "BEARISH": "bear"}
                 _box_rows = []
                 for pair_w in monitor_pairs:
@@ -3333,7 +3335,7 @@ elif active_section == "🎯 Execute" and not manual_trade_enabled:
         ui_icons.banner_3d_html(
             "lock",
             "Manual Trade is Currently OFF",
-            f"AutoTrade runs 24/7 on v{_DAEMON_VERSION} MTF V1a (All-Weather). Toggle 'Enable Manual Trade (v40 Box Sweep)' ON in the Sidebar to unlock manual execution.",
+            f"AutoTrade runs 24/7 on {strategy_registry.active_autotrade_label()} (All-Weather). Toggle 'Enable Manual Trade ({strategy_registry.active_manual_label()})' ON in the Sidebar to unlock manual execution.",
             tone="info",
             is_light=is_light_theme,
         )
@@ -3444,7 +3446,7 @@ elif active_section == "🎯 Execute":
             f'border-radius:9px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.35);font-size:0.80rem;">'
             f'{ui_icons.icon_3d("manual", size=18, margin_right=0)}'
             f'<b style="color:{text_color};">Manual Strategy:</b> '
-            f'<span style="color:#f59e0b;font-weight:700;">v23 Box Theory Sweep (Single-Slot • 50% TP1 SL Lock • Manual Only)</span>'
+            f'<span style="color:#f59e0b;font-weight:700;">{strategy_registry.active_manual_label()} ({strategy_registry.active_manual_summary()})</span>'
             f'</div>'
         )
 
@@ -3468,10 +3470,10 @@ elif active_section == "🎯 Execute":
                 trade_margin_inr, trade_leverage, trade_usd_inr
             )
             _pset = {
-                "direction": _pref["direction"], "setup": "v23 Box Theory Sweep: Alert Ticket",
+                "direction": _pref["direction"], "setup": f"{strategy_registry.active_manual_label()}: Alert Ticket",
                 "entry": _pref["entry"], "stop_loss": _pref["stop_loss"],
                 "tp1": _pref["tp1"], "tp2": _pref["tp2"], **_pm,
-                "strategy_id": _ps.id, "strategy_name": "Box Theory Sweep (v23 Manual)", "trigger_reason": "Manual Alert Ticket"
+                "strategy_id": _ps.id, "strategy_name": f"{strategy_registry.active_manual_label()} (Manual)", "trigger_reason": "Manual Alert Ticket"
             }
             choices.append((f"Alert {_pref['direction']} ({fmt_px(_pref['entry'])})", _pset, strategy_registry.setup_tag(_ps.id, "EMAIL"), _ps))
 
@@ -3481,7 +3483,7 @@ elif active_section == "🎯 Execute":
             if _sig_live:
                 _sd = "BUY" if _sig["signal"] == "LONG" else "SELL"
                 choices.append((
-                    f"LIVE v23 {_sig['signal']} ({fmt_px(_sig['entry'])})",
+                    f"LIVE {_sig['signal']} ({fmt_px(_sig['entry'])})",
                     {**_sig, "direction": _sd},
                     strategy_registry.setup_tag(_s.id, "SIGNAL"),
                     _s
@@ -3493,7 +3495,7 @@ elif active_section == "🎯 Execute":
                     continue
                 _p_lbl_prefix = f"{_d} Flip Plan" if _st.get("is_box_flip") else f"{_d} Plan"
                 choices.append((
-                    f"{_p_lbl_prefix} [v23 Box] ({fmt_px(_st['entry'])})",
+                    f"{_p_lbl_prefix} [{strategy_registry.active_manual_label()}] ({fmt_px(_st['entry'])})",
                     {**_st, "strategy_id": _s.id},
                     strategy_registry.setup_tag(_s.id, _d),
                     _s
@@ -3663,7 +3665,7 @@ elif active_section == "🎯 Execute":
             _e2_lvl = 0.0
             _has_e2 = False
             _is_full_runner = False
-            _exec_strat_name = "v23 Box Theory Sweep (Manual)"
+            _exec_strat_name = f"{strategy_registry.active_manual_label()} (Manual)"
             _cur_fill_mode = str(st.session_state.get(f"e1_fill_mode_{selected_pair}", "Limit"))
             _user_custom_e1 = abs(float(active_trade["entry"]) - float(_init_norm["entry"])) > 1e-6
             _user_custom_tp1 = abs(float(active_trade["tp1"]) - float(_formula_norm_for_e1["tp1"])) > 1e-6
@@ -4148,8 +4150,8 @@ elif active_section == "📊 Positions":
                 }
             _pos_strat_id = str(plan.get("strategy_id") or pair_lock.get("strategy_id") or "box_theory")
             _pos_strat_lbl = (
-                f"v{_DAEMON_VERSION} MTF V1a" if _pos_strat_id == "mtf_ema50_1d_4h_1h"
-                else ("v40 Box Sweep" if _pos_strat_id == "box_theory" else strategy_registry.get_strategy(_pos_strat_id).short)
+                strategy_registry.active_autotrade_label() if _pos_strat_id == "mtf_ema50_1d_4h_1h"
+                else (strategy_registry.active_manual_label() if _pos_strat_id == "box_theory" else strategy_registry.get_strategy(_pos_strat_id).short)
             )
             cur_sl, cur_tp = p.get("stop_loss"), p.get("take_profit")
 
@@ -4698,8 +4700,8 @@ elif active_section == "💰 Funds":
 # ==============================================================================
 elif active_section == "📈 Chart & Levels":
     _ch_strat_opts = {
-        "box_theory": "v40 Box Theory Sweep (Rule A + Wyckoff Vol • Manual Only)",
-        "mtf_ema50_1d_4h_1h": f"v{_DAEMON_VERSION} MTF V1a (4H ST(10,3) + 1D 50 EMA • AutoTrade)",
+        "box_theory": f"{strategy_registry.active_manual_label()} ({strategy_registry.active_manual_summary()})",
+        "mtf_ema50_1d_4h_1h": f"{strategy_registry.active_autotrade_label()} ({strategy_registry.active_autotrade_summary()} • AutoTrade)",
     }
     _ch_strat_key = f"chart_strategy_{selected_pair}"
     if st.session_state.get(_ch_strat_key) not in _ch_strat_opts:
@@ -4742,7 +4744,7 @@ elif active_section == "📈 Chart & Levels":
             st.html(
                 f'<div style="display:flex;align-items:center;gap:8px;font-size:0.80rem;color:{subtext_color};margin:4px 0 8px 0;line-height:1.45;">'
                 f'{ui_icons.icon_3d("compass", size=19, margin_right=0)}'
-                f'<span><b style="color:{text_color};">v23 Manual Box — Daily Trend Bias ({asset_name}):</b> '
+                f'<span><b style="color:{text_color};">{strategy_registry.active_manual_label()} — Daily Trend Bias ({asset_name}):</b> '
                 f'{ui_icons.orb_3d(_bias_tone, size=9)} <b style="color:{text_color};">{_bias_name}</b> — {_bias_reasons_html}</span></div>'
             )
 
@@ -5120,11 +5122,11 @@ elif active_section == "📈 Chart & Levels":
             with st.container(border=True):
                 _ch_strat_obj = strategy_registry.get_strategy("box_theory")
                 _ch_wallet = get_cached_balance()
-                _ch_man_badge = "v23 Manual Only (No AutoTrade)"
+                _ch_man_badge = f"{strategy_registry.active_manual_label()} — Manual Only (No AutoTrade)"
                 st.html(
                     f'<div style="display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-bottom:8px;">'
                     f'{ui_icons.icon_3d("manual", size=24, margin_right=0)}'
-                    f'<span style="font-size:1.06rem;font-weight:800;color:{text_color};">Manual Quick-Execute from Chart — <code>{asset_name}/USDT</code> (v23 Box Theory Sweep)</span>'
+                    f'<span style="font-size:1.06rem;font-weight:800;color:{text_color};">Manual Quick-Execute from Chart — <code>{asset_name}/USDT</code> ({strategy_registry.active_manual_label()})</span>'
                     f'<span style="font-size:0.75rem;padding:2px 9px;border-radius:10px;background:rgba(245,158,11,0.16);border:1px solid rgba(245,158,11,0.38);color:#f59e0b;font-weight:700;">{_ch_man_badge}</span>'
                     f'</div>'
                 )
@@ -5363,14 +5365,14 @@ elif active_section == "📈 Chart & Levels":
                                 "stop_loss": _cq_sl,
                                 "tp1": _cq_tp1,
                                 "tp2": _cq_tp2,
-                                "trigger_reason": "Chart Ticket (v23 Box Theory Sweep)",
+                                "trigger_reason": f"Chart Ticket ({strategy_registry.active_manual_label()})",
                                 "manual_only": True,
                             },
                             "box_theory",
                         ),
                     )
         elif manual_trade_enabled and chart_strat_id == "mtf_ema50_1d_4h_1h":
-            st.caption(f"Viewing **v{_DAEMON_VERSION} MTF V1a (AutoTrade)** levels. Switch chart view above to **v40 Box Theory Sweep (Manual Only)** to use Chart Quick-Execute.")
+            st.caption(f"Viewing **{strategy_registry.active_autotrade_label()} (AutoTrade)** levels. Switch chart view above to **{strategy_registry.active_manual_label()} (Manual Only)** to use Chart Quick-Execute.")
     else:
         st.warning(f"Key levels unavailable for {selected_pair}.", icon=":material/warning:")
 
@@ -5378,10 +5380,11 @@ elif active_section == "📈 Chart & Levels":
 # SECTION 5: MAIN-PARITY 3-SLOT HIGH-VOLATILITY BACKTEST (EXPERIMENT & LAB)
 # ==============================================================================
 elif active_section == "🧪 Backtest":
+    _bt_hdr_slots = int(coindcx_engine.get_effective_max_concurrent_trades())
     _bt_title = (
-        "Experiment Lab — Main-Parity 1-Slot Backtest"
+        f"Experiment Lab — Main-Parity {_bt_hdr_slots}-Slot Backtest"
         if _is_experiment_env
-        else "1-Slot Portfolio High-Volatility Backtest"
+        else f"{_bt_hdr_slots}-Slot Portfolio High-Volatility Backtest"
     )
     _bt_sub = (
         "Mirrors Main Funds, Margin, Signals & SL Threshold"
@@ -5440,7 +5443,7 @@ elif active_section == "🧪 Backtest":
         step=500.0,
         format="%.2f",
         key="bt_multi_cap",
-        help=f"Used by v40 Box Sweep (v{_DAEMON_VERSION} MTF V1a sizes automatically from Risk % of wallet).",
+        help=f"Used by {strategy_registry.active_manual_label()} ({strategy_registry.active_autotrade_label()} sizes automatically from Risk % of wallet).",
     )
 
     bg1, bg2, bg3, bg4 = st.columns([1.0, 1.1, 0.9, 1.4])
@@ -5720,7 +5723,7 @@ elif active_section == "🧪 Backtest":
             )
             st.html(
                 f"<div class='pro-table-wrap'><table class='pro-table'>"
-                f"<thead><tr><th>Futures Pair</th><th>1-Slot Trades</th><th>Wins</th><th>Losses</th>"
+                f"<thead><tr><th>Futures Pair</th><th>Portfolio Trades</th><th>Wins</th><th>Losses</th>"
                 f"<th>Win Rate</th><th>Net Profit (₹)</th><th>Portfolio ROI %</th><th>Avg ROE / Trade</th></tr></thead>"
                 f"<tbody>{''.join(_cs_rows)}</tbody>{_tfoot_html}</table></div>"
             )
@@ -5728,7 +5731,7 @@ elif active_section == "🧪 Backtest":
         # 2. Standalone Per-Coin Backtest Table (Matches Section B of our 30-Day Report)
         st_df = port_out.get("standalone_summary_df")
         if st_df is not None and not st_df.empty:
-            with st.expander("View Standalone Per-Coin Backtest (If Each Coin Is Traded Individually Without Sharing the 1-Slot Lock)", expanded=True, icon=":material/analytics:"):
+            with st.expander("View Standalone Per-Coin Backtest (If Each Coin Is Traded Individually Without Sharing Portfolio Slots)", expanded=True, icon=":material/analytics:"):
                 st.caption(
                     f"Each row below shows that coin's **standalone {bt_dur_label} backtest** (`₹{_used_m:,.0f}` margin @ `{_used_l}x` leverage) "
                     f"when taking all of its own valid setups without waiting on the other 11 coins."
@@ -5764,7 +5767,7 @@ elif active_section == "🧪 Backtest":
                 )
 
         # 3. Individual Portfolio Trades Log (Themed HTML Table)
-        with st.expander(f"View Individual 1-Slot Portfolio Trades ({_tot_tr} Trades)", icon=":material/description:"):
+        with st.expander(f"View Individual Portfolio Trades ({_tot_tr} Trades)", icon=":material/description:"):
             t_df = port_out.get("trades_df")
             if t_df is not None and not t_df.empty:
                 _tr_rows = []
@@ -5806,7 +5809,7 @@ elif active_section == "🤖 AI Advisor":
             ui_icons.heading_3d_html(
                 "ai",
                 "Gemini AI Trade Recommendation Bot & Google Sheet Reader",
-                f"Reads Crypto_Trades_Journal, live CoinDCX Futures positions, v{_DAEMON_VERSION} MTF V1a (1D/4H/1H), and v40 Manual Box Levels.",
+                f"Reads Crypto_Trades_Journal, live CoinDCX Futures positions, {strategy_registry.active_autotrade_label()} (1D/4H/1H), and {strategy_registry.active_manual_label()} Manual Levels.",
                 size=26,
                 font_size="1.18rem",
                 text_color=text_color,
@@ -6213,7 +6216,7 @@ elif active_section == "🤖 AI Advisor":
         if qa_c2.button(f"Best Setup on {asset_name} Now", icon=":material/target:", use_container_width=True):
             quick_prompt = (
                 f"Analyze `{selected_pair}` right now using its live price, v{_DAEMON_VERSION} MTF V1a (`1D/4H/1H` bias, pullback zone, 1H sniper trigger, 4H ST(10,3) scale-out), "
-                f"v40 Manual Box Levels (`SH`, `RH`, `MID`, `RL`, `SL`), active signal status, and our historical Google Sheet trades. Should I enter `LONG`, `SHORT`, or `WAIT`? "
+                f"{strategy_registry.active_manual_label()} Manual Box Levels (`SH`, `RH`, `MID`, `RL`, `SL`), active signal status, and our historical Google Sheet trades. Should I enter `LONG`, `SHORT`, or `WAIT`? "
                 f"Give exact Entry, 4H/1D split exit or Box TP1/TP2, and Stop Loss levels."
             )
         if qa_c3.button("Review Open Position Risk", icon=":material/shield:", use_container_width=True):

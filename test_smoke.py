@@ -2211,7 +2211,7 @@ def test_19_ab3_regime_guards_and_manual_9ema_vwap_execution():
     for marker in (
         "Manual Trade Signals",
         "Manual Quick-Execute from Chart",
-        "Enable Manual Trade (v40 Box Sweep)",
+        "Enable Manual Trade ({strategy_registry.active_manual_label()})",
         "get_cached_manual_signals_scan",
         "_render_live_chart_fragment",
         "chart_auto_refresh_",
@@ -2721,7 +2721,7 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
             assert abs(float(cfg_final["paper_wallet_inr"]) - 30000.0) < 0.01, cfg_final
             assert cfg_final.get("paper_pending_morning_reset") is False
             assert float(cfg_final["paper_withdrawn_inr"]) > 4200.0, cfg_final["paper_withdrawn_inr"]
-            assert len(closed_logs) == 1 and "[Row2-5x-30k]" in closed_logs[0]["exit_reason"], closed_logs
+            assert len(closed_logs) == 1 and f"[STAGING PAPER | v{eng._REQUIRED_DAEMON_VERSION}]" in closed_logs[0]["exit_reason"], closed_logs
 
     # 3. Verify Main LIVE one-time migration preserves enabled flag & live locks while upgrading to 5x + Full Wallet
     with tempfile.TemporaryDirectory() as tmp_m:
@@ -3885,7 +3885,7 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
                 )
                 time.sleep(0.15)
             assert logged_rows, "Expected register_app_trade_lock to log live MTF trade to Google Sheet"
-            assert "MTF 50 EMA Trend (1D/4H/1H)" in logged_rows[0]["strategy_name"], logged_rows[0]
+            assert f"{st_mod.active_autotrade_label()} (1D/4H/1H)" in logged_rows[0]["strategy_name"], logged_rows[0]
             assert "Box Theory Sweep" not in logged_rows[0]["strategy_name"], logged_rows[0]
 
     # 2. Exact v23 Box Theory Sweep Setup 0 (Breakout-Retest Continuation) + Single-Slot + Manual-Only Guard
@@ -3943,11 +3943,11 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
         app_src = f_app.read()
     for must_have in (
-        "Enable Manual Trade (v40 Box Sweep)",
+        "Enable Manual Trade ({strategy_registry.active_manual_label()})",
         "AutoTrade Margin (INR)",
         "AutoTrade Coin Scope",
         "v{_DAEMON_VERSION} MTF Settings",
-        "v40 Manual Box Settings",
+        "{strategy_registry.active_manual_label()} Manual Settings",
         "Max Trades",
         "Daily Profit %",
         "Daily Loss %",
@@ -4726,6 +4726,50 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
     print("  -> PASS: v42 V1a (4H Supertrend(10,3) + ADX>=20 + Top-4 @ 1.5% + Rule A/B + Box Rule A & Wyckoff Vol) verified!")
 
 
+def test_37_no_stale_hardcoded_labels():
+    print("[37/37] AST-auditing runtime UI/log strings for zero hardcoded stale version labels...")
+    import ast, pathlib, re
+    import coindcx_engine as eng
+    import strategies as st_mod
+
+    # 1. Single-source-of-truth helpers reflect live constants & tuning dynamically
+    assert st_mod.active_autotrade_label() == f"v{eng._REQUIRED_DAEMON_VERSION} {eng._AUTOTRADE_SHORT_NAME}"
+    assert st_mod.active_manual_label() == f"v{eng._MANUAL_BOX_VERSION} {eng._MANUAL_SHORT_NAME}"
+    with st_mod.strategy_tuning_override({"mtf_adx_min": 25.0, "mtf_ext_atr_cap": 3.0, "mtf_sl_cooldown_days": 7.0}):
+        s_auto = st_mod.active_autotrade_summary()
+        assert "ADX≥25" in s_auto and "3x ATR" in s_auto and "7d CD" in s_auto, s_auto
+    with st_mod.strategy_tuning_override({"box_ext_atr_override": 2.0, "box_broken_vol_mult": 1.5}):
+        s_man = st_mod.active_manual_summary()
+        assert "2x ATR" in s_man and "1.5x" in s_man, s_man
+
+    # 2. Zero hardcoded stale version labels in runtime string literals across all core UI/daemon modules
+    pat = re.compile(r"\b(?:v(?:23|27|33|37|39|40|41|42)|Row #2|Row2-5x-30k|Variation C|min `?18\.0`?|1-Coin • 5x)\b")
+    ignore_sub = (
+        "migrate_v", "backup/mtf-v38", "v37_clean_ui", "v42_v1a_rule_ab",
+        "v41_mtf_auto", "v40_box_hardening", "v39_box_auto", "box_v23_manual_mode",
+        "btn_view_v37_chart", "v39_box_migration", "v40_migration",
+    )
+    violations = []
+    for fn in ("app.py", "strategies.py", "coindcx_engine.py", "signal_monitor.py", "signal_scanner.py"):
+        fpath = pathlib.Path(ROOT_DIR) / fn
+        tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=fn)
+        doc_ids = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+                first = node.body[0]
+                if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                    doc_ids.add(id(first.value))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+                val = node.value
+                if any(ig in val for ig in ignore_sub):
+                    continue
+                if pat.search(val):
+                    violations.append(f"{fn}:{node.lineno}: {val.strip()[:100]}")
+    assert not violations, "Hardcoded stale version labels found:\n" + "\n".join(violations)
+    print("  -> PASS: Zero hardcoded stale labels across app.py, strategies.py, coindcx_engine.py, signal_monitor.py & signal_scanner.py!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -4771,6 +4815,7 @@ if __name__ == "__main__":
     test_34_v39_box_30m_broken_single_tp_and_daily_guards()
     test_35_v40_box_hardening_trail_risk_buf_bias()
     test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff()
+    test_37_no_stale_hardcoded_labels()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

@@ -451,6 +451,9 @@ def _get_coindcx_credentials() -> tuple[str, str]:
 
 
 _REQUIRED_DAEMON_VERSION = 42
+_AUTOTRADE_SHORT_NAME = "MTF V1a"
+_MANUAL_BOX_VERSION = 40
+_MANUAL_SHORT_NAME = "Box Sweep"
 ENTRY1_LIMIT_EXPIRY_SEC = 45 * 60  # Auto-cancel unfilled AutoTrade Entry 1 limit orders after 45 mins (3 x 15m candles)
 MAX_EMA_CONCURRENT_TRADES = 2      # Cap 15m 50/200 EMA to max 2 of 3 slots so >=1 slot stays open for Box Theory Sweep
 
@@ -5213,7 +5216,7 @@ def get_paper_wallet_snapshot(cfg: dict | None = None, live_wallet: dict | None 
         "live_usd_inr": float((live_wallet or {}).get("live_usd_inr", 0.0) or 0.0) or get_coindcx_live_usdt_inr_rate(),
         "is_live_api": True,
         "is_paper_wallet": True,
-        "source": "Staging Paper Wallet (Row #2 • ₹30k Daily Reset @ 5x)",
+        "source": f"Staging Paper Wallet (v{_REQUIRED_DAEMON_VERSION} {_AUTOTRADE_SHORT_NAME} • ₹{int(STAGING_DAILY_RESET_WALLET_INR):,} Daily Reset)",
     }
 
 
@@ -6561,13 +6564,13 @@ def register_app_trade_lock(
 
     if should_log_sheet:
         _strat_map = {
-            "mtf_ema50_1d_4h_1h": "MTF 50 EMA Trend (1D/4H/1H)",
-            "box_theory": "Box Theory Sweep (v39 AutoTrade)",
+            "mtf_ema50_1d_4h_1h": f"v{_REQUIRED_DAEMON_VERSION} {_AUTOTRADE_SHORT_NAME} (1D/4H/1H)",
+            "box_theory": f"v{_MANUAL_BOX_VERSION} {_MANUAL_SHORT_NAME}",
             "atr_reversal": "Strategy 2: 1-Candle 25% ATR Reversal",
             "ema9_retest": "Strategy 3: 9 EMA Touch & Confirm",
             "ema50_200": "Strategy 4: 15m 50/200 EMA Pullback",
         }
-        _base_strat = _strat_map.get(str(strategy_id or "box_theory"), "Box Theory Sweep (v39 AutoTrade)")
+        _base_strat = _strat_map.get(str(strategy_id or "box_theory"), f"v{_MANUAL_BOX_VERSION} {_MANUAL_SHORT_NAME}")
         _tag_suffix = "Staging Paper AutoTrade" if not is_live_exchange else "App Live Order"
         _sheet_strat_name = f"{_base_strat} ({_tag_suffix})"
         _sheet_status = "PAPER_AUTOTRADE_OPEN" if not is_live_exchange else "LOGGED_PENDING"
@@ -7488,7 +7491,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 "leverage": lev_v,
                                 "strategy_name": _s_name_p,
                                 "exit_price": exit_p,
-                                "exit_reason": f"[STAGING PAPER | {_v_tag_c}] [Row2-5x-30k] {reason_str}",
+                                "exit_reason": f"[STAGING PAPER | {_v_tag_c}] {reason_str}",
                                 "net_pnl_inr": net_inr,
                                 "roe_pct": roe_v,
                                 "paper_wallet_after_inr": pw_after,
@@ -7610,7 +7613,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                             save_autotrade_config({"active_trade_lock": lock}, sync_sheet=True)
                                             closed_notes.append(f"{l_pair} broken-box SL trailed (stage {_brk_stage}) -> ${_next_brk_sl}")
                             except Exception as _be_err:
-                                print(f"[v40 Broken-Box Trail Notice] {l_pair}: {_be_err}")
+                                print(f"[v{_MANUAL_BOX_VERSION} Broken-Box Trail Notice] {l_pair}: {_be_err}")
                             managed_locks[l_pair] = lock
                             continue
 
@@ -8865,7 +8868,7 @@ def execute_autotrade_two_entry_signal(
         _dyn_lev, _est_liq_pct = _strat_mod.mtf_dynamic_leverage(_sl_dist_m * 100.0, max_leverage=min(5, lev))
         if _dyn_lev <= 0:
             return False, (
-                f"MTF v2 Liquidation Protection Guard: SL distance {_sl_dist_m * 100.0:.2f}% exceeds "
+                f"MTF Liquidation Protection Guard: SL distance {_sl_dist_m * 100.0:.2f}% exceeds "
                 f"allowed cap (<=12.0% & <=50% est. liq dist {_est_liq_pct:.1f}%); skipping {pair}."
             ), {"sl_dist_pct": round(_sl_dist_m * 100.0, 2), "est_liq_dist_pct": _est_liq_pct}
         lev = _dyn_lev
@@ -8906,7 +8909,7 @@ def execute_autotrade_two_entry_signal(
         _dyn_lev_b, _est_liq_b = _strat_mod.mtf_dynamic_leverage(_sl_dist_b * 100.0, max_leverage=min(5, lev))
         if _dyn_lev_b <= 0:
             return False, (
-                f"v40 Box Liquidation Guard: SL distance {_sl_dist_b * 100.0:.2f}% exceeds "
+                f"v{_MANUAL_BOX_VERSION} {_MANUAL_SHORT_NAME} Liquidation Guard: SL distance {_sl_dist_b * 100.0:.2f}% exceeds "
                 f"allowed cap (<=12.0% & <=50% est. liq dist {_est_liq_b:.1f}%); skipping {pair}."
             ), {"sl_dist_pct": round(_sl_dist_b * 100.0, 2), "est_liq_dist_pct": _est_liq_b}
         lev = _dyn_lev_b
@@ -8916,11 +8919,11 @@ def execute_autotrade_two_entry_signal(
             _box_margin = round(min(margin_inr, _box_notional / max(1, lev)), 2)
             if (_box_margin * lev) < 2448.0:
                 return False, (
-                    f"v40 Box Risk Sizing ({_box_v40_rpct:.1f}% risk @ {_sl_dist_b * 100.0:.2f}% SL, {lev}x dyn lev): "
+                    f"v{_MANUAL_BOX_VERSION} {_MANUAL_SHORT_NAME} Risk Sizing ({_box_v40_rpct:.1f}% risk @ {_sl_dist_b * 100.0:.2f}% SL, {lev}x dyn lev): "
                     f"notional ₹{_box_margin * lev:,.2f} < CoinDCX ₹2,448 minimum; skipping {pair}."
                 ), {"box_risk_pct": _box_v40_rpct, "leverage_used": lev}
             margin_inr = _box_margin
-            _box_note = f"v40 {_box_v40_rpct:.1f}% risk-sized (₹{margin_inr:,.0f} @ {lev}x dyn lev)"
+            _box_note = f"v{_MANUAL_BOX_VERSION} {_box_v40_rpct:.1f}% risk-sized (₹{margin_inr:,.0f} @ {lev}x dyn lev)"
             _cap_note = f"{_cap_note} | {_box_note}" if _cap_note else _box_note
 
     _session = get_daily_session_settings(cfg)
