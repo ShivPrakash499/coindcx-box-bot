@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 41
+_REQUIRED_DAEMON_VERSION = 42
 ENTRY1_LIMIT_EXPIRY_SEC = 45 * 60  # Auto-cancel unfilled AutoTrade Entry 1 limit orders after 45 mins (3 x 15m candles)
 MAX_EMA_CONCURRENT_TRADES = 2      # Cap 15m 50/200 EMA to max 2 of 3 slots so >=1 slot stays open for Box Theory Sweep
 
@@ -3277,6 +3277,20 @@ def calculate_daily_box_levels(pair="B-ETH_USDT"):
     next_sl_30d = float(swing.get("NEXT_SL_30D", sl * 0.985) or (sl * 0.985))
     avg_daily_rise, avg_daily_drop = swing["avg_daily_rise"], swing["avg_daily_drop"]
 
+    # Causal 1D ATR(14) & EMA50 overextension (`(daily_close - EMA50) / ATR14_1D`) for Rule A exhaustion guard
+    _atr_1d_val = 0.0
+    _ext_1d_atr = 0.0
+    try:
+        _h1d = df_completed["high"].astype(float)
+        _l1d = df_completed["low"].astype(float)
+        _pc1d = df_completed["close"].astype(float).shift(1).fillna(df_completed["close"].astype(float))
+        _tr1d = pd.concat([(_h1d - _l1d), (_h1d - _pc1d).abs(), (_l1d - _pc1d).abs()], axis=1).max(axis=1)
+        _atr_1d_val = float(_tr1d.ewm(alpha=1.0 / 14.0, adjust=False).mean().iloc[-1])
+        if _atr_1d_val > 0:
+            _ext_1d_atr = (daily_close - ema50_val) / _atr_1d_val
+    except Exception:
+        pass
+
     return {
         "RH": round_asset_price(rh),
         "RL": round_asset_price(rl),
@@ -3287,6 +3301,8 @@ def calculate_daily_box_levels(pair="B-ETH_USDT"):
         "MID": round_asset_price(mid, rh),
         "EMA50": round_asset_price(ema50_val, rh),
         "EMA200": round_asset_price(ema200_val, rh),
+        "ATR14_1D": round_asset_price(_atr_1d_val, rh) if _atr_1d_val > 0 else 0.0,
+        "EXT_1D_ATR": round(_ext_1d_atr, 2),
         "daily_close": round_asset_price(daily_close, rh),
         "trend_bias": trend_bias,
         "prev_day_date": datetime.fromtimestamp(prev_day['timestamp'] / 1000, tz=IST).strftime("%Y-%m-%d"),
@@ -5038,6 +5054,8 @@ _DURABLE_AUTOTRADE_KEYS = (
     "v39_box_auto_rules_migrated",
     "v40_box_hardening_migrated",
     "v41_mtf_auto_v40_manual_migrated",
+    "v42_v1a_rule_ab_migrated",
+    "mtf_sl_streak_state",
     "max_concurrent_trades",
     "daily_profit_target_pct",
     "daily_loss_limit_pct",
@@ -5462,6 +5480,109 @@ def migrate_v41_mtf_auto_v40_manual_if_needed() -> tuple[bool, dict]:
         "v41_mtf_auto_v40_manual_migrated": True,
     }
     return True, save_autotrade_config(updates, sync_sheet=True)
+
+
+def migrate_v42_v1a_rule_ab_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent migration activating v42 V1a + Rule A/B on `staging` & `main`:
+      - AutoTrade (`mtf_ema50_1d_4h_1h`): V1a (4H Supertrend(10,3.0) 50% scale-out + 1D 50 EMA runner +
+        1D ADX>=20) on `top4_highbeta` (ETH, SOL, DOGE, XRP), 3-Slot, max 2 same-dir, 1.5% risk/trade,
+        Rule A (`mtf_ext_atr_cap=2.5`) + Rule B (`mtf_sl_cooldown_days=5.0`).
+      - Manual-Only (`box_theory` v40): adds Rule A (`box_ext_atr_override=2.5`) + Wyckoff vol (`box_broken_vol_mult=1.25`).
+      - Preserves `enabled`, `paper_autotrade_enabled`, `manual_trade_enabled`, custom margin, leverage, and open locks.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v42_v1a_rule_ab_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning.update({
+        "mtf_autotrade_universe": "top4_highbeta",
+        "mtf_risk_pct": 1.5,
+        "mtf_adx_min": 20.0,
+        "mtf_sl_atr_buf": 0.50,
+        "mtf_scale_out_mode": "supertrend_4h",
+        "mtf_ext_atr_cap": 2.5,
+        "mtf_sl_cooldown_days": 5.0,
+        "mtf_max_same_dir_slots": 2.0,
+        "box_disable_daily_ema50_touch": True,
+        "box_v23_manual_mode": False,
+        "box_breakout_buf_pct": float(cur_tuning.get("box_breakout_buf_pct", DEFAULT_BOX_BREAKOUT_BUF_PCT) if cur_tuning.get("box_breakout_buf_pct") is not None else DEFAULT_BOX_BREAKOUT_BUF_PCT),
+        "box_broken_respect_daily_bias": True,
+        "box_broken_trail_be_enabled": True,
+        "box_risk_pct": float(cur_tuning.get("box_risk_pct", DEFAULT_BOX_RISK_PCT) if cur_tuning.get("box_risk_pct") is not None else DEFAULT_BOX_RISK_PCT),
+        "box_ext_atr_override": 2.5,
+        "box_broken_vol_mult": 1.25,
+    })
+    updates = {
+        "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+        "max_concurrent_trades": 3,
+        "strategy_tuning": cur_tuning,
+        "v42_v1a_rule_ab_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
+def check_mtf_sl_cooldown(
+    pair: str,
+    direction: str,
+    cfg: dict | None = None,
+    now_ts: float | None = None,
+) -> tuple[bool, str]:
+    """Rule B (Clenow/Carver): returns `(is_paused, reason)` if pair+direction hit 2 consecutive full SLs within cooldown."""
+    import strategies as _st_cd
+    cd_days = float(_st_cd.get_strategy_tuning().get("mtf_sl_cooldown_days", 5.0) or 0.0)
+    if cd_days <= 0:
+        return False, ""
+    c = cfg if isinstance(cfg, dict) else get_autotrade_config()
+    state = dict(c.get("mtf_sl_streak_state") or {})
+    pause_map = dict(state.get("pause_until") or {})
+    key = f"{str(pair).upper()}|{str(direction).upper()}"
+    until = float(pause_map.get(key, 0.0) or 0.0)
+    now_v = float(time.time() if now_ts is None else now_ts)
+    if until > now_v:
+        rem_h = (until - now_v) / 3600.0
+        return True, (
+            f"Rule B Cooldown ({pair} {str(direction).upper()}): 2 consecutive full SLs hit — "
+            f"paused for {rem_h:.1f}h more ({cd_days:g}d cooldown)."
+        )
+    return False, ""
+
+
+def record_mtf_trade_outcome(
+    pair: str,
+    direction: str,
+    is_full_sl: bool,
+    is_win: bool = False,
+    cooldown_days: float | None = None,
+    now_ts: float | None = None,
+) -> dict:
+    """Persists Rule B 2-SL same-direction streak & pause_until timestamp durably across restarts."""
+    import strategies as _st_cd
+    cd_days = float(
+        _st_cd.get_strategy_tuning().get("mtf_sl_cooldown_days", 5.0)
+        if cooldown_days is None
+        else cooldown_days
+    )
+    cfg = get_autotrade_config()
+    state = dict(cfg.get("mtf_sl_streak_state") or {})
+    streaks = dict(state.get("streaks") or {})
+    pauses = dict(state.get("pause_until") or {})
+    key = f"{str(pair).upper()}|{str(direction).upper()}"
+    now_v = float(time.time() if now_ts is None else now_ts)
+    if is_full_sl and cd_days > 0:
+        cnt = int(streaks.get(key, 0) or 0) + 1
+        if cnt >= 2:
+            pauses[key] = now_v + cd_days * 86400.0
+            streaks[key] = 0
+        else:
+            streaks[key] = cnt
+    elif is_win:
+        streaks[key] = 0
+    new_state = {"streaks": streaks, "pause_until": pauses}
+    save_autotrade_config({"mtf_sl_streak_state": new_state}, sync_sheet=True)
+    return new_state
 
 
 def migrate_main_box_fixed_rr_if_needed() -> tuple[bool, dict]:
@@ -7418,6 +7539,9 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                             pair=l_pair,
                                             sync_sheet=True,
                                         )
+                                    if is_mtf_split_lock:
+                                        _is_w_mtf = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
+                                        record_mtf_trade_outcome(l_pair, l_dir, is_full_sl=(hit_sl and not tp1_already_hit), is_win=_is_w_mtf)
                                     clear_autotrade_active_lock(l_pair, sync_sheet=True)
                                     closed_notes.append(f"{l_pair} completed ({'TP2' if hit_tp2 else 'SL'})")
                                     continue
@@ -7431,6 +7555,9 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 else:
                                     _exit_r = "TP2 Target Hit" if hit_tp2 else ("Profit-Locked SL Hit" if tp1_already_hit else ("80% TP1 Breakeven SL Hit" if lock.get("tp1_80pct_be_ratcheted") else "Stop Loss Hit"))
                                 _log_paper_close(l_sl if (is_mtf_split_lock and hit_sl and l_sl > 0) else px, _exit_r)
+                                if is_mtf_split_lock:
+                                    _is_w_mtf_p = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
+                                    record_mtf_trade_outcome(l_pair, l_dir, is_full_sl=(hit_sl and not tp1_already_hit), is_win=_is_w_mtf_p)
                                 if _day_lock_after_trade and not is_mtf_split_lock:
                                     _trade_won = hit_tp2 or ((l_sl >= l_entry) if is_long else (0 < l_sl <= l_entry))
                                     set_daily_session_lock(
@@ -8511,9 +8638,31 @@ def execute_autotrade_two_entry_signal(
             _mtf_allowed = _strat_mod.mtf_allowed_autotrade_pairs()
             if pair not in _mtf_allowed:
                 return False, (
-                    f"MTF AutoTrade Universe Guard ({_strat_mod.get_strategy_tuning().get('mtf_autotrade_universe', 'eth_solo')}): "
+                    f"MTF AutoTrade Universe Guard ({_strat_mod.get_strategy_tuning().get('mtf_autotrade_universe', 'top4_highbeta')}): "
                     f"MTF AutoTrade is scoped to {', '.join(_mtf_allowed)}; skipping {pair}."
                 ), {"strategy_id": sig_strat_id, "pair": pair, "allowed_pairs": list(_mtf_allowed)}
+            _cd_hit, _cd_msg = check_mtf_sl_cooldown(pair, norm_dir, cfg=cfg)
+            if _cd_hit:
+                return False, _cd_msg, {"mtf_sl_cooldown": True, "pair": pair, "direction": norm_dir}
+            _max_sd = int(round(float(_strat_mod.get_strategy_tuning().get("mtf_max_same_dir_slots", 2.0) or 0)))
+            if _max_sd > 0:
+                _same_dir_pairs = set()
+                for _lk_p, _lk_v in _get_active_locks_map(cfg).items():
+                    if bool(_lk_v.get("is_live_exchange")) == (not staging_paper_only) and not bool(_lk_v.get("is_manual", False)):
+                        if str(_lk_v.get("direction", "")).upper() in (("LONG", "BUY") if norm_dir == "LONG" else ("SHORT", "SELL")):
+                            _same_dir_pairs.add(str(_lk_p))
+                if not staging_paper_only and live_ex_pos:
+                    for _lp_sd in live_ex_pos:
+                        _lp_p = str(_lp_sd.get("pair") or "")
+                        _lp_lk = _get_active_locks_map(cfg).get(_lp_p) or {}
+                        if _lp_p and not bool(_lp_lk.get("is_manual", False)):
+                            if str(_lp_sd.get("direction", "")).upper() in (("LONG", "BUY") if norm_dir == "LONG" else ("SHORT", "SELL")):
+                                _same_dir_pairs.add(_lp_p)
+                if len(_same_dir_pairs) >= _max_sd:
+                    return False, (
+                        f"MTF Same-Direction Slot Cap ({len(_same_dir_pairs)}/{_max_sd} {norm_dir} active): "
+                        f"skipping correlated {norm_dir} on {pair}."
+                    ), {"mtf_max_same_dir_slots": _max_sd, "same_dir_pairs": sorted(_same_dir_pairs)}
         if auto_mode == "box_fixed_rr" and sig_strat_id != "box_fixed_rr":
             return False, (
                 f"AutoTrade Mode Guard: Sidebar AutoTrade Strategy is Box Fixed 1:3 R:R Only; skipping {sig_strat_id} on {pair}."

@@ -243,6 +243,8 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "box_broken_respect_daily_bias": True,   # v40: block counter-trend BROKEN_BOX_RETEST against Daily 50/200 EMA bias
     "box_broken_trail_be_enabled": True,     # v40: +1R->BE (+0.25%), +1.5R->+0.5R, +2R->+1R step-trail on broken-box trades
     "box_risk_pct": 2.0,                     # v40: fee-inclusive risk sizing % of wallet for Box AutoTrade w/ dynamic 5x/3x/2x lev (0 = fixed margin)
+    "box_ext_atr_override": 2.5,             # v42 Rule A: |1D Close - 1D EMA50| / 1D ATR14 > X overrides extreme bias -> NEUTRAL (0 = off)
+    "box_broken_vol_mult": 1.25,             # v42 Wyckoff vol filter: 30m break bar vol >= X * SMA20(vol) (0 = off)
     "box_sweep_candle_sl": False,            # True: SL just beyond the sweep candles' extreme instead of beyond SH/SL
     "box_min_tp1_r": 0.0,                    # >0: skip Box setups whose TP1 distance < X x SL distance
     "box_v23_manual_mode": False,            # True: exact v23 Manual Box Sweep rules (Setup 0 + 15m wick confirm, Single-Slot)
@@ -250,13 +252,17 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
     "trade_window_utc": "",                  # "" = 24h; "0-7" = only enter when the 15m signal candle opens 00:00-06:59 UTC
-    "mtf_adx_min": 18.0,                     # MTF 1D/4H/1H: minimum 1D ADX(14) chop filter (0 = slope + whipsaw only)
+    "mtf_adx_min": 20.0,                     # v42 V1a default: minimum 1D ADX(14) chop filter (0 = slope + whipsaw only)
     "mtf_exit_mode": "split_4h_1d_be",       # MTF exit: "split_4h_1d_be" (50% 4H+BE / 50% 1D), "pure_1d", "split_4h_1d", "pure_4h"
-    "mtf_scale_out_profit_only": False,      # MTF v2 default: Exact Spec (Any 4H 2-close scale-out); toggle True for profit-only
-    "mtf_risk_pct": 2.0,                     # MTF v2 approved default: 2.0% wallet risk per trade (capped <=5.0%)
+    "mtf_scale_out_mode": "supertrend_4h",   # v42 V1a: "supertrend_4h" (4H ST(10,3.0) flip) or "ema50_4h" (2x 4H close across EMA50)
+    "mtf_scale_out_profit_only": False,      # MTF v2 default: Exact Spec (Any 4H scale-out); toggle True for profit-only
+    "mtf_risk_pct": 1.5,                     # v42 V1a Top-4 approved default: 1.5% wallet risk per trade (PF 1.72, +52.7%, 22.2% DD)
     "mtf_cost_mode": "realism",              # MTF backtest cost/funding model: "baseline", "realism", or "severe"
-    "mtf_sl_atr_buf": 0.50,                  # MTF v2 approved default: 0.50x 4H ATR14 swing SL buffer (Realism PF 3.62, 5.0% DD on ETH)
-    "mtf_autotrade_universe": "eth_solo",    # MTF v2 AutoTrade scope: "eth_solo" (B-ETH_USDT only), "top4_highbeta", "top5_majors", or "all_12"
+    "mtf_sl_atr_buf": 0.50,                  # MTF v2/v42 default: 0.50x 4H ATR14 swing SL buffer
+    "mtf_ext_atr_cap": 2.5,                  # v42 Rule A: veto NEW entries when |1D Close - 1D EMA50| / 1D ATR14 > X (0 = off)
+    "mtf_sl_cooldown_days": 5.0,             # v42 Rule B: pause coin+direction N days after 2 consecutive full SLs (0 = off)
+    "mtf_max_same_dir_slots": 2.0,           # v42 Top-4 portfolio guard: max concurrent same-direction MTF positions (0 = off)
+    "mtf_autotrade_universe": "top4_highbeta",  # v42 V1a default: Top-4 High-Beta (ETH, SOL, DOGE, XRP) 3-Slot @ 1.5% risk
 }
 MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
     "eth_solo": "ETH Solo (B-ETH_USDT only — Recommended)",
@@ -267,21 +273,29 @@ MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
 UI_AUTOTRADE_MODE = "mtf_ema50_1d_4h_1h"
 UI_MANUAL_STRATEGY_ID = "box_theory"
 UI_MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
-    "eth_solo": "ETH Solo (B-ETH_USDT — Recommended)",
-    "top4_highbeta": "Top-4 High-Beta (ETH, SOL, DOGE, XRP)",
+    "top4_highbeta": "Top-4 High-Beta (ETH, SOL, DOGE, XRP — v42 V1a Default)",
+    "eth_solo": "ETH Solo (B-ETH_USDT — Conservative)",
 }
 UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_risk_pct",
     "mtf_sl_atr_buf",
     "mtf_adx_min",
+    "mtf_ext_atr_cap",
+    "mtf_sl_cooldown_days",
+    "mtf_max_same_dir_slots",
+    "mtf_scale_out_mode",
     "mtf_exit_mode",
     "mtf_scale_out_profit_only",
     "mtf_cost_mode",
 )
 UI_BACKTEST_MODE_CHOICES: list[tuple[str, str]] = [
-    ("mtf_ema50_1d_4h_1h", "v37 MTF 50 EMA Trend (1D/4H/1H — AutoTrade)"),
-    ("box_theory", "v40 Hardened Box Sweep (BE/R-Trail + 2% Risk + 0.3% Buf + Bias — Manual Only)"),
+    ("mtf_ema50_1d_4h_1h", "v42 MTF V1a (4H ST(10,3) + 1D EMA50 + Rule A/B — AutoTrade)"),
+    ("box_theory", "v40 Hardened Box Sweep (+Rule A & Wyckoff Vol — Manual Only)"),
 ]
+MTF_SCALE_OUT_MODE_CHOICES: dict = {
+    "supertrend_4h": "4H Supertrend(10, 3.0) Flip (v42 V1a)",
+    "ema50_4h": "2x 4H Close Across 4H 50 EMA (v37 Classic)",
+}
 MTF_EXIT_MODE_CHOICES: dict = {
     "split_4h_1d_be": "Split 4H+1D + BE Lock (50% on 2x4H Cross + 50% on 1D Cross)",
     "pure_1d": "Pure 1D 50 EMA Trail (100% Runner to 1D Cross)",
@@ -312,19 +326,25 @@ STRATEGY_TUNING_LABELS: dict = {
     "box_broken_respect_daily_bias": "Box: enforce Daily 50/200 EMA bias on broken-box retests",
     "box_broken_trail_be_enabled": "Box: +1R BE / +1.5R / +2R step-trail on broken-box trades",
     "box_risk_pct": "Box: risk per trade (% of wallet, 0 = fixed margin)",
+    "box_ext_atr_override": "Box: Rule A 1D ATR overextension -> NEUTRAL (0 = off)",
+    "box_broken_vol_mult": "Box: Wyckoff volume multiplier on 2x30m break (0 = off)",
     "box_sweep_candle_sl": "Box: SL beyond sweep candle (not SH/SL)",
     "box_min_tp1_r": "Box: min TP1 reward:risk (0 = off)",
     "btc_1h_trend_gate": "BTC 1H EMA50/200 trend gate",
     "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
     "ema9_vwap_anchor": "21 EMA + VWAP anchor",
     "trade_window_utc": "AutoTrade entry window (UTC)",
-    "mtf_adx_min": "MTF 1D/4H/1H: min 1D ADX(14) chop filter (0 = off)",
-    "mtf_exit_mode": "MTF 1D/4H/1H: Trailing Exit Mode",
-    "mtf_scale_out_profit_only": "MTF 1D/4H/1H: 4H 50% scale-out in profit only",
-    "mtf_risk_pct": "MTF 1D/4H/1H: risk per trade (% of wallet, <=5%)",
-    "mtf_cost_mode": "MTF 1D/4H/1H: Backtest Cost & Funding Model",
-    "mtf_sl_atr_buf": "MTF 1D/4H/1H: 4H swing SL buffer (x 4H ATR14)",
-    "mtf_autotrade_universe": "MTF 1D/4H/1H: AutoTrade Coin Scope",
+    "mtf_adx_min": "MTF: min 1D ADX(14) chop filter (0 = off)",
+    "mtf_exit_mode": "MTF: Trailing Exit Mode",
+    "mtf_scale_out_mode": "MTF: 4H 50% Scale-Out Trigger",
+    "mtf_scale_out_profit_only": "MTF: 4H 50% scale-out in profit only",
+    "mtf_risk_pct": "MTF: risk per trade (% of wallet, <=5%)",
+    "mtf_cost_mode": "MTF: Backtest Cost & Funding Model",
+    "mtf_sl_atr_buf": "MTF: 4H swing SL buffer (x 4H ATR14)",
+    "mtf_ext_atr_cap": "MTF: Rule A max 1D |Close-EMA50|/ATR14 (0 = off)",
+    "mtf_sl_cooldown_days": "MTF: Rule B 2-SL same-dir cooldown days (0 = off)",
+    "mtf_max_same_dir_slots": "MTF: max same-direction slots (0 = off)",
+    "mtf_autotrade_universe": "MTF: AutoTrade Coin Scope",
 }
 _TUNING_OVERRIDE: contextvars.ContextVar = contextvars.ContextVar("strategy_tuning_override", default=None)
 
@@ -350,18 +370,29 @@ def _clean_tuning(raw: dict | None) -> dict:
                     val = min(5.0, max(0.0, val))
                 elif k == "box_risk_pct":
                     val = min(5.0, max(0.0, val))
+                elif k in ("box_ext_atr_override", "mtf_ext_atr_cap"):
+                    val = min(10.0, max(0.0, val))
+                elif k == "box_broken_vol_mult":
+                    val = min(5.0, max(0.0, val))
+                elif k == "mtf_sl_cooldown_days":
+                    val = min(30.0, max(0.0, val))
+                elif k == "mtf_max_same_dir_slots":
+                    val = float(min(10, max(0, int(round(val)))))
                 out[k] = val
             elif k == "trade_window_utc":
                 out[k] = str(v or "").strip() if str(v or "").strip() in TRADE_WINDOW_CHOICES else ""
             elif k == "mtf_exit_mode":
                 sv = str(v or "").strip()
                 out[k] = sv if sv in MTF_EXIT_MODE_CHOICES else "split_4h_1d_be"
+            elif k == "mtf_scale_out_mode":
+                sv = str(v or "").strip().lower()
+                out[k] = sv if sv in MTF_SCALE_OUT_MODE_CHOICES else "supertrend_4h"
             elif k == "mtf_cost_mode":
                 sv = str(v or "").strip().lower()
                 out[k] = sv if sv in MTF_COST_MODE_CHOICES else "realism"
             elif k == "mtf_autotrade_universe":
                 sv = str(v or "").strip().lower()
-                out[k] = sv if sv in MTF_AUTOTRADE_UNIVERSE_CHOICES else "eth_solo"
+                out[k] = sv if sv in MTF_AUTOTRADE_UNIVERSE_CHOICES else "top4_highbeta"
             else:
                 out[k] = "D" if str(v).strip().upper().startswith("D") else "W"
         except (TypeError, ValueError):
@@ -779,31 +810,46 @@ def _check_30m_box_breakout(
     sl: float,
     lookback: int = 8,
     buffer_pct: float = 0.0,
+    vol_mult: float = 0.0,
 ) -> tuple[bool, bool, int, int]:
     """
-    Rule 2 (v39/v40 Box Sweep Broken-Box Rule):
+    Rule 2 (v39/v40/v42 Box Sweep Broken-Box Rule):
     Two consecutive closed 30m candles closing beyond SH*(1+buffer_pct%) (upper broken)
     or SL*(1-buffer_pct%) (lower broken) qualifies a box as broken.
+    When `vol_mult > 0` and `"volume"` is present (with >= 5 bars), the confirming breakout bar's
+    volume must also be >= `vol_mult * mean(last 20 30m volumes)` (Wyckoff volume filter).
     Returns `(sh_broken_30m, sl_broken_30m, consec_above_sh, consec_below_sl)`.
     """
-    window = list(recs_30m or [])[-max(2, int(lookback)):]
+    all_recs = list(recs_30m or [])
+    window = all_recs[-max(2, int(lookback)):]
     buf = max(0.0, float(buffer_pct or 0.0)) / 100.0
     up_thresh = sh * (1.0 + buf) if sh > 0 else 0.0
     dn_thresh = sl * (1.0 - buf) if sl > 0 else 0.0
 
-    def _max_consec(seq, pred):
+    def _max_consec_with_vol(seq, pred):
         best = run = 0
+        best_vol = 0.0
         for x in seq:
             if pred(x):
                 run += 1
-                if run > best:
+                if run >= best:
                     best = run
+                    best_vol = float(x.get("volume", 0.0) or 0.0)
             else:
                 run = 0
-        return best
+        return best, best_vol
 
-    c_up = _max_consec(window, lambda x: up_thresh > 0 and float(x["close"]) > up_thresh)
-    c_dn = _max_consec(window, lambda x: dn_thresh > 0 and float(x["close"]) < dn_thresh)
+    c_up, up_vol = _max_consec_with_vol(window, lambda x: up_thresh > 0 and float(x["close"]) > up_thresh)
+    c_dn, dn_vol = _max_consec_with_vol(window, lambda x: dn_thresh > 0 and float(x["close"]) < dn_thresh)
+    vm = max(0.0, float(vol_mult or 0.0))
+    has_vol_data = vm > 0 and len(all_recs) >= 5 and any("volume" in x for x in all_recs[-20:])
+    if has_vol_data:
+        _vols = [float(x.get("volume", 0.0) or 0.0) for x in all_recs[-20:]]
+        _v_avg = float(np.mean(_vols)) if _vols else 0.0
+        if _v_avg > 0:
+            up_ok = (up_thresh > 0 and c_up >= 2 and up_vol >= vm * _v_avg)
+            dn_ok = (dn_thresh > 0 and c_dn >= 2 and dn_vol >= vm * _v_avg)
+            return bool(up_ok), bool(dn_ok), int(c_up), int(c_dn)
     return bool(up_thresh > 0 and c_up >= 2), bool(dn_thresh > 0 and c_dn >= 2), int(c_up), int(c_dn)
 
 
@@ -884,14 +930,16 @@ def _check_box_breakout_state(
     consec_30m_up, consec_30m_dn = 0, 0
     _eff_buf_pct = 0.0
     if use_strict_30m:
+        _t_brk = get_strategy_tuning()
         _eff_buf_pct = float(
-            get_strategy_tuning().get("box_breakout_buf_pct", 0.30)
+            _t_brk.get("box_breakout_buf_pct", 0.30)
             if breakout_buf_pct is None
             else breakout_buf_pct
         )
         _eff_buf_pct = max(0.0, _eff_buf_pct)
+        _eff_vol_m = max(0.0, float(_t_brk.get("box_broken_vol_mult", 1.25) or 0.0))
         sh_broken, sl_broken, consec_30m_up, consec_30m_dn = _check_30m_box_breakout(
-            recs_30m, sh, sl, lookback=8, buffer_pct=_eff_buf_pct
+            recs_30m, sh, sl, lookback=8, buffer_pct=_eff_buf_pct, vol_mult=_eff_vol_m
         )
         upper_box_broken = sh_broken
         lower_box_broken = sl_broken
@@ -1172,7 +1220,23 @@ class BoxTheorySweep(Strategy):
         daily_ema50 = float(levels.get("EMA50", rh))
         daily_ema200 = float(levels.get("EMA200", rh))
         daily_close = float(levels.get("daily_close", mid))
-        trend_bias = levels.get("trend_bias") or classify_daily_ema_bias(daily_close, daily_ema50, daily_ema200)
+        raw_trend_bias = levels.get("trend_bias") or classify_daily_ema_bias(daily_close, daily_ema50, daily_ema200)
+        trend_bias = raw_trend_bias
+        tuning = get_strategy_tuning()
+        _ext_1d_atr = float(levels.get("EXT_1D_ATR", 0.0) or 0.0)
+        if _ext_1d_atr == 0.0:
+            _atr_1d_lv = float(levels.get("ATR14_1D") or levels.get("ATR") or 0.0)
+            if _atr_1d_lv > 0:
+                _ext_1d_atr = (daily_close - daily_ema50) / _atr_1d_lv
+        _box_ext_cap = float(tuning.get("box_ext_atr_override", 2.5) or 0.0)
+        _rule_a_box_override = False
+        if _box_ext_cap > 0 and _ext_1d_atr != 0.0:
+            if raw_trend_bias == "BEARISH" and _ext_1d_atr < -_box_ext_cap:
+                trend_bias = "NEUTRAL"
+                _rule_a_box_override = True
+            elif raw_trend_bias == "BULLISH" and _ext_1d_atr > _box_ext_cap:
+                trend_bias = "NEUTRAL"
+                _rule_a_box_override = True
 
         session = eng.get_current_session_info(datetime.now(IST))
 
@@ -1190,7 +1254,6 @@ class BoxTheorySweep(Strategy):
         prev_c15_close = float(prev_c15["close"])
         ema50_15m = float(c15.get("EMA50", mid))
         atr15 = float(c15.get("ATR14", 0.0) or 0.0)
-        tuning = get_strategy_tuning()
 
         candle_time = datetime.fromtimestamp(c15["timestamp"] / 1000, tz=IST).strftime("%H:%M IST")
         near_tp1, near_tp1_lbl = _nearest_box_tp1(
@@ -1218,7 +1281,12 @@ class BoxTheorySweep(Strategy):
                 else f"Daily Range (Between 50 EMA ${daily_ema50:,.2f} & 200 EMA ${daily_ema200:,.2f})"
             )
         )
-        out["daily_trend_summary"] = bias_label
+        out["daily_trend_summary"] = bias_label + (
+            f" [Rule A Override -> NEUTRAL: ext {_ext_1d_atr:+.2f}x 1D ATR]" if _rule_a_box_override else ""
+        )
+        out["raw_trend_bias"] = raw_trend_bias
+        out["ext_1d_atr"] = round(_ext_1d_atr, 2)
+        out["rule_a_bias_override"] = _rule_a_box_override
 
         df_30m = _closed_30m(pair, 24, fallback_df_15m=df_15m)
         recs_30m = df_30m.to_dict("records") if (df_30m is not None and not df_30m.empty) else []
@@ -4762,6 +4830,42 @@ def mtf_calc_adx(df: pd.DataFrame, period: int = 14) -> np.ndarray:
     return pd.Series(dx).ewm(alpha=a, adjust=False).mean().to_numpy(float)
 
 
+def mtf_calc_supertrend(
+    df: pd.DataFrame,
+    period: int = 10,
+    multiplier: float = 3.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Strictly causal Supertrend(period, multiplier) using Wilder ATR. Returns `(direction [+1/-1], line)`."""
+    if df is None or df.empty:
+        return np.array([], dtype=np.int8), np.array([], dtype=np.float64)
+    h = df["high"].to_numpy(float)
+    l = df["low"].to_numpy(float)
+    c = df["close"].to_numpy(float)
+    n = len(c)
+    atr = mtf_calc_atr(df, period)
+    hl2 = 0.5 * (h + l)
+    basic_up = hl2 + multiplier * atr
+    basic_dn = hl2 - multiplier * atr
+    final_up = np.copy(basic_up)
+    final_dn = np.copy(basic_dn)
+    direction = np.ones(n, dtype=np.int8)
+    st_line = np.copy(final_dn)
+    for i in range(1, n):
+        final_up[i] = basic_up[i] if (basic_up[i] < final_up[i - 1] or c[i - 1] > final_up[i - 1]) else final_up[i - 1]
+        final_dn[i] = basic_dn[i] if (basic_dn[i] > final_dn[i - 1] or c[i - 1] < final_dn[i - 1]) else final_dn[i - 1]
+        if direction[i - 1] == 1:
+            if c[i] < final_dn[i]:
+                direction[i], st_line[i] = -1, final_up[i]
+            else:
+                direction[i], st_line[i] = 1, final_dn[i]
+        else:
+            if c[i] > final_up[i]:
+                direction[i], st_line[i] = 1, final_dn[i]
+            else:
+                direction[i], st_line[i] = -1, final_up[i]
+    return direction, st_line
+
+
 def mtf_daily_bias_series(
     df1d: pd.DataFrame,
     adx_min: float = 18.0,
@@ -4857,24 +4961,31 @@ def live_mtf_ema50_exit_check(
                     res["reason"] = f"1D Close (${c1d:,.4f}) crossed 1D 50 EMA (${e1d:,.4f})"
                     return res
 
-        # 2. Check 4H 2-Consecutive-Close 50% Scale-Out
+        # 2. Check 4H 50% Scale-Out: v42 V1a uses 4H Supertrend(10,3.0) flip (or classic 2x 4H close across EMA50)
         if (not already_scaled_out) and exit_mode in ("split_4h_1d", "split_4h_1d_be", "pure_4h"):
+            scale_mode = str(tuning.get("mtf_scale_out_mode") or "supertrend_4h").strip().lower()
             df4h = _closed_tf_candles(pair, "4h", 120)
             if df4h is not None and len(df4h) >= 55:
                 c_prev = df4h.iloc[-2]
                 c_last = df4h.iloc[-1]
                 if int(c_prev["timestamp"]) >= opened_ms - 14400_000:
-                    two_against = (
-                        (float(c_last["close"]) < float(c_last["EMA50"]) and float(c_prev["close"]) < float(c_prev["EMA50"]))
-                        if is_long
-                        else (float(c_last["close"]) > float(c_last["EMA50"]) and float(c_prev["close"]) > float(c_prev["EMA50"]))
-                    )
+                    if scale_mode == "supertrend_4h":
+                        st_dir_4, st_line_4 = mtf_calc_supertrend(df4h, 10, 3.0)
+                        scale_trig = (int(st_dir_4[-1]) == -1) if is_long else (int(st_dir_4[-1]) == 1)
+                        scale_reason = f"4H Supertrend(10,3.0) flipped against trade (${float(st_line_4[-1]):,.4f})"
+                    else:
+                        scale_trig = (
+                            (float(c_last["close"]) < float(c_last["EMA50"]) and float(c_prev["close"]) < float(c_prev["EMA50"]))
+                            if is_long
+                            else (float(c_last["close"]) > float(c_last["EMA50"]) and float(c_prev["close"]) > float(c_prev["EMA50"]))
+                        )
+                        scale_reason = f"2 consecutive 4H closes crossed 4H 50 EMA (${float(c_last['EMA50']):,.4f})"
                     cur_px = float(c_last["close"])
                     in_prof = (side * (cur_px - float(entry_px or 0.0)) > 0) if entry_px > 0 else False
-                    if two_against and (not profit_only or in_prof):
+                    if scale_trig and (not profit_only or in_prof):
                         if exit_mode == "pure_4h":
                             res["full_exit_1d"] = True
-                            res["reason"] = f"Pure 4H Exit: 2 consecutive 4H closes crossed 4H 50 EMA (${float(c_last['EMA50']):,.4f})"
+                            res["reason"] = f"Pure 4H Exit: {scale_reason}"
                             return res
                         res["scale_out_50"] = True
                         if exit_mode == "split_4h_1d_be" and entry_px > 0 and in_prof:
@@ -4883,7 +4994,7 @@ def live_mtf_ema50_exit_check(
                             rt_cost = (0.0005 + 0.0005) * 1.18 + 0.0010
                             be_off = mtf_runner_be_offset_frac(rt_cost_frac=rt_cost, accrued_funding_frac=accrued_fund)
                             res["be_sl"] = eng.round_asset_price(entry_px * (1.0 + side * be_off), entry_px)
-                        res["reason"] = f"2 consecutive 4H closes crossed 4H 50 EMA (${float(c_last['EMA50']):,.4f})"
+                        res["reason"] = scale_reason
     except Exception:
         pass
     return res
@@ -4920,6 +5031,12 @@ class MtfEma50TrendStrategy(Strategy):
         bias_str = "BULLISH" if b_side == 1 else ("BEARISH" if b_side == -1 else "CASH (CHOP)")
 
         ema50_1d_v = float(e50_1d[-1])
+        atr_1d_arr = mtf_calc_atr(df1d, 14)
+        atr_1d_v = float(atr_1d_arr[-1]) if len(atr_1d_arr) else 0.0
+        ext_1d_atr_v = ((float(df1d["close"].iloc[-1]) - ema50_1d_v) / atr_1d_v) if atr_1d_v > 0 else 0.0
+        st4_dir_arr, st4_line_arr = mtf_calc_supertrend(df4h, 10, 3.0)
+        st4_dir_v = int(st4_dir_arr[-1]) if len(st4_dir_arr) else 0
+        st4_line_v = float(st4_line_arr[-1]) if len(st4_line_arr) else 0.0
         ema200_1d_v = float(df1d["close"].astype(float).ewm(span=200, adjust=False).mean().iloc[-1])
         ema50_4h_v = float(df4h["EMA50"].iloc[-1])
         atr_4h_v = float(df4h["ATR14"].iloc[-1])
@@ -4934,6 +5051,10 @@ class MtfEma50TrendStrategy(Strategy):
         ref = last_1h_c or ema50_1d_v
         return {
             "EMA50_1D": eng.round_asset_price(ema50_1d_v, ref),
+            "ATR14_1D": eng.round_asset_price(atr_1d_v, ref),
+            "EXT_1D_ATR": round(ext_1d_atr_v, 2),
+            "ST4H_DIR": st4_dir_v,
+            "ST4H_LINE": eng.round_asset_price(st4_line_v, ref) if st4_line_v > 0 else 0.0,
             "EMA50_4H": eng.round_asset_price(ema50_4h_v, ref),
             "EMA50_1H": eng.round_asset_price(ema50_1h_v, ref),
             "ATR14_4H": eng.round_asset_price(atr_4h_v, ref),
@@ -5005,6 +5126,18 @@ class MtfEma50TrendStrategy(Strategy):
         # Step 1: Daily Permission & Chop Filter
         if b_side == 0:
             out["setup"] = f"CASH / CHOP FILTER ACTIVE (1D 50 EMA ${e50_1d:,.2f} | ADX {lv['ADX14_1D']} | Slope {lv['SLOPE_1D_PCT']:+.2f}% | Whipsaws {lv['WHIPSAWS_1D']})"
+            out["trigger_reason"] = out["setup"]
+            return self._stamp(out)
+
+        # Step 1B (v42 Rule A — Minervini/Connors): Veto NEW late entries when stretched > X * 1D ATR14 past 1D 50 EMA
+        _mtf_tuning = get_strategy_tuning()
+        _ext_cap_1d = float(_mtf_tuning.get("mtf_ext_atr_cap", 2.5) or 0.0)
+        _ext_1d_v = float(lv.get("EXT_1D_ATR", 0.0) or 0.0)
+        if _ext_cap_1d > 0 and ((b_side == 1 and _ext_1d_v > _ext_cap_1d) or (b_side == -1 and _ext_1d_v < -_ext_cap_1d)):
+            out["setup"] = (
+                f"SKIP (Rule A Exhaustion Guard): 1D stretched {_ext_1d_v:+.2f}x ATR14 past 1D 50 EMA "
+                f"(cap +/-{_ext_cap_1d:.1f}x ATR14 — do not chase exhausted {'top' if b_side == 1 else 'bottom'})"
+            )
             out["trigger_reason"] = out["setup"]
             return self._stamp(out)
 

@@ -1814,12 +1814,12 @@ def test_16_three_tier_main_staging_experiment_parity():
 
 
 def test_17_paper_trading_journal_fixes():
-    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v41 Tag)...")
+    print("[17/17] Verifying Paper Trading Journal Fixes (Multi-Slot Monitor, No 8h Silent Eviction, Strict Row Match, v42 Tag)...")
     import tempfile
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 41, f"Expected v41, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 42, f"Expected v42, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -1908,7 +1908,7 @@ def test_17_paper_trading_journal_fixes():
                 margin_inr=5000.0, leverage=10, qty1=160.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="ema50_200",
             )
-            assert len(opened_payloads) == 2 and all("[v41]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
+            assert len(opened_payloads) == 2 and all("[v42]" in p.get("trigger_reason", "") for p in opened_payloads), opened_payloads
 
             # Age BOTH filled paper locks to 10 hours old (> 8h) -> MUST NOT be silently evicted!
             cfg_now = eng.get_autotrade_config()
@@ -1935,7 +1935,7 @@ def test_17_paper_trading_journal_fixes():
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
             assert len(closed_payloads) == 2, closed_payloads
-            assert all("[STAGING PAPER | v41]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
+            assert all("[STAGING PAPER | v42]" in cp.get("exit_reason", "") for cp in closed_payloads), closed_payloads
             # Verify paper_wallet_inr settled BOTH trades accurately!
             expected_net = round(sum(float(cp["net_pnl_inr"]) for cp in closed_payloads), 2)
             cfg_end = eng.get_autotrade_config()
@@ -3488,15 +3488,19 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     assert st_mod.autotrade_mode_strategy_ids("mtf_ema50_1d_4h_1h") == ["mtf_ema50_1d_4h_1h"]
     assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h") is True
     assert sm._autotrade_signal_eligible("box_theory", "SHORT", "mtf_ema50_1d_4h_1h") is False
-    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_adx_min"] == 18.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_adx_min"] == 20.0
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_exit_mode"] == "split_4h_1d_be"
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_profit_only"] is False
-    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"] == 2.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"] == 1.5
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_sl_atr_buf"] == 0.50
-    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_autotrade_universe"] == "eth_solo"
-    assert st_mod.mtf_allowed_autotrade_pairs() == ("B-ETH_USDT",)
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_ext_atr_cap"] == 2.5
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_sl_cooldown_days"] == 5.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_autotrade_universe"] == "top4_highbeta"
+    assert st_mod.mtf_allowed_autotrade_pairs() == ("B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT")
     assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-ETH_USDT") is True
-    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-SOL_USDT") is False
+    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-SOL_USDT") is True
+    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-APT_USDT") is False
     assert eng.MTF_TOP4_HIGHBETA == ["B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT"]
 
     # 1B. v2 Dynamic Leverage Step-Down (5x / 3x / 2x + >12% / >50% liq dist rejection) & Dynamic BE Offset
@@ -3559,7 +3563,8 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     df1_ext["EMA50"] = df1_ext["close"].ewm(span=50, adjust=False).mean()
     df1_ext["ATR14"] = st_mod.mtf_calc_atr(df1_ext, 14)
 
-    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df_dn if iv == "1d" else (df4_ext if iv == "4h" else df1_ext)):
+    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df_dn if iv == "1d" else (df4_ext if iv == "4h" else df1_ext)), \
+         st_mod.strategy_tuning_override({"mtf_ext_atr_cap": 0.0}):
         lv_ext = strat.compute_levels("B-ETH_USDT")
         sig_ext = strat.evaluate_signal("B-ETH_USDT", lv_ext, margin_inr=30000.0, leverage=5, usd_inr=85.0)
         assert sig_ext["signal"] == "NEUTRAL" and "WAIT FOR 4H PULLBACK" in sig_ext["setup"], sig_ext
@@ -3585,7 +3590,8 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     df1_pb["EMA50"] = df1_pb["close"].ewm(span=50, adjust=False).mean()
     df1_pb["ATR14"] = st_mod.mtf_calc_atr(df1_pb, 14)
 
-    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df_dn if iv == "1d" else (df4_pb if iv == "4h" else df1_pb)):
+    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df_dn if iv == "1d" else (df4_pb if iv == "4h" else df1_pb)), \
+         st_mod.strategy_tuning_override({"mtf_ext_atr_cap": 0.0}):
         lv_pb = strat.compute_levels("B-ETH_USDT")
         sig_pb = strat.evaluate_signal("B-ETH_USDT", lv_pb, margin_inr=30000.0, leverage=5, usd_inr=85.0)
         assert sig_pb["signal"] == "SHORT" and sig_pb["mtf_split_exit"] is True, sig_pb
@@ -3629,8 +3635,9 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
                 assert ok_w and int(meta_w["lock"]["leverage_used"]) == 3, (ok_w, msg_w, meta_w)
             eng.clear_autotrade_active_lock("B-ETH_USDT")
 
-            # Non-ETH pair MUST be blocked by ETH Solo AutoTrade Universe Guard even when portfolio slot is free!
-            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.99, "ask": 100.01}):
+            # Non-ETH pair MUST be blocked by ETH Solo AutoTrade Universe Guard when configured to eth_solo!
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.99, "ask": 100.01}), \
+                 st_mod.strategy_tuning_override({"mtf_autotrade_universe": "eth_solo", "mtf_risk_pct": 2.0}):
                 ok_non_eth, msg_non_eth, _ = eng.execute_autotrade_two_entry_signal(
                     pair="B-SOL_USDT",
                     sig={"signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h", "mtf_split_exit": True, "entry": 100.0, "stop_loss": 104.0, "tp1": 92.0, "tp2": 65.0, "levels": {"MTF_BIAS": "BEARISH"}},
@@ -3638,14 +3645,15 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
                 )
                 assert ok_non_eth is False and "MTF AutoTrade Universe Guard" in msg_non_eth, (ok_non_eth, msg_non_eth)
 
-            # Normal SL (4.0%) -> 5x dynamic leverage + persistent JSON state check
+            # Normal SL (4.0%) -> 5x dynamic leverage + persistent JSON state check (explicit 2% risk override for legacy v2 assertion)
             sig_mtf = {
                 "signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h",
                 "mtf_split_exit": True,
                 "entry": 1600.0, "stop_loss": 1664.0, "tp1": 1472.0, "tp2": 1040.0,
                 "levels": {"MTF_BIAS": "BEARISH"},
             }
-            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1600.0, "bid": 1599.9, "ask": 1600.1}):
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1600.0, "bid": 1599.9, "ask": 1600.1}), \
+                 st_mod.strategy_tuning_override({"mtf_autotrade_universe": "eth_solo", "mtf_risk_pct": 2.0}):
                 ok_e, msg_e, meta_e = eng.execute_autotrade_two_entry_signal(
                     pair="B-ETH_USDT", sig=sig_mtf, single_trade_margin_inr=30000.0, leverage=5,
                 )
@@ -3822,7 +3830,7 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     assert "manual_trade_enabled" in eng._DURABLE_AUTOTRADE_KEYS
     assert "v37_clean_ui_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert sm.MANUAL_SIGNAL_STRATEGIES == ("box_theory",), sm.MANUAL_SIGNAL_STRATEGIES
-    assert list(st_mod.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES.keys()) == ["eth_solo", "top4_highbeta"]
+    assert list(st_mod.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES.keys()) == ["top4_highbeta", "eth_solo"]
     assert [k for k, _ in st_mod.UI_BACKTEST_MODE_CHOICES] == ["mtf_ema50_1d_4h_1h", "box_theory"]
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -4405,7 +4413,7 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 41
+    assert eng._REQUIRED_DAEMON_VERSION == 42
     assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
     assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
@@ -4561,6 +4569,163 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     print("  -> PASS: v40 Box Hardening (+1R BE/+1.5R/+2R Trail, 2% Risk Sizing + Dyn Lev, 0.30% Buf & Daily Bias) verified!")
 
 
+def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
+    print("[36/36] Verifying v42 V1a (4H Supertrend(10,3) + ADX>=20 + Top-4 @ 1.5% + Rule A/B + Box Rule A & Wyckoff Vol)...")
+    import tempfile
+    import numpy as np
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as st_mod
+    import sheets_logger as sl
+
+    assert eng._REQUIRED_DAEMON_VERSION == 42
+    assert "v42_v1a_rule_ab_migrated" in eng._DURABLE_AUTOTRADE_KEYS
+    assert "mtf_sl_streak_state" in eng._DURABLE_AUTOTRADE_KEYS
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_ext_atr_cap"] == 2.5
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_sl_cooldown_days"] == 5.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_ext_atr_override"] == 2.5
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_broken_vol_mult"] == 1.25
+
+    # 1. Supertrend(10, 3.0) strict causality under future-bar mutation
+    rng = np.random.default_rng(7)
+    base_c = 100.0 + np.cumsum(rng.normal(0.05, 1.2, 120))
+    df_a = pd.DataFrame({
+        "timestamp": [1760000000000 + i * 14400000 for i in range(120)],
+        "open": base_c,
+        "high": base_c + 1.5,
+        "low": base_c - 1.5,
+        "close": base_c,
+    })
+    df_b = df_a.copy()
+    df_b.loc[80:, ["open", "high", "low", "close"]] *= 2.5
+    d1_st, _ = st_mod.mtf_calc_supertrend(df_a, 10, 3.0)
+    d2_st, _ = st_mod.mtf_calc_supertrend(df_b, 10, 3.0)
+    assert np.array_equal(d1_st[:80], d2_st[:80]), "Supertrend causality violation!"
+
+    # 2. Wyckoff volume confirmation on 2x30m Broken-Box breakout
+    low_vol_30m = [{"close": 100.0, "volume": 100.0} for _ in range(18)] + [
+        {"close": 103.0, "volume": 90.0},
+        {"close": 103.5, "volume": 80.0},  # < 1.25 * avg (~98) -> blocked!
+    ]
+    hi_vol_30m = [{"close": 100.0, "volume": 100.0} for _ in range(18)] + [
+        {"close": 103.0, "volume": 100.0},
+        {"close": 103.5, "volume": 200.0},  # >= 1.25 * avg (~105) -> passes!
+    ]
+    assert st_mod._check_30m_box_breakout(low_vol_30m, 102.0, 90.0, lookback=8, buffer_pct=0.30, vol_mult=1.25)[:2] == (False, False)
+    assert st_mod._check_30m_box_breakout(hi_vol_30m, 102.0, 90.0, lookback=8, buffer_pct=0.30, vol_mult=1.25)[:2] == (True, False)
+
+    # 3. Rule A on MTF (vetoes new entry when |EXT_1D_ATR| > 2.5)
+    mtf_strat = st_mod.MtfEma50TrendStrategy()
+    fake_4h = pd.DataFrame([{"timestamp": 1795600000000 + i * 14400000, "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "EMA50": 100.0, "ATR14": 2.0} for i in range(60)])
+    fake_1h = pd.DataFrame([{"timestamp": 1795600000000 + i * 3600000, "open": 99.5, "high": 100.8, "low": 99.2, "close": 100.5, "EMA50": 100.0, "ATR14": 1.0} for i in range(60)])
+    ext_lv = {
+        "EMA50_1D": 115.0, "ATR14_1D": 4.0, "EXT_1D_ATR": -3.1,
+        "EMA50_4H": 100.0, "ATR14_4H": 2.0, "EMA50_1H": 100.0,
+        "ADX14_1D": 28.0, "SLOPE_1D_PCT": -0.6, "WHIPSAWS_1D": 0,
+        "MTF_BIAS_SIDE": -1, "MTF_BIAS": "BEARISH",
+        "SWING_4H_HIGH": 103.0, "SWING_4H_LOW": 97.0, "LAST_1H_CLOSE": 100.5,
+        "_df4h": fake_4h, "_df1h": fake_1h,
+    }
+    with st_mod.strategy_tuning_override({"mtf_ext_atr_cap": 2.5}):
+        sig_ext = mtf_strat.evaluate_signal("B-ETH_USDT", ext_lv, 10000.0, 5, 90.0)
+    assert sig_ext["signal"] == "NEUTRAL" and "Rule A Exhaustion Guard" in sig_ext["setup"], sig_ext
+
+    # 4. Rule A on Box Sweep v40 (overrides BEARISH -> NEUTRAL when EXT_1D_ATR < -2.5)
+    box_strat = st_mod.BoxTheorySweep()
+    box_15m = pd.DataFrame([
+        {"open": 100.0, "high": 100.2, "low": 98.5, "close": 99.5, "EMA50": 100.0, "EMA9": 99.8, "ATR14": 0.5, "timestamp": 1795600000000},
+        {"open": 99.5, "high": 100.1, "low": 89.2, "close": 90.5, "EMA50": 100.0, "EMA9": 98.0, "ATR14": 0.5, "timestamp": 1795600900000},
+        {"open": 90.5, "high": 92.0, "low": 90.2, "close": 91.5, "EMA50": 100.0, "EMA9": 96.0, "ATR14": 0.5, "timestamp": 1795601800000},
+    ])
+    box_lv_ext = {
+        "RH": 100.0, "RL": 90.0, "MID": 95.0, "SH": 102.5, "SL": 88.0,
+        "EMA50": 110.0, "EMA200": 120.0, "ATR14_1D": 5.0, "EXT_1D_ATR": -3.2,
+        "daily_close": 94.0, "trend_bias": "BEARISH",
+    }
+    with patch.object(st_mod, "_closed_15m", return_value=box_15m), \
+         patch.object(st_mod, "_closed_30m", return_value=pd.DataFrame([{"close": 92.0}, {"close": 92.5}])), \
+         st_mod.strategy_tuning_override({"box_ext_atr_override": 2.5}):
+        sig_bx_a = box_strat.evaluate_signal("B-ETH_USDT", box_lv_ext, 10000.0, 5, 90.0)
+    assert sig_bx_a["rule_a_bias_override"] is True and sig_bx_a["raw_trend_bias"] == "BEARISH", sig_bx_a
+    assert sig_bx_a["signal"] == "LONG", f"Rule A override to NEUTRAL should allow RL sweep LONG at exhausted bottom! {sig_bx_a}"
+
+    # 5. Live 4H Supertrend(10,3.0) scale-out check
+    st_down_df = pd.DataFrame([
+        {"timestamp": 1795000000000 + i * 14400000, "open": 200.0 - i * 1.5, "high": 201.0 - i * 1.5, "low": 198.0 - i * 1.5, "close": 199.0 - i * 1.5, "EMA50": 210.0}
+        for i in range(60)
+    ])
+    st_up_1d = pd.DataFrame([
+        {"timestamp": 1795000000000 + i * 86400000, "open": 150.0, "high": 165.0, "low": 148.0, "close": 162.0, "EMA50": 155.0}
+        for i in range(60)
+    ])
+    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda p, iv, lim: st_up_1d if iv == "1d" else st_down_df), \
+         st_mod.strategy_tuning_override({"mtf_scale_out_mode": "supertrend_4h", "mtf_exit_mode": "split_4h_1d_be", "mtf_scale_out_profit_only": False}):
+        ex_st = st_mod.live_mtf_ema50_exit_check("B-ETH_USDT", is_long=True, entry_px=100.0, opened_ts=1794000000.0, already_scaled_out=False)
+    assert ex_st["scale_out_50"] is True and "Supertrend" in ex_st["reason"], ex_st
+
+    # 6. Rule B (2-SL 5d Cooldown) + Max 2 Same-Dir Slot Guard + v42 Migration Idempotency
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=False), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "enabled": True, "manual_trade_enabled": True,
+                "single_trade_margin_inr": 6000.0, "user_custom_margin": True,
+                "v42_v1a_rule_ab_migrated": False,
+            })
+            ran42, cfg42 = eng.migrate_v42_v1a_rule_ab_if_needed()
+            assert ran42 is True and cfg42["max_concurrent_trades"] == 3, cfg42
+            assert cfg42["enabled"] is True and cfg42["manual_trade_enabled"] is True and cfg42["single_trade_margin_inr"] == 6000.0
+            assert cfg42["strategy_tuning"]["mtf_autotrade_universe"] == "top4_highbeta"
+            assert cfg42["strategy_tuning"]["mtf_risk_pct"] == 1.5
+            assert cfg42["strategy_tuning"]["mtf_adx_min"] == 20.0
+            assert cfg42["strategy_tuning"]["mtf_scale_out_mode"] == "supertrend_4h"
+            assert cfg42["strategy_tuning"]["mtf_ext_atr_cap"] == 2.5
+            assert cfg42["strategy_tuning"]["mtf_sl_cooldown_days"] == 5.0
+            assert cfg42["strategy_tuning"]["box_ext_atr_override"] == 2.5
+            assert cfg42["strategy_tuning"]["box_broken_vol_mult"] == 1.25
+            assert eng.migrate_v42_v1a_rule_ab_if_needed()[0] is False
+
+            # Rule B: 1st full SL -> NOT paused; 2nd full SL -> PAUSED 5d; win resets streak!
+            t0 = 1796000000.0
+            eng.record_mtf_trade_outcome("B-SOL_USDT", "LONG", is_full_sl=True, now_ts=t0)
+            assert eng.check_mtf_sl_cooldown("B-SOL_USDT", "LONG", now_ts=t0 + 60)[0] is False
+            eng.record_mtf_trade_outcome("B-SOL_USDT", "LONG", is_full_sl=True, now_ts=t0 + 120)
+            cd_on, cd_msg = eng.check_mtf_sl_cooldown("B-SOL_USDT", "LONG", now_ts=t0 + 3600)
+            assert cd_on is True and "Rule B Cooldown" in cd_msg, (cd_on, cd_msg)
+            assert eng.check_mtf_sl_cooldown("B-SOL_USDT", "SHORT", now_ts=t0 + 3600)[0] is False
+            assert eng.check_mtf_sl_cooldown("B-SOL_USDT", "LONG", now_ts=t0 + 120 + 5 * 86400 + 10)[0] is False
+
+            # Max 2 Same-Dir Slot Guard blocks 3rd MTF LONG
+            w_30k = {"is_live_api": True, "total_inr": 30000.0, "available_inr": 20000.0}
+            two_longs = [
+                {"id": "p1", "pair": "B-ETH_USDT", "direction": "LONG", "quantity": 0.1},
+                {"id": "p2", "pair": "B-DOGE_USDT", "direction": "LONG", "quantity": 100.0},
+            ]
+            eng.save_autotrade_config({
+                "active_trade_locks": {
+                    "B-ETH_USDT": {"pair": "B-ETH_USDT", "direction": "LONG", "is_live_exchange": True, "is_manual": False, "opened_ts": time.time() - 60},
+                    "B-DOGE_USDT": {"pair": "B-DOGE_USDT", "direction": "LONG", "is_live_exchange": True, "is_manual": False, "opened_ts": time.time() - 60},
+                }
+            })
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=two_longs), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value=w_30k), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "ok", {})), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]):
+                ok_sd, msg_sd, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-XRP_USDT",
+                    sig={"strategy_id": "mtf_ema50_1d_4h_1h", "signal": "LONG", "entry": 2.0, "stop_loss": 1.9, "tp1": 2.2, "tp2": 2.7},
+                    single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
+                )
+                assert (not ok_sd) and ("Same-Direction Slot Cap" in msg_sd), (ok_sd, msg_sd)
+
+    print("  -> PASS: v42 V1a (4H Supertrend(10,3) + ADX>=20 + Top-4 @ 1.5% + Rule A/B + Box Rule A & Wyckoff Vol) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -4605,6 +4770,7 @@ if __name__ == "__main__":
     test_33_gcp_headless_daemon_heartbeat_and_lock_guard()
     test_34_v39_box_30m_broken_single_tp_and_daily_guards()
     test_35_v40_box_hardening_trail_risk_buf_bias()
+    test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
