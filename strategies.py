@@ -787,13 +787,6 @@ class Strategy:
         if d is not None:
             d.setdefault("strategy_id", self.id)
             d.setdefault("strategy_name", self.name)
-            # Rule A exhaustion override (raw bias -> NEUTRAL) is Manual-Only: a counter-raw-trend entry
-            # must never reach AutoTrade, whose Daily Bias Guard always enforces the raw Daily bias.
-            if d.get("rule_a_bias_override") and d.get("signal") in ("LONG", "SHORT"):
-                _raw_b = str(d.get("raw_trend_bias") or "").upper()
-                if (_raw_b == "BEARISH" and d["signal"] == "LONG") or (_raw_b == "BULLISH" and d["signal"] == "SHORT"):
-                    d["manual_only"] = True
-                    d["rule_a_manual_only"] = True
             if self.id in ("box_theory", "ema50_200") and d.get("signal") in ("LONG", "SHORT") and d.get("pair") and "quality_grade" not in d:
                 _attach_signal_quality(self.id, d)
         return d
