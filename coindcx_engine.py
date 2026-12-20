@@ -8960,7 +8960,31 @@ def execute_autotrade_two_entry_signal(
     _is_mtf_split_sig = sig_strat_id in getattr(_strat_mod, "MTF_EMA50_STRATEGIES", ("mtf_ema50_1d_4h_1h",))
     _is_single_tp_sig = bool(sig.get("single_tp_only")) or str(sig.get("signal_kind") or "") == "BROKEN_BOX_RETEST"
     _respect_brk_bias = bool(_strat_mod.get_strategy_tuning().get("box_broken_respect_daily_bias", True))
-    _enforce_daily_bias_guard = (not _is_mtf_split_sig) and (_respect_brk_bias or (not _is_single_tp_sig))
+    _box_ext_cap = float(_strat_mod.get_strategy_tuning().get("box_ext_atr_override", 2.5) or 0.0)
+    _sig_ext_val = sig.get("ext_1d_atr")
+    if _sig_ext_val is None:
+        _sig_ext_val = sig_levels.get("EXT_1D_ATR")
+    try:
+        _sig_ext_1d_atr = float(_sig_ext_val or 0.0)
+    except Exception:
+        _sig_ext_1d_atr = 0.0
+    _rule_a_box_override_ok = (
+        sig_strat_id == "box_theory"
+        and _box_ext_cap > 0.0
+        and bool(sig.get("rule_a_bias_override", False))
+        and (
+            (daily_bias == "BEARISH" and norm_dir == "LONG" and _sig_ext_1d_atr < -_box_ext_cap)
+            or (daily_bias == "BULLISH" and norm_dir == "SHORT" and _sig_ext_1d_atr > _box_ext_cap)
+        )
+    )
+    if _rule_a_box_override_ok:
+        _ra_note = f"Rule A Override ({daily_bias} ext {_sig_ext_1d_atr:+.2f}x 1D ATR -> NEUTRAL)"
+        _cap_note = f"{_cap_note} | {_ra_note}" if _cap_note else _ra_note
+    _enforce_daily_bias_guard = (
+        (not _is_mtf_split_sig)
+        and (not _rule_a_box_override_ok)
+        and (_respect_brk_bias or (not _is_single_tp_sig))
+    )
     if _enforce_daily_bias_guard and ((daily_bias == "BEARISH" and norm_dir != "SHORT") or (daily_bias == "BULLISH" and norm_dir != "LONG")):
         return False, (
             f"Daily Bias Guard: {pair} Daily Bias is {daily_bias}, blocking counter-trend {norm_dir} AutoTrade."
@@ -9218,7 +9242,8 @@ def execute_autotrade_two_entry_signal(
         return True, (
             f"Staging Paper AutoTrade Executed: {norm_dir} {pair} ({sig_strat_id}) | "
             f"Entry 1 Limit: ${entry1_px} ({qty1}) | TP1: ${tp1_px} | TP2: ${tp2_px} | SL: ${sl_px} @ {lev}x"
-        ), {"lock": lock_info, "paper_mode": True}
+            + (f" | {_cap_note}" if _cap_note else "")
+        ), {"lock": lock_info, "paper_mode": True, "rule_a_bias_override": _rule_a_box_override_ok}
 
     wallet = fetch_coindcx_futures_balance()
     api_key_now, api_secret_now = _get_coindcx_credentials()
@@ -9382,6 +9407,7 @@ def execute_autotrade_two_entry_signal(
                 "entry1_order": extra1,
                 "sync_details": sync_details,
                 "lock": lock_obj,
+                "rule_a_bias_override": _rule_a_box_override_ok,
             }
         return False, f"CoinDCX Live AutoTrade Error on {pair}: {msg1}", {"entry1_order": extra1}
     else:
@@ -9402,7 +9428,8 @@ def execute_autotrade_two_entry_signal(
         return True, (
             f"AutoTrade Armed (Simulated): {direction} {pair} | "
             f"Entry 1 (100% Slot Maker Limit): ${entry1_px} ({qty1}) -> 50% books at TP1 ${tp1_px} ({qty1_tp1_half}) & 50% rides to TP2 ${tp2_px} @ {lev}x"
-        ), {"lock": lock_info}
+            + (f" | {_cap_note}" if _cap_note else "")
+        ), {"lock": lock_info, "rule_a_bias_override": _rule_a_box_override_ok}
 
 
 def _collect_fixed_rr_portfolio_candidates(

@@ -1313,18 +1313,19 @@ class BoxTheorySweep(Strategy):
         }
         out.update(position_metrics(pair, c15_close, 0.0, near_tp1, out["tp2"], margin_inr, leverage, usd_inr))
 
-        bias_label = (
-            f"Daily Bearish (<50 EMA ${daily_ema50:,.2f} & <200 EMA ${daily_ema200:,.2f})" if trend_bias == "BEARISH"
-            else (
-                f"Daily Bullish (>50 EMA ${daily_ema50:,.2f} & >200 EMA ${daily_ema200:,.2f})" if trend_bias == "BULLISH"
-                else f"Daily Range (Between 50 EMA ${daily_ema50:,.2f} & 200 EMA ${daily_ema200:,.2f})"
+        if _rule_a_box_override:
+            bias_label = f"Daily {raw_trend_bias.title()} Exhausted ({_ext_1d_atr:+.2f}x 1D ATR -> Rule A NEUTRAL)"
+        else:
+            bias_label = (
+                f"Daily Bearish (<50 EMA ${daily_ema50:,.2f} & <200 EMA ${daily_ema200:,.2f})" if trend_bias == "BEARISH"
+                else (
+                    f"Daily Bullish (>50 EMA ${daily_ema50:,.2f} & >200 EMA ${daily_ema200:,.2f})" if trend_bias == "BULLISH"
+                    else f"Daily Range (Between 50 EMA ${daily_ema50:,.2f} & 200 EMA ${daily_ema200:,.2f})"
+                )
             )
-        )
-        out["daily_trend_summary"] = bias_label + (
-            f" [Rule A Override -> NEUTRAL: ext {_ext_1d_atr:+.2f}x 1D ATR]" if _rule_a_box_override else ""
-        )
+        out["daily_trend_summary"] = bias_label
         out["raw_trend_bias"] = raw_trend_bias
-        out["ext_1d_atr"] = round(_ext_1d_atr, 2)
+        out["ext_1d_atr"] = round(_ext_1d_atr, 4)
         out["rule_a_bias_override"] = _rule_a_box_override
 
         df_30m = _closed_30m(pair, 24, fallback_df_15m=df_15m)

@@ -4648,6 +4648,69 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
         sig_bx_a = box_strat.evaluate_signal("B-ETH_USDT", box_lv_ext, 10000.0, 5, 90.0)
     assert sig_bx_a["rule_a_bias_override"] is True and sig_bx_a["raw_trend_bias"] == "BEARISH", sig_bx_a
     assert sig_bx_a["signal"] == "LONG", f"Rule A override to NEUTRAL should allow RL sweep LONG at exhausted bottom! {sig_bx_a}"
+    assert "Rule A NEUTRAL" in str(sig_bx_a.get("daily_trend_summary") or ""), sig_bx_a
+
+    # 4b. Option 1 execution parity: execute_autotrade_two_entry_signal() honours verified Box Rule A exhaustion override
+    #     while still blocking non-exhausted, unverified, or disabled-Rule-A counter-trend Box entries!
+    with tempfile.TemporaryDirectory() as tmpdir_ra:
+        t_cfg_ra = os.path.join(tmpdir_ra, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg_ra), \
+             patch.object(eng, "is_staging_environment", return_value=True), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "enabled": True, "paper_autotrade_enabled": True, "box_autotrade_enabled": True,
+                "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+                "paper_wallet_inr": 30000.0, "paper_starting_wallet_inr": 30000.0,
+                "max_concurrent_trades": 3, "active_trade_locks": {}, "active_trade_lock": None,
+            })
+            with patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 91.5, "bid": 91.45, "ask": 91.55}), \
+                 st_mod.strategy_tuning_override({"box_ext_atr_override": 2.5, "box_risk_pct": 2.0}):
+                # Verified Rule A exhausted-bottom LONG in BEARISH daily bias -> EXECUTES!
+                ok_ra, msg_ra, meta_ra = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT", sig=sig_bx_a, single_trade_margin_inr=10000.0, leverage=5, usd_inr=90.0,
+                )
+                assert ok_ra and meta_ra.get("rule_a_bias_override") is True and "Rule A Override" in msg_ra, (ok_ra, msg_ra, meta_ra)
+                eng.clear_autotrade_active_lock("B-ETH_USDT")
+
+                # Non-exhausted counter-trend LONG (rule_a_bias_override=False) -> STILL BLOCKED!
+                sig_no_ra = {**sig_bx_a, "rule_a_bias_override": False, "ext_1d_atr": -1.2}
+                ok_nra, msg_nra, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT", sig=sig_no_ra, single_trade_margin_inr=10000.0, leverage=5, usd_inr=90.0,
+                )
+                assert (not ok_nra) and ("Daily Bias Guard" in msg_nra), (ok_nra, msg_nra)
+
+                # Spoofed/stale flag with ext_1d_atr inside threshold (-1.5 vs -2.5) -> STILL BLOCKED!
+                sig_stale_ra = {**sig_bx_a, "rule_a_bias_override": True, "ext_1d_atr": -1.5, "levels": {**box_lv_ext, "EXT_1D_ATR": -1.5}}
+                ok_sra, msg_sra, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT", sig=sig_stale_ra, single_trade_margin_inr=10000.0, leverage=5, usd_inr=90.0,
+                )
+                assert (not ok_sra) and ("Daily Bias Guard" in msg_sra), (ok_sra, msg_sra)
+
+            # Rule A disabled in tuning (box_ext_atr_override=0.0) -> STILL BLOCKED!
+            with patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 91.5, "bid": 91.45, "ask": 91.55}), \
+                 st_mod.strategy_tuning_override({"box_ext_atr_override": 0.0, "box_risk_pct": 2.0}):
+                ok_off, msg_off, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT", sig=sig_bx_a, single_trade_margin_inr=10000.0, leverage=5, usd_inr=90.0,
+                )
+                assert (not ok_off) and ("Daily Bias Guard" in msg_off), (ok_off, msg_off)
+
+            # Mirror: Verified Rule A exhausted-top SHORT in BULLISH daily bias -> EXECUTES!
+            sig_bx_top = {
+                "strategy_id": "box_theory", "signal": "SHORT", "entry": 100.0, "stop_loss": 103.5,
+                "tp1": 96.0, "tp2": 91.0, "rule_a_bias_override": True, "ext_1d_atr": 3.1,
+                "levels": {"trend_bias": "BULLISH", "EXT_1D_ATR": 3.1},
+            }
+            with patch.object(eng, "compute_market_bias", return_value={"bias": "BULLISH"}), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 100.0, "bid": 99.95, "ask": 100.05}), \
+                 st_mod.strategy_tuning_override({"box_ext_atr_override": 2.5, "box_risk_pct": 2.0}):
+                ok_top, msg_top, meta_top = eng.execute_autotrade_two_entry_signal(
+                    pair="B-ETH_USDT", sig=sig_bx_top, single_trade_margin_inr=10000.0, leverage=5, usd_inr=90.0,
+                )
+                assert ok_top and meta_top.get("rule_a_bias_override") is True and "Rule A Override" in msg_top, (ok_top, msg_top, meta_top)
 
     # 5. Live 4H Supertrend(10,3.0) scale-out check
     st_down_df = pd.DataFrame([
