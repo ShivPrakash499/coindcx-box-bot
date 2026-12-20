@@ -4648,6 +4648,22 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
         sig_bx_a = box_strat.evaluate_signal("B-ETH_USDT", box_lv_ext, 10000.0, 5, 90.0)
     assert sig_bx_a["rule_a_bias_override"] is True and sig_bx_a["raw_trend_bias"] == "BEARISH", sig_bx_a
     assert sig_bx_a["signal"] == "LONG", f"Rule A override to NEUTRAL should allow RL sweep LONG at exhausted bottom! {sig_bx_a}"
+    # v43.1 (Option 2): counter-raw-trend Rule A entries are Manual-Only — never AutoTraded
+    import signal_monitor as sm
+    assert sig_bx_a.get("manual_only") is True and sig_bx_a.get("rule_a_manual_only") is True, sig_bx_a
+    ok_ra, msg_ra, _ = eng.execute_autotrade_two_entry_signal(
+        pair="B-ETH_USDT", sig=dict(sig_bx_a), single_trade_margin_inr=5000.0, leverage=5, usd_inr=90.0,
+    )
+    assert (not ok_ra) and ("Manual-Only" in msg_ra), (ok_ra, msg_ra)
+    with patch.object(sm, "scan_pair", return_value=dict(sig_bx_a)), \
+         patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False, "active_pairs": [], "count": 0}), \
+         patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+         patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "ok", {})), \
+         patch.object(eng, "execute_autotrade_two_entry_signal", side_effect=AssertionError("Rule A manual-only must not reach AutoTrade!")):
+        sm._LAST_SCAN_CACHE.clear() if hasattr(sm, "_LAST_SCAN_CACHE") else None
+        res_ra = sm.scan_and_alert(pairs=["B-ETH_USDT"], margin_inr=5000.0, leverage=5, usd_inr=90.0,
+                                   send=False, strategy_ids=["box_theory"], autotrade=True)
+    assert all(not r.get("signal") for r in res_ra), res_ra
 
     # 5. Live 4H Supertrend(10,3.0) scale-out check
     st_down_df = pd.DataFrame([

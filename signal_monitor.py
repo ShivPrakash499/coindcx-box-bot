@@ -426,6 +426,12 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                 if not sig or sig["signal"] == "NEUTRAL":
                     results.append({**row, "message": "no signal"})
                     continue
+                if bool(sig.get("manual_only")):
+                    results.append({
+                        **row, "signal": None,
+                        "message": "manual-only setup (Rule A exhaustion counter-trend) — excluded from AutoTrade",
+                    })
+                    continue
                 if auto_mode == getattr(strat_registry, "ROUTER_MODE_ID", "") and s.id in ("ema_cross_trend", "box_fixed_rr"):
                     _rt_ok, _rt_why = strat_registry.router_allows(s.id, pair)
                     if not _rt_ok:
