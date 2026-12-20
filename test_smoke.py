@@ -4865,6 +4865,77 @@ def test_38_v43_dual_autotrade_and_no_10pct_profit_guard():
     print("  -> PASS: v43 Dual AutoTrade (MTF V1a + Box Sweep, Shared 3-Slot, All-12, Same-Dir Paper, +10% Removed) verified!")
 
 
+def test_39_staging_paper_only_isolation():
+    print("[39/39] Verifying Staging/Experiment Paper-Only Isolation (Zero Signed Live Calls, Paper Positions & Close)...")
+    import tempfile
+    import coindcx_engine as eng
+    import sheets_logger as sl
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        closed_logs = []
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(eng, "is_staging_environment", return_value=True), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(eng, "_send_coindcx_signed_request", side_effect=AssertionError("Signed CoinDCX call MUST NEVER fire on Staging!")), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_closed", side_effect=lambda d, **kw: closed_logs.append(d) or True):
+            # 1. All signed mutation functions fail closed without touching CoinDCX API
+            assert eng.exit_coindcx_position("live_id_1", pair="B-ETH_USDT")[0] is False
+            assert eng.exit_all_coindcx_positions()[0] == 0
+            assert eng.update_coindcx_position_tpsl("live_id_1", tp_price=1500.0, sl_price=1600.0, pair="B-ETH_USDT")[0] is False
+            assert eng.place_coindcx_futures_order("B-ETH_USDT", "buy", 0.1, leverage=5)[0] is False
+            assert eng.cancel_coindcx_open_entry_orders("B-ETH_USDT", order_id="oid123") == 0
+
+            # 2. Paper Positions list ignores live locks, computes PnL from LIVE public ticker, and supports composite keys
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "paper_wallet_inr": 30000.0, "paper_starting_wallet_inr": 30000.0, "paper_realized_pnl_inr": 0.0,
+                "active_trade_locks": {
+                    "B-ETH_USDT": {
+                        "pair": "B-ETH_USDT", "direction": "LONG", "strategy_id": "mtf_ema50_1d_4h_1h",
+                        "entry": 1500.0, "stop_loss": 1440.0, "tp1": 1620.0, "tp2": 1900.0,
+                        "qty1": 0.2, "margin_inr": 5000.0, "leverage": 5, "is_live_exchange": False,
+                        "opened_at": "2026-12-20 10:00:00 IST", "opened_ts": time.time() - 3600,
+                    },
+                    "B-SOL_USDT": {
+                        "pair": "B-SOL_USDT", "direction": "SHORT", "strategy_id": "box_theory",
+                        "entry": 60.0, "stop_loss": 62.0, "tp1": 58.0, "tp2": 55.0,
+                        "qty1": 5.0, "margin_inr": 5000.0, "leverage": 5, "is_live_exchange": True,
+                        "opened_at": "2026-12-20 10:00:00 IST", "opened_ts": time.time() - 3600,
+                    },
+                },
+            })
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1575.0}):
+                p_list = eng.get_staging_paper_positions()
+                assert len(p_list) == 1 and p_list[0]["pair"] == "B-ETH_USDT" and p_list[0]["is_paper"] is True, p_list
+                assert p_list[0]["mark_price"] == 1575.0 and p_list[0]["pnl_inr"] > 1000.0, p_list[0]
+
+                # 3. Closing paper position settles paper wallet, logs to Staging_Trades, clears ONLY that lock!
+                ok_cp, msg_cp, net_cp = eng.close_staging_paper_position("B-ETH_USDT", exit_reason="Manual Paper Close")
+                assert ok_cp and net_cp > 1000.0, (ok_cp, msg_cp, net_cp)
+                assert len(closed_logs) == 1 and closed_logs[0]["is_staging_paper"] is True, closed_logs
+                assert "B-ETH_USDT" not in eng._get_active_locks_map()
+                assert abs(float(eng.get_autotrade_config()["paper_wallet_inr"]) - round(30000.0 + net_cp, 2)) < 0.05
+
+                # 4. Refuses to close a live-exchange lock
+                ok_ref, _, _ = eng.close_staging_paper_position("B-SOL_USDT")
+                assert ok_ref is False
+
+    # 5. app.py enforces Paper-Only Positions & Header PnL Pill on Staging/Experiment
+    with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
+        app_src = f_app.read()
+    for marker in (
+        "get_staging_paper_positions",
+        "close_staging_paper_position",
+        "PAPER TRADING ONLY",
+        "Close All Paper Positions (Paper Only)",
+    ):
+        assert marker in app_src, f"Missing Staging Paper-Only UI marker in app.py: {marker}"
+
+    print("  -> PASS: Staging/Experiment Paper-Only Isolation (Zero Signed Live Calls, Paper Positions & Close) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -4912,6 +4983,7 @@ if __name__ == "__main__":
     test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff()
     test_37_no_stale_hardcoded_labels()
     test_38_v43_dual_autotrade_and_no_10pct_profit_guard()
+    test_39_staging_paper_only_isolation()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

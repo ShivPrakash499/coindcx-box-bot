@@ -1378,7 +1378,8 @@ def _trigger_bg_wallet_refresh():
         try:
             res = _fetch_coindcx_futures_balance_sync()
             if isinstance(res, dict) and res.get("is_live_api") and (time.time() - float(_ACTIVE_POSITIONS_CACHE.get("ts", 0.0))) > 10.0:
-                _fetch_coindcx_active_positions_sync()
+                if not _is_paper_only_env():
+                    _fetch_coindcx_active_positions_sync()
         except Exception:
             pass
         finally:
@@ -2436,12 +2437,19 @@ def parse_coindcx_statement_csv(raw_bytes: bytes) -> dict:
         "rows": matched_rows,
     }
 
+def _is_paper_only_env() -> bool:
+    """True on Staging/Experiment where signed CoinDCX mutations and private positions must NEVER execute."""
+    return bool(is_staging_environment() or is_experiment_environment())
+
+
 def exit_coindcx_position(position_id: str, pair: str = None) -> tuple[bool, str]:
     """
     Market exits a specific open futures position on CoinDCX by position ID (with automatic pair-level
     ID refresh fallback and pending order cleanup).
     Calls POST /exchange/v1/derivatives/futures/positions/exit.
     """
+    if _is_paper_only_env():
+        return False, "Blocked on Staging/Experiment (Paper-Only Mode): Live CoinDCX exits are disabled."
     if not position_id and not pair:
         return False, "Invalid position ID"
 
@@ -2493,6 +2501,8 @@ def exit_all_coindcx_positions() -> tuple[int, int, str]:
     Emergency Close All: Exits every active open position and cancels all pending orders.
     Returns (positions_closed_count, total_positions, summary_message).
     """
+    if _is_paper_only_env():
+        return 0, 0, "Blocked on Staging/Experiment (Paper-Only Mode): Live CoinDCX exits are disabled."
     positions = _fetch_coindcx_active_positions_sync(return_none_on_error=True)
     if positions is None:
         positions = fetch_coindcx_active_positions()
@@ -2528,6 +2538,8 @@ def update_coindcx_position_tpsl(position_id: str, tp_price: float = None, sl_pr
     Cancels any existing TP or SL orders for this pair first to prevent 'TP already exists' errors.
     Calls POST /exchange/v1/derivatives/futures/positions/create_tpsl.
     """
+    if _is_paper_only_env():
+        return False, "Blocked on Staging/Experiment (Paper-Only Mode): Live CoinDCX TP/SL updates are disabled."
     if not position_id:
         return False, "Missing position ID"
 
@@ -2642,6 +2654,8 @@ def place_coindcx_futures_order(
     Supports market_order or limit_order, leverage multiplier, and optional auto TP/SL attachments.
     Enforces exchange quantity divisibility, minimum order value, and position leverage matching.
     """
+    if _is_paper_only_env():
+        return False, "Blocked on Staging/Experiment (Paper-Only Mode): Live CoinDCX order placement is disabled.", {}
     side_lower = side.lower()
     order_side = "buy" if side_lower in ["buy", "long"] else "sell"
 
@@ -5223,6 +5237,150 @@ def get_paper_wallet_snapshot(cfg: dict | None = None, live_wallet: dict | None 
     }
 
 
+def get_staging_paper_positions(cfg: dict | None = None) -> list[dict]:
+    """
+    Returns strictly open Paper Trading positions (`not is_live_exchange`) valued at LIVE public
+    CoinDCX/Binance market prices (`fetch_live_ticker`). Makes ZERO signed CoinDCX account calls.
+    """
+    c = cfg if isinstance(cfg, dict) else get_autotrade_config()
+    locks = _get_active_locks_map(c)
+    out: list[dict] = []
+    for l_key, lk in sorted(locks.items(), key=lambda kv: float(kv[1].get("opened_ts", 0.0) or 0.0), reverse=True):
+        if bool(lk.get("is_live_exchange", False)):
+            continue
+        pair = str(lk.get("pair") or str(l_key).split("::")[0])
+        direction = str(lk.get("direction", "LONG")).upper()
+        is_long = direction in ("LONG", "BUY")
+        entry_p = float(lk.get("entry", 0.0) or 0.0)
+        m_inr = float(lk.get("margin_inr", 0.0) or 0.0)
+        lev_v = max(1, int(lk.get("leverage_used") or lk.get("leverage") or 5))
+        qty_v = float(lk.get("qty1", 0.0) or 0.0)
+        tp1_p = float(lk.get("tp1", 0.0) or 0.0)
+        tp2_p = float(lk.get("tp2", tp1_p) or tp1_p)
+        sl_p = float(lk.get("stop_loss", 0.0) or 0.0)
+        sid = str(lk.get("strategy_id") or "box_theory")
+        tk = fetch_live_ticker(pair) or {}
+        mark_p = float(tk.get("last_price", 0.0) or 0.0) or entry_p
+        raw_pct = ((mark_p - entry_p) / entry_p) if (is_long and entry_p > 0) else (((entry_p - mark_p) / entry_p) if entry_p > 0 else 0.0)
+        if lk.get("tp1_hit") and sid not in ("ema9_retest", "box_fixed_rr") and entry_p > 0:
+            half_px = float(lk.get("mtf_scale_out_px") or tp1_p or 0.0) if sid == "mtf_ema50_1d_4h_1h" else tp1_p
+            if half_px > 0:
+                tp1_pct = ((half_px - entry_p) / entry_p) if is_long else ((entry_p - half_px) / entry_p)
+                raw_pct = 0.5 * tp1_pct + 0.5 * raw_pct
+        fee_rt = ((0.0005 + 0.0005) * 1.18 + 0.0010) if sid == "mtf_ema50_1d_4h_1h" else (
+            ((0.0004 if raw_pct > 0 else 0.0007) * 1.18) if sid == "box_fixed_rr" else 0.0118 / lev_v
+        )
+        roe_pct = round(((raw_pct - fee_rt) * lev_v) * 100.0, 2)
+        pnl_inr = round(m_inr * (roe_pct / 100.0), 2)
+        out.append({
+            "lock_key": str(lk.get("lock_key") or l_key),
+            "pair": pair,
+            "direction": "LONG" if is_long else "SHORT",
+            "strategy_id": sid,
+            "entry_price": entry_p,
+            "mark_price": mark_p,
+            "quantity": qty_v,
+            "locked_margin_inr": m_inr,
+            "leverage": lev_v,
+            "stop_loss": sl_p,
+            "tp1": tp1_p,
+            "tp2": tp2_p,
+            "tp1_hit": bool(lk.get("tp1_hit", False)),
+            "tp1_order_id": str(lk.get("tp1_order_id") or ""),
+            "opened_at": str(lk.get("opened_at") or ""),
+            "opened_ts": float(lk.get("opened_ts", 0.0) or 0.0),
+            "pnl_inr": pnl_inr,
+            "roe_pct": roe_pct,
+            "is_paper": True,
+        })
+    return out
+
+
+def close_staging_paper_position(lock_key: str, exit_reason: str = "Manual Paper Close") -> tuple[bool, str, float]:
+    """
+    Closes strictly ONE Staging Paper position at the LIVE public market price (`fetch_live_ticker`),
+    settles `paper_wallet_inr` + `paper_realized_pnl_inr`, logs to `Staging_Trades`, and clears ONLY
+    that paper lock. Makes ZERO signed CoinDCX API calls.
+    """
+    cfg = get_autotrade_config()
+    locks = _get_active_locks_map(cfg)
+    lk = locks.get(str(lock_key))
+    if not isinstance(lk, dict):
+        return False, f"Paper lock '{lock_key}' not found.", 0.0
+    if bool(lk.get("is_live_exchange", False)):
+        return False, "Refused: lock is a live CoinDCX position, not a paper trade.", 0.0
+    pair = str(lk.get("pair") or str(lock_key).split("::")[0])
+    direction = str(lk.get("direction", "LONG")).upper()
+    is_long = direction in ("LONG", "BUY")
+    entry_p = float(lk.get("entry", 0.0) or 0.0)
+    m_inr = float(lk.get("margin_inr", 0.0) or 0.0)
+    lev_v = max(1, int(lk.get("leverage_used") or lk.get("leverage") or 5))
+    sid = str(lk.get("strategy_id") or "box_theory")
+    tp1_p = float(lk.get("tp1", 0.0) or 0.0)
+    tp2_p = float(lk.get("tp2", tp1_p) or tp1_p)
+    sl_p = float(lk.get("stop_loss", 0.0) or 0.0)
+    tk = fetch_live_ticker(pair) or {}
+    exit_p = float(tk.get("last_price", 0.0) or 0.0) or entry_p
+    raw_pct = ((exit_p - entry_p) / entry_p) if (is_long and entry_p > 0) else (((entry_p - exit_p) / entry_p) if entry_p > 0 else 0.0)
+    if lk.get("tp1_hit") and sid not in ("ema9_retest", "box_fixed_rr") and entry_p > 0:
+        half_px = float(lk.get("mtf_scale_out_px") or tp1_p or 0.0) if sid == "mtf_ema50_1d_4h_1h" else tp1_p
+        if half_px > 0:
+            tp1_pct = ((half_px - entry_p) / entry_p) if is_long else ((entry_p - half_px) / entry_p)
+            raw_pct = 0.5 * tp1_pct + 0.5 * raw_pct
+    fee_rt = ((0.0005 + 0.0005) * 1.18 + 0.0010) if sid == "mtf_ema50_1d_4h_1h" else (
+        ((0.0004 if raw_pct > 0 else 0.0007) * 1.18) if sid == "box_fixed_rr" else 0.0118 / lev_v
+    )
+    roe_v = round(((raw_pct - fee_rt) * lev_v) * 100.0, 2)
+    net_inr = round(m_inr * (roe_v / 100.0), 2)
+    pw_snap = get_paper_wallet_snapshot(cfg)
+    cur_pw = float(pw_snap.get("total_inr", 0.0) or 0.0)
+    pw_after = round(max(0.0, cur_pw + net_inr), 2)
+    tot_real_pnl = round(float(cfg.get("paper_realized_pnl_inr", 0.0) or 0.0) + net_inr, 2)
+    today_p = get_box_trading_day_str()
+    p_ds = cfg.get("paper_daily_start_wallet")
+    if not (isinstance(p_ds, dict) and p_ds.get("date") == today_p and float(p_ds.get("inr", 0.0) or 0.0) > 0):
+        p_ds = {"date": today_p, "inr": round(cur_pw, 2)}
+    save_autotrade_config({
+        "paper_wallet_inr": pw_after,
+        "paper_starting_wallet_inr": float(cfg.get("paper_starting_wallet_inr", 0.0) or cur_pw),
+        "paper_daily_start_wallet": p_ds,
+        "paper_realized_pnl_inr": tot_real_pnl,
+    }, sync_sheet=True)
+    try:
+        import sheets_logger as _sl_cp
+        outcome_lbl = "PAPER_WIN" if net_inr >= 0 else "PAPER_LOSS"
+        _v_tag_cp = f"v{_REQUIRED_DAEMON_VERSION}"
+        _sl_cp.log_trade_closed({
+            "entry_time": str(lk.get("opened_at") or ""),
+            "exit_time": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "pair": pair,
+            "direction": "LONG" if is_long else "SHORT",
+            "entry_price": entry_p,
+            "stop_loss": sl_p,
+            "tp1": tp1_p,
+            "tp2": tp2_p,
+            "qty": float(lk.get("qty1", 0.0) or 0.0),
+            "margin_inr": m_inr,
+            "leverage": lev_v,
+            "strategy_name": (
+                f"v{_REQUIRED_DAEMON_VERSION} {_AUTOTRADE_SHORT_NAME} (Staging Paper)"
+                if sid == "mtf_ema50_1d_4h_1h"
+                else f"v{_MANUAL_BOX_VERSION} {_MANUAL_SHORT_NAME} (Staging Paper)"
+            ),
+            "exit_price": exit_p,
+            "exit_reason": f"[STAGING PAPER | {_v_tag_cp}] {exit_reason}",
+            "net_pnl_inr": net_inr,
+            "roe_pct": roe_v,
+            "paper_wallet_after_inr": pw_after,
+            "is_staging_paper": True,
+            "update_live_sheet_status": f"{outcome_lbl} ({roe_v:+.2f}% ROE | {'+' if net_inr >= 0 else '-'}Rs.{abs(net_inr):,.0f} @ ${exit_p})",
+        })
+    except Exception as _lce:
+        print(f"[Paper Close Log Notice]: {_lce}")
+    clear_autotrade_active_lock(str(lock_key), sync_sheet=True)
+    return True, f"Paper {pair} closed @ ${exit_p:,.4f} | Net {'+' if net_inr >= 0 else ''}₹{net_inr:,.2f} ({roe_v:+.2f}% ROE) | Wallet ₹{pw_after:,.2f}", net_inr
+
+
 def reset_staging_paper_wallet_fresh(
     target_inr: float = STAGING_DAILY_RESET_WALLET_INR,
     sync_sheet: bool = True,
@@ -6090,6 +6248,8 @@ def cancel_coindcx_open_entry_orders(
       - Only sweeps open limit orders on `pair` when `cancel_all_for_pair=True` (e.g. position exit)
         or `order_id is None` (explicit AutoTrade sweep).
     """
+    if _is_paper_only_env():
+        return 0
     cancelled = 0
     side_filter = str(side).lower().strip() if side else None
     try:

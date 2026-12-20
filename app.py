@@ -557,11 +557,15 @@ def get_cached_balance():
 get_cached_balance.clear = lambda: coindcx_engine._trigger_bg_wallet_refresh()
 
 def get_cached_positions():
+    if _is_staging_env or _is_experiment_env:
+        return []
     return fetch_coindcx_active_positions(force_refresh=False)
-get_cached_positions.clear = lambda: coindcx_engine._trigger_bg_positions_refresh()
+get_cached_positions.clear = lambda: (None if (_is_staging_env or _is_experiment_env) else coindcx_engine._trigger_bg_positions_refresh())
 
 @st.cache_data(ttl=10, show_spinner=False)
 def _get_cached_open_orders_v(_version: int = 0):
+    if _is_staging_env or _is_experiment_env:
+        return []
     return fetch_coindcx_open_orders()
 
 def get_cached_open_orders():
@@ -2626,19 +2630,24 @@ with _top_nav_col:
 
 @st.fragment(run_every="30s")
 def render_unified_live_pnl_header():
-    live_positions = get_cached_positions() or []
+    live_positions = (
+        coindcx_engine.get_staging_paper_positions()
+        if (_is_staging_env or _is_experiment_env)
+        else (get_cached_positions() or [])
+    )
     if live_positions:
         total_pnl_inr = sum(float(p.get("pnl_inr", 0.0) or 0.0) for p in live_positions)
         total_margin_inr = sum(float(p.get("locked_margin_inr", 0.0) or 0.0) for p in live_positions)
+        _hdr_pfx = "PAPER " if (_is_staging_env or _is_experiment_env) else ""
         if len(live_positions) == 1:
             p0 = live_positions[0]
             roe_pct = float(p0.get("roe_pct", 0.0) or 0.0)
-            pos_tag = f"{clean_sym(p0['pair'])} {p0['direction']} {p0['leverage']}x"
+            pos_tag = f"{_hdr_pfx}{clean_sym(p0['pair'])} {p0['direction']} {p0['leverage']}x"
             right_meta = f"Entry: {fmt_px(float(p0['entry_price']))}"
         else:
             roe_pct = (total_pnl_inr / total_margin_inr * 100.0) if total_margin_inr > 0 else 0.0
             syms_s = ", ".join(clean_sym(p["pair"]) for p in live_positions[:3])
-            pos_tag = f"{len(live_positions)} LIVE ({syms_s})"
+            pos_tag = f"{len(live_positions)} {_hdr_pfx.strip() or 'LIVE'} ({syms_s})"
             right_meta = f"Margin: ₹{total_margin_inr:,.0f}"
         pnl_col = "#10b981" if total_pnl_inr >= 0 else "#ef4444"
         pnl_sgn = "+" if total_pnl_inr >= 0 else ""
@@ -4071,6 +4080,99 @@ elif active_section == "📊 Positions":
     @st.fragment(run_every="15s")
     def _render_live_positions_tab_fragment():
         check_and_update_paper_orders()
+        if _is_staging_env or _is_experiment_env:
+            _p_hdr_l, _p_hdr_r = st.columns([3.2, 1.1], vertical_alignment="center")
+            with _p_hdr_l:
+                st.html(
+                    f'<div style="display:flex;align-items:center;gap:7px;font-size:0.82rem;color:{subtext_color};">'
+                    f'{ui_icons.orb_3d("amber", size=9)}'
+                    f'<span><b>PAPER TRADING ONLY</b> • Live public prices from CoinDCX (your real CoinDCX positions &amp; orders are completely isolated) • Auto-refreshing every 15s</span></div>'
+                )
+            with _p_hdr_r:
+                if st.button("Refresh Paper Prices", icon=":material/refresh:", key="btn_refresh_paper_pos_now", use_container_width=True):
+                    get_cached_ticker.clear()
+                    st.rerun(scope="app")
+
+            _stg_cfg_p = coindcx_engine.get_autotrade_config()
+            _paper_pos_list = coindcx_engine.get_staging_paper_positions(_stg_cfg_p)
+            _p_tot_margin = sum(float(p["locked_margin_inr"]) for p in _paper_pos_list)
+            _p_tot_unreal = sum(float(p["pnl_inr"]) for p in _paper_pos_list)
+            _p_unreal_pct = (_p_tot_unreal / _p_tot_margin * 100.0) if _p_tot_margin > 0 else 0.0
+            _p_realized = float(_stg_cfg_p.get("paper_realized_pnl_inr", 0.0) or 0.0)
+
+            ps1, ps2, ps3, ps4 = st.columns(4)
+            ps1.metric("Open Paper Positions", len(_paper_pos_list))
+            ps2.metric("Paper Margin Deployed", f"₹{_p_tot_margin:,.0f}")
+            ps3.metric("Paper Unrealized PnL", f"{'+' if _p_tot_unreal >= 0 else ''}₹{_p_tot_unreal:,.2f}", f"{_p_unreal_pct:+.2f}%")
+            ps4.metric("Cumulative Paper Realized", f"{'+' if _p_realized >= 0 else ''}₹{_p_realized:,.2f}")
+
+            if _paper_pos_list and st.button("Close All Paper Positions (Paper Only)", icon=":material/cancel:", key="stg_close_all_paper", type="primary", use_container_width=True):
+                _p_msgs = []
+                for _pp_row in list(_paper_pos_list):
+                    _ok_c, _msg_c, _ = coindcx_engine.close_staging_paper_position(_pp_row["lock_key"], exit_reason="Manual Paper Close All")
+                    _p_msgs.append(_msg_c)
+                get_cached_signals_scan.clear()
+                st.session_state["_stg_paper_close_msg"] = " | ".join(_p_msgs)
+                st.rerun(scope="app")
+
+            if st.session_state.get("_stg_paper_close_msg"):
+                st.success(st.session_state.pop("_stg_paper_close_msg"))
+
+            if not _paper_pos_list:
+                st.info(
+                    "No open **Paper Positions** right now. When MTF or Box Sweep AutoTrade triggers on live market prices, "
+                    "positions appear here with live unrealized PnL and `Staging_Trades` logging.",
+                    icon=":material/info:",
+                )
+            for _pp in _paper_pos_list:
+                _pr = _pp["pair"]
+                _sym_p = clean_sym(_pr)
+                _lk_k = _pp["lock_key"]
+                _is_l = _pp["direction"] == "LONG"
+                _p_col = "#10b981" if _pp["pnl_inr"] >= 0 else "#ef4444"
+                _p_sgn = "+" if _pp["pnl_inr"] >= 0 else ""
+                _sid_lbl = (
+                    strategy_registry.active_autotrade_label()
+                    if _pp["strategy_id"] == "mtf_ema50_1d_4h_1h"
+                    else strategy_registry.active_manual_label()
+                )
+                with st.container(border=True):
+                    st.html(
+                        f"<div style='display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;'>"
+                        f"<div style='display:flex;align-items:center;gap:8px;flex-wrap:wrap;'>"
+                        f"<span class='{'badge-buy' if _is_l else 'badge-sell'}'>{_pp['direction']} {_sym_p}/USDT</span>"
+                        f"<span style='font-size:0.74rem;padding:2px 8px;border-radius:8px;background:rgba(245,158,11,0.18);border:1px solid rgba(245,158,11,0.45);color:#f59e0b;font-weight:800;'>PAPER ONLY</span>"
+                        f"<b style='color:{text_color};'>{_pp['quantity']:g} @ {fmt_px(_pp['entry_price'])} ({_pp['leverage']}x)</b>"
+                        f"<span style='font-size:0.78rem;color:{subtext_color};'>[{_sid_lbl}]</span>"
+                        f"</div>"
+                        f"<span style='font-size:0.95rem;font-weight:800;color:{_p_col};'>{_p_sgn}₹{_pp['pnl_inr']:,.2f} ({_p_sgn}{_pp['roe_pct']:.2f}% ROE)</span>"
+                        f"</div>"
+                    )
+                    pm1, pm2, pm3, pm4 = st.columns(4)
+                    pm1.metric("Live Mark Price", fmt_px(_pp["mark_price"]))
+                    pm2.metric("Current SL", fmt_px(_pp["stop_loss"]) if _pp["stop_loss"] > 0 else "—")
+                    pm3.metric("TP1", fmt_px(_pp["tp1"]) if _pp["tp1"] > 0 else "—")
+                    pm4.metric("TP2", fmt_px(_pp["tp2"]) if _pp["tp2"] > 0 else "—")
+                    st.caption(
+                        f"Margin: `₹{_pp['locked_margin_inr']:,.2f}` • Opened: `{_pp['opened_at'] or '—'}` • "
+                        f"Mode: `{_pp['tp1_order_id'] or 'STANDARD'}` • Lock: `{_lk_k}`"
+                    )
+                    pb1, pb2 = st.columns(2)
+                    pb1.button(
+                        f"View {_sym_p} Chart", icon=":material/candlestick_chart:",
+                        key=f"stg_view_chart_{_lk_k}", use_container_width=True,
+                        on_click=_switch_pair_and_nav, args=(_pr, "📈 Chart & Levels", None, None, _pp["strategy_id"]),
+                    )
+                    if pb2.button(f"Close Paper {_sym_p}", icon=":material/close:", key=f"stg_close_paper_{_lk_k}", use_container_width=True):
+                        _ok_cp, _msg_cp, _ = coindcx_engine.close_staging_paper_position(_lk_k, exit_reason="Manual Paper Close")
+                        get_cached_signals_scan.clear()
+                        if _ok_cp:
+                            st.session_state["_stg_paper_close_msg"] = _msg_cp
+                        else:
+                            st.error(_msg_cp)
+                        st.rerun(scope="app")
+            return
+
         pos_hdr_l, pos_hdr_r = st.columns([3.2, 1.1], vertical_alignment="center")
         with pos_hdr_l:
             _pos_sync_ts = float(coindcx_engine._ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0) or 0.0)
