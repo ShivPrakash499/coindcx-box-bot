@@ -1104,15 +1104,34 @@ elif not _is_experiment_env:
         coindcx_engine._fetch_coindcx_active_positions_sync()
         st.rerun()
 
-if not _is_staging_env and not _is_experiment_env and hasattr(coindcx_engine, "get_cached_external_daemon_status"):
-    _gcp_alive_ui, _gcp_hb_ui = coindcx_engine.get_cached_external_daemon_status(max_age_sec=240.0, deployment="main")
-    if _gcp_alive_ui:
-        _gcp_ts_lbl = str(_gcp_hb_ui.get("updated_ist") or "").replace(" IST", "")[-8:] or "Live"
-        st.sidebar.html(
-            f'<div style="font-size:0.76rem;color:{_sb_sub};margin:-4px 0 8px 0;">'
-            f'{ui_icons.orb_3d("bull", size=8)} <b style="color:{_sb_txt};">24/7 GCP Daemon:</b> Active ({_gcp_ts_lbl} IST)'
-            f'</div>'
+if not _is_staging_env and not _is_experiment_env:
+    if hasattr(coindcx_engine, "get_cached_external_daemon_status"):
+        _gcp_alive_ui, _gcp_hb_ui = coindcx_engine.get_cached_external_daemon_status(max_age_sec=240.0, deployment="main")
+        if _gcp_alive_ui:
+            _gcp_ts_lbl = str(_gcp_hb_ui.get("updated_ist") or "").replace(" IST", "")[-8:] or "Live"
+            _gcp_sha_lbl = str(_gcp_hb_ui.get("commit_sha") or "").strip()
+            _gcp_sha_txt = f" @ <code>{_gcp_sha_lbl}</code>" if _gcp_sha_lbl else ""
+            _gcp_st_lbl = "Updating..." if str(_gcp_hb_ui.get("status") or "").lower() == "updating" else "Active"
+            st.sidebar.html(
+                f'<div style="font-size:0.76rem;color:{_sb_sub};margin:-4px 0 4px 0;">'
+                f'{ui_icons.orb_3d("bull", size=8)} <b style="color:{_sb_txt};">24/7 GCP Daemon:</b> {_gcp_st_lbl}{_gcp_sha_txt} ({_gcp_ts_lbl} IST)'
+                f'</div>'
+            )
+    _disk_gcp_au = bool(coindcx_engine.get_autotrade_config().get("gcp_daemon_auto_update", True))
+
+    def _on_gcp_auto_update_toggle():
+        coindcx_engine.save_autotrade_config(
+            {"gcp_daemon_auto_update": bool(st.session_state.get("sidebar_gcp_auto_update_toggle", True))},
+            sync_sheet=True,
         )
+
+    st.sidebar.toggle(
+        "Auto-Update GCP VM (origin/main)",
+        value=_disk_gcp_au,
+        key="sidebar_gcp_auto_update_toggle",
+        on_change=_on_gcp_auto_update_toggle,
+        help="When ON, the 24/7 GCP VM checks origin/main every 5 minutes, syntax-verifies (auto-rolling back on error), and restarts automatically with zero SSH needed. Toggle OFF to pause VM updates.",
+    )
 
 if _is_staging_env:
     _w_withdrawn = float(wallet_data.get("withdrawn_inr", 0.0) or 0.0)

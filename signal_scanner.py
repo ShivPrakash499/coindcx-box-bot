@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -31,6 +33,125 @@ except Exception:
 
 
 _STOP_REQUESTED = False
+_AUTO_UPDATE_INTERVAL_SEC = 300.0
+_FAILED_UPDATE_SHAS: set[str] = set()
+_COMPILE_CHECK_FILES = (
+    "signal_scanner.py",
+    "coindcx_engine.py",
+    "strategies.py",
+    "signal_monitor.py",
+    "sheets_logger.py",
+)
+_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+
+
+def _is_self_update_allowed(repo_dir: str = ROOT_DIR) -> bool:
+    """Strictly restricts self-update resets to the production GCP VM install path (or explicit opt-in)."""
+    if str(os.getenv("COINDCX_ALLOW_SELF_UPDATE", "")).strip() == "1":
+        return True
+    try:
+        return os.path.realpath(repo_dir) == "/opt/coindcx-box-bot"
+    except Exception:
+        return False
+
+
+def _git_cmd(repo_dir: str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    cmd = ["git", "-c", f"safe.directory={repo_dir}", "-C", repo_dir, *args]
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+
+def check_and_apply_self_update(
+    branch: str = "main",
+    repo_dir: str = ROOT_DIR,
+    failed_shas: set[str] | None = None,
+    require_prod_path: bool = True,
+) -> dict:
+    """
+    Hands-free, rollback-safe self-updater for the 24/7 GCP VM daemon.
+    Compares local HEAD against `origin/<branch>` via `git ls-remote`; if a new commit exists:
+      1. Fetches `origin/<branch>`, checks whether `requirements-daemon.txt` changed.
+      2. Hard-resets to `origin/<branch>`.
+      3. Installs dependencies ONLY if `requirements-daemon.txt` changed.
+      4. Runs `py_compile` across core daemon modules; rolls back to `local_sha` on any error.
+    Returns status dict with `updated=True` only when verified and ready for systemd restart.
+    """
+    branch = str(branch or "main").strip()
+    if branch != "main":
+        return {"updated": False, "status": "unsupported_branch", "branch": branch}
+    if require_prod_path and not _is_self_update_allowed(repo_dir):
+        return {"updated": False, "status": "not_prod_host"}
+    bad_shas = failed_shas if failed_shas is not None else _FAILED_UPDATE_SHAS
+    try:
+        loc_r = _git_cmd(repo_dir, "rev-parse", "HEAD", timeout=10)
+        local_sha = loc_r.stdout.strip().lower()
+        if loc_r.returncode != 0 or not _SHA40_RE.match(local_sha):
+            return {"updated": False, "status": "local_sha_error", "error": (loc_r.stderr or "").strip()[:200]}
+
+        rem_r = _git_cmd(repo_dir, "ls-remote", "--heads", "origin", branch, timeout=20)
+        if rem_r.returncode != 0 or not rem_r.stdout.strip():
+            return {"updated": False, "status": "ls_remote_error", "error": (rem_r.stderr or "").strip()[:200]}
+        remote_sha = rem_r.stdout.strip().split()[0].lower()
+        if not _SHA40_RE.match(remote_sha):
+            return {"updated": False, "status": "bad_remote_sha", "remote_sha": remote_sha[:16]}
+        if remote_sha == local_sha:
+            return {"updated": False, "status": "up_to_date", "local_sha": local_sha[:7], "remote_sha": remote_sha[:7]}
+        if remote_sha in bad_shas:
+            return {"updated": False, "status": "skipped_failed_sha", "local_sha": local_sha[:7], "remote_sha": remote_sha[:7]}
+
+        f_r = _git_cmd(repo_dir, "fetch", "origin", branch, timeout=45)
+        if f_r.returncode != 0:
+            return {"updated": False, "status": "fetch_error", "error": (f_r.stderr or "").strip()[:200]}
+
+        diff_r = _git_cmd(repo_dir, "diff", "--name-only", local_sha, remote_sha, timeout=15)
+        req_changed = "requirements-daemon.txt" in (diff_r.stdout or "").splitlines()
+
+        co_r = _git_cmd(repo_dir, "checkout", branch, timeout=15)
+        if co_r.returncode != 0:
+            return {"updated": False, "status": "checkout_error", "error": (co_r.stderr or "").strip()[:200]}
+        rs_r = _git_cmd(repo_dir, "reset", "--hard", f"origin/{branch}", timeout=20)
+        if rs_r.returncode != 0:
+            return {"updated": False, "status": "reset_error", "error": (rs_r.stderr or "").strip()[:200]}
+
+        if req_changed:
+            req_path = os.path.join(repo_dir, "requirements-daemon.txt")
+            if os.path.exists(req_path):
+                pip_r = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "--quiet", "-r", req_path],
+                    capture_output=True, text=True, timeout=180,
+                )
+                if pip_r.returncode != 0:
+                    _git_cmd(repo_dir, "reset", "--hard", local_sha, timeout=20)
+                    bad_shas.add(remote_sha)
+                    return {
+                        "updated": False, "status": "pip_rollback",
+                        "local_sha": local_sha[:7], "remote_sha": remote_sha[:7],
+                        "error": (pip_r.stderr or pip_r.stdout or "").strip()[:200],
+                    }
+
+        chk_files = [os.path.join(repo_dir, fn) for fn in _COMPILE_CHECK_FILES if os.path.exists(os.path.join(repo_dir, fn))]
+        if chk_files:
+            comp_r = subprocess.run(
+                [sys.executable, "-m", "py_compile", *chk_files],
+                capture_output=True, text=True, timeout=45,
+            )
+            if comp_r.returncode != 0:
+                _git_cmd(repo_dir, "reset", "--hard", local_sha, timeout=20)
+                bad_shas.add(remote_sha)
+                return {
+                    "updated": False, "status": "compile_rollback",
+                    "local_sha": local_sha[:7], "remote_sha": remote_sha[:7],
+                    "error": (comp_r.stderr or comp_r.stdout or "").strip()[:200],
+                }
+
+        return {
+            "updated": True,
+            "status": "updated",
+            "local_sha": local_sha[:7],
+            "remote_sha": remote_sha[:7],
+            "req_installed": bool(req_changed),
+        }
+    except Exception as exc:
+        return {"updated": False, "status": "exception", "error": str(exc)[:200]}
 
 
 def _handle_stop_signal(signum, _frame):
@@ -179,6 +300,7 @@ def run_one_cycle(
                 autotrade_enabled=_auto_flag,
                 watch_pairs=watch_pairs,
                 status="running",
+                auto_update_enabled=bool(auto_cfg.get("gcp_daemon_auto_update", True)),
             )
     except Exception as exc:
         summary["error"] = str(exc)
@@ -218,6 +340,8 @@ def main():
     )
 
     cycle_num = 0
+    last_update_check_ts = 0.0
+    restarting_for_update = False
     while not _STOP_REQUESTED:
         cycle_num += 1
         t0 = time.time()
@@ -239,13 +363,46 @@ def main():
         )
         if args.once or _STOP_REQUESTED:
             break
+
+        # Hands-free auto-update (every 5 min when enabled via Sidebar toggle on production GCP VM)
+        if args.daemon and not args.dry_run and os.environ["APP_DEPLOYMENT_ID"] == "main":
+            if (time.time() - last_update_check_ts) >= _AUTO_UPDATE_INTERVAL_SEC:
+                last_update_check_ts = time.time()
+                try:
+                    import coindcx_engine as eng
+                    if bool(eng.get_autotrade_config().get("gcp_daemon_auto_update", True)):
+                        upd_res = check_and_apply_self_update(branch="main", repo_dir=ROOT_DIR)
+                        if upd_res.get("updated"):
+                            print(
+                                f"[GCP Auto-Update] Verified & updated {upd_res.get('local_sha')} -> "
+                                f"{upd_res.get('remote_sha')} (req_installed={upd_res.get('req_installed')}); "
+                                f"exiting cleanly for systemd restart...",
+                                flush=True,
+                            )
+                            eng.publish_external_daemon_heartbeat(
+                                host=args.host_label,
+                                deployment=os.environ["APP_DEPLOYMENT_ID"],
+                                autotrade_enabled=bool(summary.get("autotrade_enabled")),
+                                watch_pairs=summary.get("watch_pairs"),
+                                status="updating",
+                                commit_sha=str(upd_res.get("remote_sha") or ""),
+                                auto_update_enabled=True,
+                            )
+                            restarting_for_update = True
+                            break
+                        elif upd_res.get("status") not in ("up_to_date", "not_prod_host"):
+                            print(f"[GCP Auto-Update Notice] {upd_res}", flush=True)
+                except Exception as upd_exc:
+                    print(f"[GCP Auto-Update Error]: {upd_exc}", flush=True)
+
         sleep_rem = max(5.0, float(args.interval) - elapsed)
         deadline = time.time() + sleep_rem
         while not _STOP_REQUESTED and time.time() < deadline:
             time.sleep(min(2.0, max(0.2, deadline - time.time())))
 
-    # On graceful shutdown (e.g. systemctl stop/restart), publish status="stopped" so Streamlit failover activates immediately
-    if not args.dry_run and args.daemon:
+    # On graceful shutdown (e.g. systemctl stop/restart), publish status="stopped" so Streamlit failover activates immediately.
+    # Skip status="stopped" when exiting for self-update so Streamlit stays in warm standby during the 10s systemd restart.
+    if not args.dry_run and args.daemon and not restarting_for_update:
         try:
             import coindcx_engine as eng
             eng.publish_external_daemon_heartbeat(
@@ -257,7 +414,7 @@ def main():
             )
         except Exception:
             pass
-    print("[GCP Daemon] Stopped cleanly.", flush=True)
+    print("[GCP Daemon] Restarting onto updated commit..." if restarting_for_update else "[GCP Daemon] Stopped cleanly.", flush=True)
 
 
 if __name__ == "__main__":

@@ -4286,6 +4286,90 @@ def test_33_gcp_headless_daemon_heartbeat_and_lock_guard():
     for rel_p in ("requirements-daemon.txt", "scripts/install_gcp_daemon.sh", "scripts/update_gcp_daemon.sh"):
         assert os.path.exists(os.path.join(ROOT_DIR, rel_p)), f"Missing {rel_p}"
 
+    # 7. Hands-free GCP VM Self-Updater (Option B): config sync, prod-host guard, rollback & failed-SHA skip
+    import types
+    assert "gcp_daemon_auto_update" in eng._DURABLE_AUTOTRADE_KEYS
+    assert "gcp_daemon_auto_update" in eng._UI_SYNCED_AUTOTRADE_KEYS
+    assert eng.get_autotrade_config().get("gcp_daemon_auto_update", None) is True
+    assert "Auto-Update GCP VM (origin/main)" in app_src and "gcp_daemon_auto_update" in app_src
+
+    hb_upd = eng.build_external_daemon_heartbeat(
+        host="gcp_vm", deployment="main", autotrade_enabled=True,
+        status="updating", commit_sha="abc1234", auto_update_enabled=True,
+    )
+    assert hb_upd["commit_sha"] == "abc1234" and hb_upd["auto_update_enabled"] is True
+    with patch.object(sl, "load_live_account_sync_from_sheet", return_value={"ts": time.time(), "daemon_heartbeat": hb_upd}):
+        assert eng.is_external_daemon_active(max_age_sec=240.0, deployment="main")[0] is True
+
+    with patch.dict(os.environ, {"COINDCX_ALLOW_SELF_UPDATE": "0"}, clear=False):
+        assert scanner._is_self_update_allowed("/tmp/not_prod_dir") is False
+        assert scanner.check_and_apply_self_update(branch="main", repo_dir="/tmp/not_prod_dir")["status"] == "not_prod_host"
+    assert scanner.check_and_apply_self_update(branch="staging", require_prod_path=False)["status"] == "unsupported_branch"
+
+    sha_old = "1" * 40
+    sha_new = "2" * 40
+    # 7a. Already up to date -> zero fetch/reset
+    git_calls = []
+
+    def _fake_git_same(repo_dir, *g_args, timeout=30):
+        git_calls.append(g_args)
+        if g_args == ("rev-parse", "HEAD"):
+            return types.SimpleNamespace(returncode=0, stdout=sha_old + "\n", stderr="")
+        if g_args[:2] == ("ls-remote", "--heads"):
+            return types.SimpleNamespace(returncode=0, stdout=f"{sha_old}\trefs/heads/main\n", stderr="")
+        raise AssertionError(f"Unexpected git call when up to date: {g_args}")
+
+    with patch.object(scanner, "_git_cmd", side_effect=_fake_git_same):
+        res_same = scanner.check_and_apply_self_update(branch="main", repo_dir=ROOT_DIR, failed_shas=set(), require_prod_path=False)
+    assert res_same["updated"] is False and res_same["status"] == "up_to_date", res_same
+
+    # 7b. New commit with clean py_compile & unchanged requirements -> updated=True, no pip install
+    def _fake_git_upd(repo_dir, *g_args, timeout=30):
+        if g_args == ("rev-parse", "HEAD"):
+            return types.SimpleNamespace(returncode=0, stdout=sha_old + "\n", stderr="")
+        if g_args[:2] == ("ls-remote", "--heads"):
+            return types.SimpleNamespace(returncode=0, stdout=f"{sha_new}\trefs/heads/main\n", stderr="")
+        if g_args[:2] == ("diff", "--name-only"):
+            return types.SimpleNamespace(returncode=0, stdout="coindcx_engine.py\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    sub_calls = []
+
+    def _fake_sub_ok(cmd, **kw):
+        sub_calls.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    with patch.object(scanner, "_git_cmd", side_effect=_fake_git_upd), \
+         patch.object(scanner.subprocess, "run", side_effect=_fake_sub_ok):
+        res_ok = scanner.check_and_apply_self_update(branch="main", repo_dir=ROOT_DIR, failed_shas=set(), require_prod_path=False)
+    assert res_ok["updated"] is True and res_ok["remote_sha"] == sha_new[:7] and res_ok["req_installed"] is False, res_ok
+    assert all("pip" not in c for c in sub_calls), f"pip must not run when requirements-daemon.txt unchanged: {sub_calls}"
+
+    # 7c. New commit fails py_compile -> rolls back to sha_old & skips sha_new on retry!
+    rollback_calls = []
+    bad_set = set()
+
+    def _fake_git_rb(repo_dir, *g_args, timeout=30):
+        rollback_calls.append(g_args)
+        if g_args == ("rev-parse", "HEAD"):
+            return types.SimpleNamespace(returncode=0, stdout=sha_old + "\n", stderr="")
+        if g_args[:2] == ("ls-remote", "--heads"):
+            return types.SimpleNamespace(returncode=0, stdout=f"{sha_new}\trefs/heads/main\n", stderr="")
+        if g_args[:2] == ("diff", "--name-only"):
+            return types.SimpleNamespace(returncode=0, stdout="signal_scanner.py\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    def _fake_sub_fail(cmd, **kw):
+        return types.SimpleNamespace(returncode=1, stdout="", stderr="SyntaxError: bad syntax")
+
+    with patch.object(scanner, "_git_cmd", side_effect=_fake_git_rb), \
+         patch.object(scanner.subprocess, "run", side_effect=_fake_sub_fail):
+        res_rb = scanner.check_and_apply_self_update(branch="main", repo_dir=ROOT_DIR, failed_shas=bad_set, require_prod_path=False)
+        res_sk = scanner.check_and_apply_self_update(branch="main", repo_dir=ROOT_DIR, failed_shas=bad_set, require_prod_path=False)
+    assert res_rb["updated"] is False and res_rb["status"] == "compile_rollback", res_rb
+    assert ("reset", "--hard", sha_old) in rollback_calls, f"Must rollback to {sha_old}: {rollback_calls}"
+    assert res_sk["updated"] is False and res_sk["status"] == "skipped_failed_sha", res_sk
+
     print("  -> PASS: GCP 24/7 Headless Daemon, Direct Egress, Heartbeat Failover & No-Orphan Live Lock Guard verified!")
 
 

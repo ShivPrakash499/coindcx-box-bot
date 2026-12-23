@@ -659,21 +659,49 @@ def _trigger_bg_sheet_account_publish(wallet_data: dict | None = None, positions
     _threading.Thread(target=_pub_worker, daemon=True, name="CoinDCXSheetSyncPub").start()
 
 
+def get_git_commit_sha(short: bool = True, repo_dir: str | None = None) -> str:
+    """Returns the current local git commit SHA (cached per process to keep UI 0ms)."""
+    cache_key = "git_commit_sha_short" if short else "git_commit_sha_full"
+    cached = _PERSIST.get(cache_key)
+    if cached and not repo_dir:
+        return str(cached)
+    base_dir = repo_dir or os.path.dirname(os.path.abspath(__file__))
+    sha = ""
+    try:
+        import subprocess as _sp
+        args = ["git", "-c", f"safe.directory={base_dir}", "-C", base_dir, "rev-parse"]
+        if short:
+            args.append("--short")
+        args.append("HEAD")
+        res = _sp.run(args, capture_output=True, text=True, timeout=3)
+        if res.returncode == 0:
+            sha = res.stdout.strip()
+    except Exception:
+        sha = ""
+    if sha and not repo_dir:
+        _PERSIST[cache_key] = sha
+    return sha
+
+
 def build_external_daemon_heartbeat(
     host: str = "gcp_vm",
     deployment: str = "main",
     autotrade_enabled: bool = False,
     watch_pairs: list | None = None,
     status: str = "running",
+    commit_sha: str | None = None,
+    auto_update_enabled: bool | None = None,
 ) -> dict:
     """Builds a structured heartbeat dict stamped into `_Live_Account_Sync` by the 24/7 external GCP VM daemon."""
     import socket as _sock
     now_ts = time.time()
-    return {
+    sha_val = str(commit_sha if commit_sha is not None else get_git_commit_sha(short=True) or "").strip()
+    hb = {
         "host": str(host or "gcp_vm"),
         "hostname": _sock.gethostname(),
         "deployment": str(deployment or _get_deployment_id() or "main"),
         "daemon_version": int(_REQUIRED_DAEMON_VERSION),
+        "commit_sha": sha_val,
         "ts": round(now_ts, 2),
         "updated_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         "pid": int(os.getpid()),
@@ -681,6 +709,9 @@ def build_external_daemon_heartbeat(
         "autotrade_enabled": bool(autotrade_enabled),
         "watch_pairs": list(watch_pairs or []),
     }
+    if auto_update_enabled is not None:
+        hb["auto_update_enabled"] = bool(auto_update_enabled)
+    return hb
 
 
 def publish_external_daemon_heartbeat(
@@ -691,6 +722,8 @@ def publish_external_daemon_heartbeat(
     autotrade_enabled: bool = False,
     watch_pairs: list | None = None,
     status: str = "running",
+    commit_sha: str | None = None,
+    auto_update_enabled: bool | None = None,
 ) -> bool:
     """Synchronously publishes live wallet, positions, and external 24/7 daemon heartbeat to `_Live_Account_Sync`."""
     try:
@@ -701,6 +734,8 @@ def publish_external_daemon_heartbeat(
             autotrade_enabled=autotrade_enabled,
             watch_pairs=watch_pairs,
             status=status,
+            commit_sha=commit_sha,
+            auto_update_enabled=auto_update_enabled,
         )
         pinned_ip = str(_PERSIST.get("pinned_ip") or os.getenv("COINDCX_STATIC_IP", "") or "")
         return bool(_sl.save_live_account_sync_to_sheet(
@@ -5067,6 +5102,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "enabled",
     "box_autotrade_enabled",
     "manual_trade_enabled",
+    "gcp_daemon_auto_update",
     "recommended_autotrade_v3_migrated",
     "mtf_ema50_v2_eth_solo_migrated",
     "v37_clean_ui_migrated",
@@ -5999,6 +6035,7 @@ _UI_SYNCED_AUTOTRADE_KEYS = (
     "enabled",
     "box_autotrade_enabled",
     "manual_trade_enabled",
+    "gcp_daemon_auto_update",
     "email_alerts_enabled",
     "autotrade_strategy_mode",
     "max_concurrent_trades",
@@ -6129,6 +6166,7 @@ def get_autotrade_config() -> dict:
         "enabled": False,
         "box_autotrade_enabled": False,
         "manual_trade_enabled": False,
+        "gcp_daemon_auto_update": True,
         "paper_autotrade_enabled": True if _is_stg else False,
         "email_alerts_enabled": False if (_is_stg or _is_exp) else True,
         "paper_only": (_is_stg or _is_exp),
