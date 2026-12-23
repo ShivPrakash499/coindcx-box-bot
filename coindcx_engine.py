@@ -5997,6 +5997,7 @@ def _persist_autotrade_state_bg(cfg: dict, sync: bool = False) -> None:
 
 _UI_SYNCED_AUTOTRADE_KEYS = (
     "enabled",
+    "box_autotrade_enabled",
     "manual_trade_enabled",
     "email_alerts_enabled",
     "autotrade_strategy_mode",
@@ -6068,6 +6069,47 @@ def sync_durable_config_from_sheet(deployment_id: str | None = None, force: bool
     except Exception as _sc_e:
         print(f"[Sheet Config Pull Notice] ({dep_id}): {_sc_e}")
     return local_cfg
+
+
+def reconcile_local_locks_from_sheet_if_flat(deployment_id: str | None = None) -> list[str]:
+    """
+    Clears stale local UI live AutoTrade locks (locally only, without writing back to Google Sheets)
+    when BOTH CoinDCX positions (fresh < 120s) and remote `_AutoTrade_State[deployment_id]` confirm
+    zero open positions/locks. Only clears non-manual live locks older than 90s.
+    """
+    if is_staging_environment() or is_experiment_environment():
+        return []
+    dep_id = str(deployment_id or _get_deployment_id() or "main").strip()
+    if not dep_id:
+        return []
+    local_cfg = get_autotrade_config()
+    locks_map = _get_active_locks_map(local_cfg)
+    if not locks_map:
+        return []
+    cached_pos = _ACTIVE_POSITIONS_CACHE.get("data")
+    last_ok_ts = float(_ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0) or 0.0)
+    if not (isinstance(cached_pos, list) and len(cached_pos) == 0 and (time.time() - last_ok_ts) < 120.0):
+        return []
+    try:
+        import sheets_logger as _sl
+        remote = _sl.load_autotrade_state_from_sheet(dep_id)
+    except Exception:
+        return []
+    if not isinstance(remote, dict) or _get_active_locks_map(remote):
+        return []
+    now_r = time.time()
+    cleared: list[str] = []
+    for l_key, lk in list(locks_map.items()):
+        if not isinstance(lk, dict):
+            continue
+        is_manual_lk = bool(lk.get("is_manual", False)) or ("manual" in str(lk.get("mode") or "").lower())
+        if not bool(lk.get("is_live_exchange", False)) or is_manual_lk:
+            continue
+        lk_ts = float(lk.get("opened_ts", 0.0) or 0.0)
+        if lk_ts > 0 and (now_r - lk_ts) >= 90.0:
+            clear_autotrade_active_lock(l_key, sync_sheet=False, persist_sheet=False)
+            cleared.append(str(l_key))
+    return cleared
 
 
 def get_autotrade_config() -> dict:
@@ -6160,7 +6202,7 @@ def get_autotrade_config() -> dict:
     return default_cfg
 
 
-def save_autotrade_config(updates: dict, sync_sheet: bool = False) -> dict:
+def save_autotrade_config(updates: dict, sync_sheet: bool = False, persist_sheet: bool = True) -> dict:
     """Saves updated AutoTrade settings to .cache/autotrade_config.json without triggering any API calls."""
     cfg = get_autotrade_config()
     updates = dict(updates or {})
@@ -6172,7 +6214,7 @@ def save_autotrade_config(updates: dict, sync_sheet: bool = False) -> dict:
             updates["active_trade_locks"] = cur_map
         # Note: passing active_trade_lock=None without active_trade_locks must NOT wipe multi-slot active_trade_locks
         # (use clear_autotrade_active_lock() to remove individual/all locks safely).
-    durable_changed = any(k in updates and updates.get(k) != cfg.get(k) for k in _DURABLE_AUTOTRADE_KEYS)
+    durable_changed = bool(persist_sheet) and any(k in updates and updates.get(k) != cfg.get(k) for k in _DURABLE_AUTOTRADE_KEYS)
     cfg.update(updates)
     if durable_changed:
         _persist_autotrade_state_bg(cfg, sync=bool(sync_sheet))
@@ -6188,7 +6230,7 @@ def save_autotrade_config(updates: dict, sync_sheet: bool = False) -> dict:
     return cfg
 
 
-def clear_autotrade_active_lock(pair: str = None, sync_sheet: bool = False) -> dict:
+def clear_autotrade_active_lock(pair: str = None, sync_sheet: bool = False, persist_sheet: bool = True) -> dict:
     """Clears `pair` from `active_trade_locks` (or clears ALL active locks when `pair` is None)."""
     try:
         cfg = get_autotrade_config()
@@ -6216,10 +6258,14 @@ def clear_autotrade_active_lock(pair: str = None, sync_sheet: bool = False) -> d
             "active_trade_lock": next_primary,
             "active_trade_locks": locks_map,
             "history": hist[:30],
-        }, sync_sheet=bool(sync_sheet))
+        }, sync_sheet=bool(sync_sheet), persist_sheet=bool(persist_sheet))
     except Exception:
         pass
-    return save_autotrade_config({"active_trade_lock": None, "active_trade_locks": {}}, sync_sheet=bool(sync_sheet))
+    return save_autotrade_config(
+        {"active_trade_lock": None, "active_trade_locks": {}},
+        sync_sheet=bool(sync_sheet),
+        persist_sheet=bool(persist_sheet),
+    )
 
 
 _CANCEL_SENTINEL_OIDS = {
@@ -6761,7 +6807,7 @@ def register_app_trade_lock(
     hist.insert(0, {**lock_info, "status": "APP_API_LOCK_SET"})
     save_autotrade_config(
         {"active_trade_lock": lock_info, "active_trade_locks": locks_map, "history": hist[:30]},
-        sync_sheet=bool(is_paper_autotrade),
+        sync_sheet=bool(is_paper_autotrade or is_live_exchange),
     )
 
     if should_log_sheet:
@@ -7219,16 +7265,21 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
         _cached_p = _ACTIVE_POSITIONS_CACHE.get("data")
         _last_ok_p = float(_ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0))
         if isinstance(_cached_p, list) and (time.time() - _last_ok_p) < 120.0:
+            _now_ui = time.time()
+            _ext_lead_ok, _ = get_cached_external_daemon_status(max_age_sec=240.0, deployment="main")
             for _lp_k, _lk_v in list(locks_map.items()):
+                _lk_pair = str(_lk_v.get("pair") or str(_lp_k).split("::")[0])
                 _lk_ts = float(_lk_v.get("opened_ts", 0.0) or 0.0)
+                _lk_is_manual = bool(_lk_v.get("is_manual", False)) or ("manual" in str(_lk_v.get("mode") or "").lower())
+                _lk_min_age = ENTRY1_LIMIT_EXPIRY_SEC if bool(_lk_v.get("entry1_pending", False)) else 90.0
                 if (
                     bool(_lk_v.get("is_live_exchange", False))
-                    and not bool(_lk_v.get("entry1_pending", False))
+                    and not _lk_is_manual
                     and _lk_ts > 0
-                    and (time.time() - _lk_ts) >= 90
-                    and not any(p.get("pair") == _lp_k for p in _cached_p)
+                    and (_now_ui - _lk_ts) >= _lk_min_age
+                    and not any(isinstance(p, dict) and p.get("pair") == _lk_pair for p in _cached_p)
                 ):
-                    clear_autotrade_active_lock(_lp_k)
+                    clear_autotrade_active_lock(_lp_k, persist_sheet=not _ext_lead_ok)
                     locks_map.pop(_lp_k, None)
             if not locks_map and len(_cached_p) == 0:
                 return {"is_occupied": False, "has_active_trade": False, "active_pair": None, "active_pairs": [], "count": 0, "max_slots": _max_slots_eff, "source": "Slot Free (App Trade Closed on Exchange)"}

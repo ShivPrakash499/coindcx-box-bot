@@ -4124,13 +4124,15 @@ def test_33_gcp_headless_daemon_heartbeat_and_lock_guard():
             })
             remote_state = {
                 "enabled": True,
+                "box_autotrade_enabled": True,
                 "manual_trade_enabled": True,
                 "strategy_tuning": {"mtf_autotrade_universe": "top4_highbeta"},
                 "active_trade_locks": {},  # Sheet has empty locks -> local daemon lock must NOT be wiped!
             }
+            assert "box_autotrade_enabled" in eng._UI_SYNCED_AUTOTRADE_KEYS, "box_autotrade_enabled must sync to GCP VM daemon"
             with patch.object(sl, "load_autotrade_state_from_sheet", return_value=remote_state):
                 synced = eng.sync_durable_config_from_sheet(deployment_id="main", force=True)
-            assert synced.get("enabled") is True and synced.get("manual_trade_enabled") is True, synced
+            assert synced.get("enabled") is True and synced.get("box_autotrade_enabled") is True and synced.get("manual_trade_enabled") is True, synced
             assert synced.get("strategy_tuning", {}).get("mtf_autotrade_universe") == "top4_highbeta", synced
             assert "B-ETH_USDT" in eng._get_active_locks_map(synced), "Local daemon lock must NOT be clobbered by Sheet pull"
 
@@ -4179,6 +4181,80 @@ def test_33_gcp_headless_daemon_heartbeat_and_lock_guard():
                 eng.get_active_portfolio_trade_status(manage_exchange=True)
                 eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert "B-ETH_USDT" not in eng._get_active_locks_map(), "Lock must clear cleanly after CoinDCX confirms position closed"
+
+            # 4b. Stale entry1_pending live lock expiry on UI fast-path (manage_exchange=False) + no Sheet clobber when GCP leads
+            prev_pos_data = eng._ACTIVE_POSITIONS_CACHE.get("data")
+            prev_pos_ok = eng._ACTIVE_POSITIONS_CACHE.get("last_ok_ts")
+            prev_sess_v = eng._PERSIST.get("session_verified")
+            prev_sync_c = sl._SHEET_SYNC_CACHE.get("data")
+            try:
+                eng._PERSIST["session_verified"] = True
+                eng._ACTIVE_POSITIONS_CACHE["data"] = []
+                eng._ACTIVE_POSITIONS_CACHE["last_ok_ts"] = time.time()
+                sl._SHEET_SYNC_CACHE["data"] = {"ts": time.time(), "daemon_heartbeat": fresh_hb}
+
+                # Fresh pending limit order (10m old < 45m expiry) -> MUST stay locked!
+                fresh_pend_sol = {
+                    "pair": "B-SOL_USDT", "direction": "LONG", "strategy_id": "box_theory",
+                    "entry": 56.87, "stop_loss": 55.65, "tp1": 57.67, "tp2": 59.49,
+                    "entry1_pending": True, "is_live_exchange": True, "is_manual": False,
+                    "opened_ts": time.time() - 600.0,
+                }
+                eng.save_autotrade_config({"active_trade_locks": {"B-SOL_USDT": fresh_pend_sol}, "active_trade_lock": fresh_pend_sol}, persist_sheet=False)
+                st_fp = eng.get_active_portfolio_trade_status(manage_exchange=False)
+                assert st_fp["count"] == 1 and "B-SOL_USDT" in eng._get_active_locks_map(), st_fp
+
+                # Expired pending limit order (>45m old, 0 live pos) -> auto-expires cleanly WITHOUT overwriting Sheet!
+                stale_pend_sol = dict(fresh_pend_sol, opened_ts=time.time() - (eng.ENTRY1_LIMIT_EXPIRY_SEC + 300.0))
+                eng.save_autotrade_config({"active_trade_locks": {"B-SOL_USDT": stale_pend_sol}, "active_trade_lock": stale_pend_sol}, persist_sheet=False)
+                with patch.object(sl, "save_autotrade_state_to_sheet", return_value=True) as mock_save_ui:
+                    st_exp = eng.get_active_portfolio_trade_status(manage_exchange=False)
+                assert st_exp["count"] == 0 and "B-SOL_USDT" not in eng._get_active_locks_map(), st_exp
+                assert not mock_save_ui.called, "UI stale-lock expiry must NOT overwrite _AutoTrade_State while GCP daemon leads!"
+
+                # Expired pending order WITH a live matching CoinDCX position -> MUST NOT clear!
+                eng.save_autotrade_config({"active_trade_locks": {"B-SOL_USDT": stale_pend_sol}, "active_trade_lock": stale_pend_sol}, persist_sheet=False)
+                eng._ACTIVE_POSITIONS_CACHE["data"] = [{"pair": "B-SOL_USDT", "direction": "LONG", "quantity": 2.0}]
+                st_live_sol = eng.get_active_portfolio_trade_status(manage_exchange=False)
+                assert st_live_sol["count"] == 1 and "B-SOL_USDT" in eng._get_active_locks_map(), st_live_sol
+
+                # Manual pending lock (>45m old, 0 live pos) -> manual immunity MUST preserve it!
+                eng._ACTIVE_POSITIONS_CACHE["data"] = []
+                stale_man_sol = dict(stale_pend_sol, is_manual=True, mode="Manual Execution")
+                eng.save_autotrade_config({"active_trade_locks": {"B-SOL_USDT": stale_man_sol}, "active_trade_lock": stale_man_sol}, persist_sheet=False)
+                st_man = eng.get_active_portfolio_trade_status(manage_exchange=False)
+                assert st_man["count"] == 1 and "B-SOL_USDT" in eng._get_active_locks_map(), st_man
+
+                # 4c. reconcile_local_locks_from_sheet_if_flat clears stale local live lock ONLY when Sheet + CoinDCX both flat
+                stale_filled_sol = dict(fresh_pend_sol, entry1_pending=False, opened_ts=time.time() - 300.0)
+                eng.save_autotrade_config({"active_trade_locks": {"B-SOL_USDT": stale_filled_sol}, "active_trade_lock": stale_filled_sol}, persist_sheet=False)
+                # Remote Sheet still has a lock -> MUST NOT clear!
+                with patch.object(sl, "load_autotrade_state_from_sheet", return_value={"active_trade_locks": {"B-SOL_USDT": stale_filled_sol}}), \
+                     patch.object(sl, "save_autotrade_state_to_sheet", return_value=True) as mock_rec_save1:
+                    assert eng.reconcile_local_locks_from_sheet_if_flat("main") == []
+                    assert "B-SOL_USDT" in eng._get_active_locks_map() and not mock_rec_save1.called
+                # Remote Sheet empty + CoinDCX [] fresh -> clears locally with ZERO Sheet write!
+                with patch.object(sl, "load_autotrade_state_from_sheet", return_value={"active_trade_locks": {}}), \
+                     patch.object(sl, "save_autotrade_state_to_sheet", return_value=True) as mock_rec_save2:
+                    cleared_lks = eng.reconcile_local_locks_from_sheet_if_flat("main")
+                    assert cleared_lks == ["B-SOL_USDT"] and "B-SOL_USDT" not in eng._get_active_locks_map(), cleared_lks
+                    assert not mock_rec_save2.called, "reconcile_local_locks_from_sheet_if_flat must NOT echo back to Sheet!"
+
+                # 4d. Live register_app_trade_lock syncs synchronously to Google Sheet (`sync_sheet=True`)
+                with patch.object(sl, "save_autotrade_state_to_sheet", return_value=True) as mock_reg_save, \
+                     patch.object(sl, "log_trade_to_google_sheet", return_value=True):
+                    eng.register_app_trade_lock(
+                        pair="B-SOL_USDT", direction="LONG", entry=56.87, stop_loss=55.65,
+                        tp1=57.67, tp2=59.49, margin_inr=2500.0, leverage=5, qty1=2.08,
+                        mode="App/API Live AutoTrade (Entry 1 Limit Resting)", is_live_exchange=True,
+                        strategy_id="box_theory", entry1_pending=True,
+                    )
+                    assert mock_reg_save.called, "Live register_app_trade_lock must persist synchronously to _AutoTrade_State!"
+            finally:
+                eng._ACTIVE_POSITIONS_CACHE["data"] = prev_pos_data
+                eng._ACTIVE_POSITIONS_CACHE["last_ok_ts"] = prev_pos_ok
+                eng._PERSIST["session_verified"] = prev_sess_v
+                sl._SHEET_SYNC_CACHE["data"] = prev_sync_c
 
     # 5. signal_scanner.run_one_cycle runs under CryptoTradeAssistantDaemon_v38 thread name cleanly
     seen_thread_names = []

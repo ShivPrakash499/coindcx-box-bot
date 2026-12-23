@@ -251,7 +251,13 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                 if signal_monitor and not _is_exp_worker:
                     if _gcp_daemon_active:
                         # External 24/7 GCP VM daemon is active and leading AutoTrade on main;
-                        # keep Streamlit in warm standby so we never double-execute orders or emails.
+                        # keep Streamlit in warm standby so we never double-execute orders or emails,
+                        # and clear any stale local UI locks once Sheet + CoinDCX both confirm flat.
+                        try:
+                            if hasattr(coindcx_engine, "reconcile_local_locks_from_sheet_if_flat"):
+                                coindcx_engine.reconcile_local_locks_from_sheet_if_flat(deployment="main")
+                        except Exception:
+                            pass
                         time.sleep(60)
                         continue
                     if _is_stg_worker:
@@ -1651,7 +1657,7 @@ if _slot_status.get("is_occupied"):
         )
     )
     if st.sidebar.button("Release App Trade Lock", icon=":material/lock_open:", key="btn_clear_autotrade_lock", use_container_width=True):
-        coindcx_engine.clear_autotrade_active_lock()
+        coindcx_engine.clear_autotrade_active_lock(sync_sheet=True)
         st.rerun()
 elif _slot_cnt > 0:
     st.sidebar.html(
@@ -1665,7 +1671,7 @@ elif _slot_cnt > 0:
         )
     )
     if st.sidebar.button("Clear Saved Lock", icon=":material/lock_open:", key="btn_clear_autotrade_lock", use_container_width=True):
-        coindcx_engine.clear_autotrade_active_lock()
+        coindcx_engine.clear_autotrade_active_lock(sync_sheet=True)
         st.rerun()
 else:
     st.sidebar.html(
