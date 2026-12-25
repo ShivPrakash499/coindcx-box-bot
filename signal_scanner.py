@@ -197,19 +197,26 @@ def run_one_cycle(
         if not dry_run:
             eng.sync_durable_config_from_sheet(deployment_id=deployment, force=True)
 
-        # 2. Refresh live CoinDCX Futures wallet & open positions synchronously
+        # 2. Refresh live CoinDCX Futures wallet & open positions synchronously (Main live only)
         wallet_data = None
         positions_data = None
         if not dry_run:
-            wallet_data = eng._fetch_coindcx_futures_balance_sync()
-            positions_data = eng._fetch_coindcx_active_positions_sync(return_none_on_error=True)
-            summary["wallet_live"] = bool(isinstance(wallet_data, dict) and wallet_data.get("is_live_api"))
-            summary["open_positions"] = len(positions_data) if isinstance(positions_data, list) else -1
+            if eng.is_staging_environment():
+                wallet_data = eng.get_paper_wallet_snapshot()
+                positions_data = eng.get_staging_paper_positions()
+                summary["wallet_live"] = True
+                summary["open_positions"] = len(positions_data)
+            else:
+                wallet_data = eng._fetch_coindcx_futures_balance_sync()
+                positions_data = eng._fetch_coindcx_active_positions_sync(return_none_on_error=True)
+                summary["wallet_live"] = bool(isinstance(wallet_data, dict) and wallet_data.get("is_live_api"))
+                summary["open_positions"] = len(positions_data) if isinstance(positions_data, list) else -1
 
         # 3. Apply idempotent migrations (keeps headless daemon aligned with Streamlit UI)
         if not dry_run:
             if eng.is_staging_environment():
                 eng.migrate_staging_row2_fresh_start_if_needed()
+                eng.migrate_staging_3lakh_3slot_10x_if_needed()
                 eng.rebalance_staging_paper_wallet_if_due()
             else:
                 eng.migrate_main_row2_1coin_5x_if_needed()

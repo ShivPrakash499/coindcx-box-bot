@@ -1708,9 +1708,13 @@ def test_16_three_tier_main_staging_experiment_parity():
                 "autotrade_strategy_mode": "box_plus_ema50_200_regime",
             }
             with patch.object(sl, "load_main_live_setup_from_sheet", return_value=fake_main_setup):
-                ok_sy, msg_sy, cfg_sy = eng.sync_setup_from_main(reset_paper_wallet=True)
-                assert ok_sy and abs(float(cfg_sy["paper_wallet_inr"]) - 24423.86) < 0.01, (ok_sy, msg_sy, cfg_sy)
-                assert abs(float(cfg_sy["single_trade_margin_inr"]) - 8000.0) < 0.01
+                # Staging refuses to sync live Main wallet; Experiment mirrors Main cleanly
+                ok_stg_ref, msg_stg_ref, _ = eng.sync_setup_from_main(reset_paper_wallet=True)
+                assert not ok_stg_ref and "3,00,000" in msg_stg_ref, (ok_stg_ref, msg_stg_ref)
+                with patch.dict(os.environ, {"APP_ENV": "experiment"}):
+                    ok_sy, msg_sy, cfg_sy = eng.sync_setup_from_main(reset_paper_wallet=True)
+                    assert ok_sy and abs(float(cfg_sy["paper_wallet_inr"]) - 24423.86) < 0.01, (ok_sy, msg_sy, cfg_sy)
+                    assert abs(float(cfg_sy["single_trade_margin_inr"]) - 8000.0) < 0.01
 
             # Simulate paper wallet dropping by Rs.1,500 (> 5% of Rs.24,423.86 = Rs.1,221.19) -> MUST lock Staging AutoTrade!
             eng.save_autotrade_config({
@@ -1852,7 +1856,7 @@ def test_17_paper_trading_journal_fixes():
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 43, f"Expected v43, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 44, f"Expected v44, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -2607,44 +2611,42 @@ def test_22_open_orders_filtering_and_positions_cache_sync():
 
 
 def test_23_staging_row2_1coin_5x_daily_30k_reset():
-    print("[23/23] Verifying Staging Variation C (Row #2: 1-Coin Full Rs.30k @ 5x + 5% Daily Lock + Daily Morning Reset)...")
+    print("[23/23] Verifying Staging Fixed Rs.3,00,000 / 3-Slot / 10x + 5% Daily Lock + Once-Daily Flat-Only Reset...")
     import tempfile
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    # 1. Verify BOTH Main LIVE & Staging PAPER use Variation C (1-Slot / 100% Full Wallet / 5x)
+    # 1. Verify Main LIVE stays 1-Slot / 100% / 5x and Staging PAPER is 3-Slot / 1/3 / 10x
     with patch.dict(os.environ, {"APP_ENV": "main"}):
-        assert eng.get_effective_max_concurrent_trades() == 1
+        assert eng.get_effective_max_concurrent_trades({}) == 1
         assert abs(eng.get_effective_allocation_fraction() - 1.0) < 1e-6
         assert eng.get_effective_default_leverage() == 5
     with patch.dict(os.environ, {"APP_ENV": "staging"}):
-        assert eng.get_effective_max_concurrent_trades() == 1
-        assert abs(eng.get_effective_allocation_fraction() - 1.0) < 1e-6
-        assert eng.get_effective_default_leverage() == 5
+        assert eng.get_effective_max_concurrent_trades({}) == 3
+        assert abs(eng.get_effective_allocation_fraction() - (1.0 / 3.0)) < 1e-5
+        assert eng.get_effective_default_leverage() == 10
 
-    # 2. Full lifecycle on Staging: Fresh-Start Migration -> 1-Slot Full Rs.30k @ 5x -> 5% Daily Lock ->
+    # 2. Full lifecycle on Staging: 3L/3-Slot/10x Reset -> 5% Daily Lock ->
     #    Morning Profit Skim -> Morning Shortfall Top-Up -> Deferred Overnight Trade Close Reset
     with tempfile.TemporaryDirectory() as tmpdir:
         t_cfg = os.path.join(tmpdir, "autotrade_config.json")
         closed_logs = []
+        reset_logs = []
         with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
              patch.dict(os.environ, {"APP_ENV": "staging"}), \
              patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
              patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+             patch.object(sl, "log_staging_wallet_reset", side_effect=lambda d, **kw: reset_logs.append(d) or True), \
              patch.object(sl, "log_trade_closed", side_effect=lambda d, **kw: closed_logs.append(d) or True), \
              patch.object(eng, "place_coindcx_futures_order") as mock_live_order, \
              patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
              patch.object(eng, "fetch_live_ticker", return_value={"last_price": 70.0, "bid": 69.99, "ask": 70.01}), \
-             patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": True, "total_inr": 21500.0, "available_inr": 21500.0}), \
-             patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[
-                 {"pair": "B-BTC_USDT", "direction": "LONG", "active_pos": 0.1},
-                 {"pair": "B-ETH_USDT", "direction": "SHORT", "active_pos": -1.0},
-             ]):
+             patch.object(eng, "fetch_coindcx_futures_balance", side_effect=AssertionError("Staging must use paper wallet, never live wallet!")), \
+             patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
-            # Seed legacy 3-slot / 10x Staging state with 3 stale open locks
             eng.save_autotrade_config({
                 "paper_wallet_inr": 16775.89,
-                "leverage": 10,
+                "leverage": 5,
                 "fixed_risk_sizing_enabled": True,
                 "active_trade_locks": {
                     "B-SOL_USDT": {"pair": "B-SOL_USDT", "margin_inr": 5000.0, "is_live_exchange": False, "opened_ts": time.time()},
@@ -2653,24 +2655,24 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
                 },
             })
 
-            # 2a. One-time fresh-start migration clears legacy locks & sets Rs.30,000 / 5x / 1-Slot / fixed_risk=False
+            # 2a. Fresh reset clears legacy locks & sets Rs.3,00,000 / 3-Slot / 10x / Rs.1,00,000 margin
             mig_ran, cfg_m = eng.migrate_staging_row2_fresh_start_if_needed()
             assert mig_ran is True
-            assert abs(float(cfg_m["paper_wallet_inr"]) - 30000.0) < 0.01
-            assert abs(float(cfg_m["single_trade_margin_inr"]) - 30000.0) < 0.01
-            assert int(cfg_m["leverage"]) == 5
+            assert abs(float(cfg_m["paper_wallet_inr"]) - 300000.0) < 0.01
+            assert abs(float(cfg_m["single_trade_margin_inr"]) - 100000.0) < 0.01
+            assert int(cfg_m["max_concurrent_trades"]) == 3
+            assert int(cfg_m["leverage"]) == 10
             assert cfg_m["fixed_risk_sizing_enabled"] is False
             assert eng._get_active_locks_map(cfg_m) == {}
-            assert cfg_m["staging_row2_30k_5x_migrated"] is True
-            # Second call is a no-op
+            assert cfg_m["staging_3lakh_3slot_10x_migrated"] is True
             mig_again, _ = eng.migrate_staging_row2_fresh_start_if_needed()
             assert mig_again is False
 
-            # 2b. Main's 2 live positions MUST NOT block Staging's 0/1 paper slot!
+            # 2b. Staging slot status starts 0/3 free
             slot_0 = eng.get_active_portfolio_trade_status(manage_exchange=False)
-            assert slot_0["is_occupied"] is False and slot_0["max_slots"] == 1 and slot_0["count"] == 0, slot_0
+            assert slot_0["is_occupied"] is False and slot_0["max_slots"] == 3 and slot_0["count"] == 0, slot_0
 
-            # Execute Trade #1 (legacy full Rs.30,000 @ 5x check with v40 box_risk_pct=0.0 opt-out)
+            # Execute Trade #1 (with box_risk_pct=0.0 opt-out to test fixed Rs.1,00,000 slot margin)
             import strategies as _st_v23
             sig_sol = {
                 "signal": "SHORT", "strategy_id": "box_theory",
@@ -2680,62 +2682,51 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
             with _st_v23.strategy_tuning_override({"box_risk_pct": 0.0}):
                 ok1, msg1, meta1 = eng.execute_autotrade_two_entry_signal(pair="B-SOL_USDT", sig=sig_sol)
             assert ok1 and meta1.get("paper_mode") is True, (ok1, msg1)
-            assert abs(float(meta1["lock"]["margin_inr"]) - 30000.0) < 0.01, meta1["lock"]
-            assert int(meta1["lock"]["leverage"]) == 5, meta1["lock"]
+            assert abs(float(meta1["lock"]["margin_inr"]) - 100000.0) < 0.01, meta1["lock"]
+            assert int(meta1["lock"]["leverage"]) == 10, meta1["lock"]
             assert not mock_live_order.called, "Live order MUST NEVER be placed on Staging!"
-
-            # Slot is now 1/1 FULL
-            slot_1 = eng.get_active_portfolio_trade_status(manage_exchange=False)
-            assert slot_1["is_occupied"] is True and slot_1["count"] == 1 and slot_1["max_slots"] == 1, slot_1
-
-            # 2c. 2nd concurrent trade blocked (both at full margin AND even with partial margin by 1-Slot Guard!)
-            ok2_full, msg2_full, _ = eng.execute_autotrade_two_entry_signal(pair="B-AVAX_USDT", sig=sig_sol)
-            assert not ok2_full, (ok2_full, msg2_full)
-            # Even if lock used only Rs.5,000 (plenty of free margin), 1-Slot Guard MUST block Trade #2!
-            lks_small = eng._get_active_locks_map()
-            lks_small["B-SOL_USDT"]["margin_inr"] = 5000.0
-            eng.save_autotrade_config({"active_trade_locks": lks_small, "active_trade_lock": lks_small["B-SOL_USDT"]})
-            ok2_slot, msg2_slot, _ = eng.execute_autotrade_two_entry_signal(pair="B-AVAX_USDT", sig=sig_sol, single_trade_margin_inr=5000.0)
-            assert not ok2_slot and ("1/1 active" in msg2_slot or "1-Slot" in msg2_slot), (ok2_slot, msg2_slot)
             eng.clear_autotrade_active_lock("B-SOL_USDT")
 
-            # 2d. 5% Daily Loss Lock triggers at -Rs.1,500 on Rs.30,000 wallet
+            # 2d. 5% Daily Loss Lock triggers at -Rs.15,000 on Rs.3,00,000 wallet
             today_d = eng.get_box_trading_day_str()
             eng.save_autotrade_config({
-                "paper_wallet_inr": 28450.0,
-                "paper_daily_start_wallet": {"date": today_d, "inr": 30000.0},
+                "paper_wallet_inr": 284500.0,
+                "paper_daily_start_wallet": {"date": today_d, "inr": 300000.0},
             })
             hit_5, msg_5, info_5 = eng.check_live_daily_loss_stop(eng.get_paper_wallet_snapshot())
-            assert hit_5 and abs(float(info_5["limit_inr"]) - 1500.0) < 0.01, (hit_5, msg_5, info_5)
+            assert hit_5 and abs(float(info_5["limit_inr"]) - 15000.0) < 0.01, (hit_5, msg_5, info_5)
 
-            # 2e. Morning Rebalance — Profit Skim (Rs.34,200 -> Rs.30,000, Withdrawn += Rs.4,200)
+            # 2e. Morning Rebalance — Profit Skim (Rs.3,42,000 -> Rs.3,00,000, Withdrawn += Rs.42,000)
             eng.save_autotrade_config({
-                "paper_wallet_inr": 34200.0,
+                "paper_wallet_inr": 342000.0,
                 "paper_last_reset_date": "2026-12-05",
                 "daily_loss_stop_hit": "",
             })
             rb_ok1, rb_msg1, cfg_rb1 = eng.rebalance_staging_paper_wallet_if_due(today_override="2026-12-06")
-            assert rb_ok1 and abs(float(cfg_rb1["paper_wallet_inr"]) - 30000.0) < 0.01, (rb_ok1, rb_msg1, cfg_rb1)
-            assert abs(float(cfg_rb1["paper_withdrawn_inr"]) - 4200.0) < 0.01
+            assert rb_ok1 and abs(float(cfg_rb1["paper_wallet_inr"]) - 300000.0) < 0.01, (rb_ok1, rb_msg1, cfg_rb1)
+            assert abs(float(cfg_rb1["paper_withdrawn_inr"]) - 42000.0) < 0.01
             snap_rb1 = eng.get_paper_wallet_snapshot(cfg_rb1)
-            assert abs(float(snap_rb1["net_pnl_inr"]) - 4200.0) < 0.01, snap_rb1
+            assert abs(float(snap_rb1["net_pnl_inr"]) - 42000.0) < 0.01, snap_rb1
+            # Same-day second call is a no-op (strictly once per day!)
+            rb_dup, _, _ = eng.rebalance_staging_paper_wallet_if_due(today_override="2026-12-06")
+            assert rb_dup is False
 
-            # 2f. Morning Rebalance — Shortfall Top-Up (Rs.28,200 locked -> Rs.30,000 unlocked, Top-Ups += Rs.1,800)
+            # 2f. Morning Rebalance — Shortfall Top-Up (Rs.2,82,000 locked -> Rs.3,00,000 unlocked, Top-Ups += Rs.18,000)
             eng.save_autotrade_config({
-                "paper_wallet_inr": 28200.0,
+                "paper_wallet_inr": 282000.0,
                 "daily_loss_stop_hit": "2026-12-06",
             })
             rb_ok2, rb_msg2, cfg_rb2 = eng.rebalance_staging_paper_wallet_if_due(today_override="2026-12-07")
-            assert rb_ok2 and abs(float(cfg_rb2["paper_wallet_inr"]) - 30000.0) < 0.01, (rb_ok2, rb_msg2, cfg_rb2)
-            assert abs(float(cfg_rb2["paper_topups_inr"]) - 1800.0) < 0.01
+            assert rb_ok2 and abs(float(cfg_rb2["paper_wallet_inr"]) - 300000.0) < 0.01, (rb_ok2, rb_msg2, cfg_rb2)
+            assert abs(float(cfg_rb2["paper_topups_inr"]) - 18000.0) < 0.01
             assert cfg_rb2["daily_loss_stop_hit"] == ""
             snap_rb2 = eng.get_paper_wallet_snapshot(cfg_rb2)
-            assert abs(float(snap_rb2["net_pnl_inr"]) - 2400.0) < 0.01, snap_rb2  # 4200 withdrawn - 1800 topups
+            assert abs(float(snap_rb2["net_pnl_inr"]) - 24000.0) < 0.01, snap_rb2  # 42000 withdrawn - 18000 topups
 
             # 2g. Deferred Morning Reset when overnight paper trade is open -> runs automatically on close!
             eng.register_app_trade_lock(
                 pair="B-SOL_USDT", direction="SHORT", entry=70.0, tp1=69.0, tp2=67.5, stop_loss=71.5,
-                margin_inr=30000.0, leverage=5, qty1=25.0, mode="Staging Paper AutoTrade (Live Market)",
+                margin_inr=100000.0, leverage=10, qty1=25.0, mode="Staging Paper AutoTrade (Live Market)",
                 is_live_exchange=False, strategy_id="box_theory",
             )
             _ov_lks = eng._get_active_locks_map()
@@ -2744,17 +2735,18 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
             rb_def_ok, rb_def_msg, cfg_def = eng.rebalance_staging_paper_wallet_if_due(today_override="2026-12-08")
             assert not rb_def_ok and cfg_def.get("paper_pending_morning_reset") is True, (rb_def_ok, rb_def_msg, cfg_def)
 
-            # Now overnight trade hits TP2 ($67.0) -> disable +10% early profit guard for this legacy TP2 deferred-reset check
+            # Now overnight trade hits TP2 ($67.0) -> auto-close triggers deferred reset to Rs.3,00,000!
             eng.save_autotrade_config({"daily_profit_target_pct": 0.0})
             with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 67.0}), \
                  patch.object(eng, "_check_recent_15m_tp1_touch_and_prev_hl", return_value=(False, None, None)):
                 mon_after = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon_after["is_occupied"] and mon_after["count"] == 0, mon_after
             cfg_final = eng.get_autotrade_config()
-            assert abs(float(cfg_final["paper_wallet_inr"]) - 30000.0) < 0.01, cfg_final
+            assert abs(float(cfg_final["paper_wallet_inr"]) - 300000.0) < 0.01, cfg_final
             assert cfg_final.get("paper_pending_morning_reset") is False
-            assert float(cfg_final["paper_withdrawn_inr"]) > 4200.0, cfg_final["paper_withdrawn_inr"]
+            assert float(cfg_final["paper_withdrawn_inr"]) > 42000.0, cfg_final["paper_withdrawn_inr"]
             assert len(closed_logs) == 1 and f"[STAGING PAPER | v{eng._REQUIRED_DAEMON_VERSION}]" in closed_logs[0]["exit_reason"], closed_logs
+            assert len(reset_logs) >= 3, reset_logs
 
     # 3. Verify Main LIVE one-time migration preserves enabled flag & live locks while upgrading to 5x + Full Wallet
     with tempfile.TemporaryDirectory() as tmp_m:
@@ -2864,6 +2856,7 @@ def test_24_ema50_200_5pct_disaster_sl_cap():
              patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": False, "total_inr": 30000.0, "available_inr": 30000.0}):
             eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
             eng.reset_staging_paper_wallet_fresh(30000.0, sync_sheet=False)
+            eng.save_autotrade_config({"autotrade_strategy_mode": "box_plus_ema50_200_regime"})
             ok_cap, msg_cap, meta_cap = eng.execute_autotrade_two_entry_signal(
                 pair="B-SOL_USDT",
                 sig={
@@ -3774,7 +3767,7 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
             with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1480.0}), \
                  patch.object(st_mod, "live_mtf_ema50_exit_check", return_value={"scale_out_50": True, "full_exit_1d": False, "be_sl": 1595.0, "reason": "2x 4H close"}):
                 st_half = eng.get_active_portfolio_trade_status(manage_exchange=True)
-                assert st_half["is_occupied"] is True
+                assert st_half["count"] == 1 and "B-ETH_USDT" in (st_half.get("active_pairs") or []), st_half
                 lk_after_half = eng._get_active_locks_map()["B-ETH_USDT"]
                 assert lk_after_half.get("scaled_out") is True and lk_after_half.get("tp1_hit") is True
                 assert abs(float(lk_after_half["runner_be_price"]) - 1595.0) < 0.1
@@ -4676,7 +4669,7 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 43
+    assert eng._REQUIRED_DAEMON_VERSION == 44
     assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
     assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
@@ -4841,7 +4834,7 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 43
+    assert eng._REQUIRED_DAEMON_VERSION == 44
     assert "v42_v1a_rule_ab_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert "mtf_sl_streak_state" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
@@ -5069,11 +5062,12 @@ def test_37_no_stale_hardcoded_labels():
         assert "2x ATR" in s_man and "1.5x" in s_man, s_man
 
     # 2. Zero hardcoded stale version labels in runtime string literals across all core UI/daemon modules
-    pat = re.compile(r"\b(?:v(?:23|27|33|37|39|40|41|42)|Row #2|Row2-5x-30k|Variation C|min `?18\.0`?|1-Coin • 5x)\b")
+    pat = re.compile(r"\b(?:v(?:23|27|33|37|39|40|41|42|43)|Row #2|Row2-5x-30k|Variation C|min `?18\.0`?|1-Coin • 5x)\b")
     ignore_sub = (
         "migrate_v", "backup/mtf-v38", "v37_clean_ui", "v42_v1a_rule_ab",
         "v41_mtf_auto", "v40_box_hardening", "v39_box_auto", "box_v23_manual_mode",
         "btn_view_v37_chart", "v39_box_migration", "v40_migration",
+        "v43_dual_autotrade", "staging_3lakh_",
     )
     violations = []
     for fn in ("app.py", "strategies.py", "coindcx_engine.py", "signal_monitor.py", "signal_scanner.py"):
@@ -5263,6 +5257,132 @@ def test_39_staging_paper_only_isolation():
     print("  -> PASS: Staging/Experiment Paper-Only Isolation (Zero Signed Live Calls, Paper Positions & Close) verified!")
 
 
+def test_40_staging_3lakh_3slot_10x_cleanup_and_journal_link():
+    print("[40/40] Verifying Staging Fixed Rs.3L/3-Slot/10x, Zero Live Sync, Once-Daily Reset, Resets Sheet & Journal Link...")
+    import tempfile
+    import coindcx_engine as eng
+    import sheets_logger as sl
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        reset_logs = []
+        closed_logs = []
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.dict(os.environ, {"APP_ENV": "staging"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_closed", side_effect=lambda d, **kw: closed_logs.append(d) or True), \
+             patch.object(sl, "log_staging_wallet_reset", side_effect=lambda d, **kw: reset_logs.append(d) or True), \
+             patch.object(eng, "_send_coindcx_signed_request", side_effect=AssertionError("Signed CoinDCX call MUST NEVER fire on Staging!")), \
+             patch.object(eng, "_try_load_sheet_account_bridge", side_effect=AssertionError("Live Sheet Bridge MUST NEVER load on Staging!")):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "paper_wallet_inr": 250000.0,
+                "paper_starting_wallet_inr": 30000.0,
+                "leverage": 5,
+                "max_concurrent_trades": 1,
+                "staging_3lakh_3slot_10x_migrated": False,
+                "active_trade_locks": {
+                    "B-ETH_USDT": {
+                        "pair": "B-ETH_USDT", "direction": "LONG", "strategy_id": "mtf_ema50_1d_4h_1h",
+                        "entry": 2000.0, "stop_loss": 1900.0, "tp1": 2150.0, "tp2": 2300.0,
+                        "qty1": 0.5, "margin_inr": 100000.0, "leverage": 10, "is_live_exchange": False,
+                        "opened_at": "2026-12-25 10:00:00 IST", "opened_ts": time.time() - 600,
+                    }
+                },
+            })
+
+            # 1. Wallet balance calls return Paper Wallet only (zero live API / bridge calls)
+            bal_sync = eng._fetch_coindcx_futures_balance_sync()
+            bal_ui = eng.fetch_coindcx_futures_balance(force_refresh=True)
+            assert bal_sync.get("is_paper_wallet") is True and abs(float(bal_sync["total_inr"]) - 250000.0) < 0.01
+            assert bal_ui.get("is_paper_wallet") is True and abs(float(bal_ui["total_inr"]) - 250000.0) < 0.01
+
+            # 2. sync_setup_from_main refuses on Staging and succeeds on Experiment
+            ok_s_ref, _, _ = eng.sync_setup_from_main(reset_paper_wallet=False)
+            assert ok_s_ref is False
+            with patch.dict(os.environ, {"APP_ENV": "experiment"}), \
+                 patch.object(sl, "load_main_live_setup_from_sheet", return_value={
+                     "wallet_balance_inr": 45000.0, "single_trade_margin_inr": 15000.0,
+                     "user_custom_margin": True, "leverage": 5, "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+                 }):
+                ok_exp, _, _ = eng.sync_setup_from_main(reset_paper_wallet=False)
+                assert ok_exp is True
+
+            # 3. Migration defers wallet reset while open paper position exists
+            ran_m, cfg_m = eng.migrate_staging_3lakh_3slot_10x_if_needed()
+            assert ran_m is True
+            assert cfg_m["staging_3lakh_3slot_10x_migrated"] is True
+            assert cfg_m["max_concurrent_trades"] == 3 and cfg_m["leverage"] == 10
+            assert abs(float(cfg_m["single_trade_margin_inr"]) - 100000.0) < 0.01
+            assert cfg_m["paper_pending_morning_reset"] is True
+            assert abs(float(cfg_m["paper_wallet_inr"]) - 250000.0) < 0.01
+            assert len(reset_logs) == 0
+
+            # 4. Closing the last open paper position immediately triggers the queued reset to ₹3,00,000
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 2100.0}):
+                ok_cp, msg_cp, _ = eng.close_staging_paper_position("B-ETH_USDT", exit_reason="Test Close")
+            assert ok_cp and "Daily Reset:" in msg_cp, (ok_cp, msg_cp)
+            cfg_after = eng.get_autotrade_config()
+            assert abs(float(cfg_after["paper_wallet_inr"]) - 300000.0) < 0.01, cfg_after
+            assert cfg_after["paper_pending_morning_reset"] is False
+            assert len(reset_logs) == 1 and reset_logs[0]["wallet_after_inr"] == 300000.0
+            assert reset_logs[0]["max_slots"] == 3 and reset_logs[0]["leverage"] == 10
+
+            # 5. Calling rebalance again the same day does NOT reset a second time
+            rb_again, _, _ = eng.rebalance_staging_paper_wallet_if_due()
+            assert rb_again is False and len(reset_logs) == 1
+
+    # 6. Verify sheets_logger.fetch_all_sheet_trades populates sheet_url, live_trades_url, staging_trades_url & staging_wallet_resets
+    class _FakeWSUrl:
+        def __init__(self, wid, rows):
+            self.id = wid
+            self._rows = rows
+        def get_all_values(self):
+            return self._rows
+
+    class _FakeBookUrl:
+        id = "SHEET12345"
+        url = "https://docs.google.com/spreadsheets/d/SHEET12345"
+        def worksheet(self, name):
+            if name == "Live_Trades":
+                return _FakeWSUrl(101, [list(sl.LIVE_TRADES_HEADERS)])
+            if name == sl.STAGING_TRADES_SHEET_NAME:
+                return _FakeWSUrl(202, [list(sl.STAGING_TRADES_HEADERS)])
+            if name == sl.STAGING_WALLET_RESETS_SHEET_NAME:
+                return _FakeWSUrl(303, [
+                    list(sl.STAGING_WALLET_RESETS_HEADERS),
+                    ["2026-12-25", "2026-12-25 06:00:00 IST", "250000", "300000", "0", "50000", "0", "50000", "-50000", "3", "10x", "Initial reset"],
+                ])
+            return _FakeWSUrl(0, [])
+
+    class _FakeClientUrl:
+        def open(self, name):
+            return _FakeBookUrl()
+
+    with patch.object(sl, "_client", return_value=_FakeClientUrl()):
+        fd = sl.fetch_all_sheet_trades()
+        assert fd["ok"] is True
+        assert fd["sheet_url"] == "https://docs.google.com/spreadsheets/d/SHEET12345"
+        assert fd["live_trades_url"].endswith("#gid=101"), fd["live_trades_url"]
+        assert fd["staging_trades_url"].endswith("#gid=202"), fd["staging_trades_url"]
+        assert len(fd["staging_wallet_resets"]) == 1
+
+    # 7. Verify app.py UI markers for Paper trade PNL, Open Trade Journal, Staging Funds & Sidebar cleanup
+    with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
+        app_src = f_app.read()
+    for must_have in (
+        "PAPER TRADE PNL",
+        "Open Trade Journal",
+        "Staging Paper Funds & Daily",
+        "Staging_Wallet_Resets",
+        "migrate_staging_3lakh_3slot_10x_if_needed",
+    ):
+        assert must_have in app_src, f"Missing expected marker in app.py: {must_have}"
+    assert "Enable AutoTrade (Live CoinDCX) [DISABLED]" not in app_src, "Dead disabled Live CoinDCX toggle must be removed from Staging sidebar!"
+
+    print("  -> PASS: Staging Fixed Rs.3L/3-Slot/10x, Zero Live Sync, Once-Daily Reset, Resets Sheet & Journal Link verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -5311,6 +5431,7 @@ if __name__ == "__main__":
     test_37_no_stale_hardcoded_labels()
     test_38_v43_dual_autotrade_and_no_10pct_profit_guard()
     test_39_staging_paper_only_isolation()
+    test_40_staging_3lakh_3slot_10x_cleanup_and_journal_link()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

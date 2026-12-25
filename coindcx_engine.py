@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 43
+_REQUIRED_DAEMON_VERSION = 44
 _AUTOTRADE_SHORT_NAME = "MTF V1a"
 _MANUAL_BOX_VERSION = 40
 _MANUAL_SHORT_NAME = "Box Sweep"
@@ -637,6 +637,8 @@ def set_coindcx_proxy_url(proxy_url: str, sync_to_sheet: bool = True) -> str:
 
 def _trigger_bg_sheet_account_publish(wallet_data: dict | None = None, positions_data: list | None = None):
     """Publishes verified live CoinDCX wallet & positions to Crypto_Trades_Journal every 20s in a background thread."""
+    if _is_paper_only_env():
+        return
     if not _PERSIST.get("session_verified") or _PERSIST.get("using_sheet_bridge"):
         return
     now_s = time.time()
@@ -824,6 +826,8 @@ def _try_load_sheet_account_bridge(api_key: str, max_age_sec: float = 900.0) -> 
     When a server's GKE node rotates off the allowlisted NAT IP, loads the verified live wallet & positions
     (and any newly configured Static IP Proxy URL) from Crypto_Trades_Journal ('_Live_Account_Sync' tab).
     """
+    if _is_paper_only_env():
+        return None
     if not api_key:
         return None
     try:
@@ -1215,6 +1219,8 @@ def _get_saved_wallet_balance_default() -> float:
 
 def _fetch_coindcx_futures_balance_sync() -> dict:
     """Internal synchronous worker that fetches live wallet balance from CoinDCX Futures API."""
+    if is_staging_environment():
+        return get_paper_wallet_snapshot()
     usd_inr = get_coindcx_live_usdt_inr_rate()
     default_balance = _get_saved_wallet_balance_default()
     api_key, api_secret = _get_coindcx_credentials()
@@ -1403,6 +1409,8 @@ def _fetch_coindcx_futures_balance_sync() -> dict:
 
 def _trigger_bg_wallet_refresh():
     """Spawns a background daemon thread to refresh wallet balance without blocking the Streamlit UI."""
+    if _is_paper_only_env():
+        return
     now_ts = time.time()
     if _WALLET_BALANCE_CACHE.get("refreshing") and (now_ts - float(_WALLET_BALANCE_CACHE.get("refresh_start_ts", 0.0))) < 15.0:
         return
@@ -1427,6 +1435,8 @@ def fetch_coindcx_futures_balance(force_refresh: bool = False):
     Returns CoinDCX Futures wallet balance in 0ms from cache when available and refreshes asynchronously
     in the background when stale so Streamlit UI navigation never hangs on network retries.
     """
+    if is_staging_environment():
+        return get_paper_wallet_snapshot()
     api_key, _ = _get_coindcx_credentials()
     now_ts = time.time()
     cached_bal = _WALLET_BALANCE_CACHE.get("data")
@@ -1482,6 +1492,8 @@ def fetch_coindcx_futures_balance(force_refresh: bool = False):
 
 def _fetch_coindcx_active_positions_sync(return_none_on_error: bool = False) -> list | None:
     """Internal synchronous worker that fetches active open positions from CoinDCX Futures API."""
+    if _is_paper_only_env():
+        return []
     now_pos_ts = time.time()
     live_usdt_inr = get_coindcx_live_usdt_inr_rate()
     payload = {
@@ -1636,6 +1648,8 @@ def _fetch_coindcx_active_positions_sync(return_none_on_error: bool = False) -> 
 
 def _trigger_bg_positions_refresh():
     """Spawns a background daemon thread to refresh active positions without blocking the UI."""
+    if _is_paper_only_env():
+        return
     now_ts = time.time()
     if _ACTIVE_POSITIONS_CACHE.get("refreshing") and (now_ts - float(_ACTIVE_POSITIONS_CACHE.get("refresh_start_ts", 0.0))) < 15.0:
         return
@@ -1692,6 +1706,8 @@ def fetch_coindcx_active_positions(force_refresh: bool = False):
     Returns active CoinDCX Futures positions in 0ms from cache when warm, refreshing asynchronously
     in the background when stale so Streamlit UI navigation never blocks.
     """
+    if _is_paper_only_env():
+        return []
     if force_refresh:
         return _fetch_coindcx_active_positions_sync()
 
@@ -1854,6 +1870,8 @@ def fetch_coindcx_open_orders():
     Fetches open/pending futures orders (Limit, TP/SL, Untriggered) from CoinDCX Futures API.
     Filters out filled/cancelled/zero-remaining orders and deduplicates by order ID.
     """
+    if _is_paper_only_env():
+        return []
     base_payload = {
         "status": "open,partially_filled,untriggered",
         "page": "1",
@@ -1955,6 +1973,13 @@ def fetch_coindcx_futures_wallet_transactions(
     of the user's CoinDCX Futures Wallet history (covering INR & USDT Futures transfers, trade settlements,
     and funding fees). Cached for 180s in `_FUTURES_FUNDS_CACHE` unless `force_refresh=True`.
     """
+    if _is_paper_only_env():
+        return {
+            "ok": False,
+            "error": "Disabled in paper-only environment",
+            "transactions": [],
+            "spot_balances": [],
+        }
     now_ts = time.time()
     if (
         not force_refresh
@@ -4440,11 +4465,11 @@ TRADE_ALLOCATION_FRACTION = 1.0  # Variation C (Row #2): 100% single-slot full f
 MAX_CONCURRENT_TRADES = 1  # Variation C (Row #2): 1 coin at a time @ 5x + 5% Daily Lock
 DEFAULT_LEVERAGE = 5  # Variation C (Row #2): 5x leverage across Main LIVE & Staging PAPER
 
-# Staging Variation C ("Row #2 • Full ₹30k @ 5x + 5% Daily Lock + Daily Morning Reset"):
-STAGING_DAILY_RESET_WALLET_INR = 30000.0
-STAGING_MAX_CONCURRENT_TRADES = 1
-STAGING_ALLOCATION_FRACTION = 1.0
-STAGING_DEFAULT_LEVERAGE = 5
+# Staging Paper Trading defaults (Fixed ₹3,00,000 Wallet • 3 Slots • 10x Leverage • Daily Flat-Only Refresh):
+STAGING_DAILY_RESET_WALLET_INR = 300000.0
+STAGING_MAX_CONCURRENT_TRADES = 3
+STAGING_ALLOCATION_FRACTION = 1.0 / 3.0
+STAGING_DEFAULT_LEVERAGE = 10
 
 
 DEFAULT_DAILY_PROFIT_TARGET_PCT = 0.0   # Removed per user request (only Daily Loss Stop remains active)
@@ -5145,6 +5170,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "paper_last_reset_date",
     "paper_pending_morning_reset",
     "staging_row2_30k_5x_migrated",
+    "staging_3lakh_3slot_10x_migrated",
     "main_row2_1coin_5x_migrated",
     "main_box_fixed_rr_v1_migrated",
     "synced_from_main_at",
@@ -5289,7 +5315,7 @@ def get_staging_paper_positions(cfg: dict | None = None) -> list[dict]:
         is_long = direction in ("LONG", "BUY")
         entry_p = float(lk.get("entry", 0.0) or 0.0)
         m_inr = float(lk.get("margin_inr", 0.0) or 0.0)
-        lev_v = max(1, int(lk.get("leverage_used") or lk.get("leverage") or 5))
+        lev_v = max(1, int(lk.get("leverage_used") or lk.get("leverage") or STAGING_DEFAULT_LEVERAGE))
         qty_v = float(lk.get("qty1", 0.0) or 0.0)
         tp1_p = float(lk.get("tp1", 0.0) or 0.0)
         tp2_p = float(lk.get("tp2", tp1_p) or tp1_p)
@@ -5350,7 +5376,7 @@ def close_staging_paper_position(lock_key: str, exit_reason: str = "Manual Paper
     is_long = direction in ("LONG", "BUY")
     entry_p = float(lk.get("entry", 0.0) or 0.0)
     m_inr = float(lk.get("margin_inr", 0.0) or 0.0)
-    lev_v = max(1, int(lk.get("leverage_used") or lk.get("leverage") or 5))
+    lev_v = max(1, int(lk.get("leverage_used") or lk.get("leverage") or STAGING_DEFAULT_LEVERAGE))
     sid = str(lk.get("strategy_id") or "box_theory")
     tp1_p = float(lk.get("tp1", 0.0) or 0.0)
     tp2_p = float(lk.get("tp2", tp1_p) or tp1_p)
@@ -5414,7 +5440,16 @@ def close_staging_paper_position(lock_key: str, exit_reason: str = "Manual Paper
     except Exception as _lce:
         print(f"[Paper Close Log Notice]: {_lce}")
     clear_autotrade_active_lock(str(lock_key), sync_sheet=True)
-    return True, f"Paper {pair} closed @ ${exit_p:,.4f} | Net {'+' if net_inr >= 0 else ''}₹{net_inr:,.2f} ({roe_v:+.2f}% ROE) | Wallet ₹{pw_after:,.2f}", net_inr
+    _rb_note = ""
+    try:
+        if is_staging_environment():
+            _rb_ran, _rb_msg, _rb_cfg = rebalance_staging_paper_wallet_if_due()
+            if _rb_ran:
+                pw_after = float(_rb_cfg.get("paper_wallet_inr", pw_after) or pw_after)
+                _rb_note = f" | Daily Reset: {_rb_msg}"
+    except Exception:
+        pass
+    return True, f"Paper {pair} closed @ ${exit_p:,.4f} | Net {'+' if net_inr >= 0 else ''}₹{net_inr:,.2f} ({roe_v:+.2f}% ROE) | Wallet ₹{pw_after:,.2f}{_rb_note}", net_inr
 
 
 def reset_staging_paper_wallet_fresh(
@@ -5422,23 +5457,26 @@ def reset_staging_paper_wallet_fresh(
     sync_sheet: bool = True,
 ) -> dict:
     """
-    Resets Staging Paper Trading cleanly to Variation C ('Row #2 • Full ₹30k @ 5x + 5% Daily Lock'):
+    Resets Staging Paper Trading cleanly to Fixed ₹3,00,000 Paper Wallet • 3 Slots • 10x Leverage:
       - Clears all open paper trade locks (`active_trade_lock` / `active_trade_locks`)
-      - Sets paper wallet & single-trade margin to ₹30,000 (100% 1-slot allocation)
-      - Sets leverage to 5x, fixed_risk_sizing_enabled=False, autotrade_strategy_mode='box_plus_ema50_200_regime'
-      - Resets withdrawn/topups/realized PnL to ₹0 and clears any 5% daily loss lock.
+      - Sets paper wallet to ₹3,00,000 and single-trade margin to ₹1,00,000 (1/3rd per slot)
+      - Sets max_concurrent_trades=3, leverage=10x, fixed_risk_sizing_enabled=False
+      - Resets withdrawn/topups/realized PnL to ₹0 and clears any daily loss lock.
     """
     today = get_box_trading_day_str()
     tgt = round(float(target_inr or STAGING_DAILY_RESET_WALLET_INR), 2)
+    slot_margin = round(tgt * STAGING_ALLOCATION_FRACTION, 2)
     updates = {
         "enabled": False,
         "paper_autotrade_enabled": True,
+        "box_autotrade_enabled": True,
         "paper_only": True,
-        "autotrade_strategy_mode": "box_plus_ema50_200_regime",
+        "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
         "regime_mode_migrated_v33": True,
         "fixed_risk_sizing_enabled": False,
+        "max_concurrent_trades": STAGING_MAX_CONCURRENT_TRADES,
         "wallet_balance_inr": tgt,
-        "single_trade_margin_inr": tgt,
+        "single_trade_margin_inr": slot_margin,
         "user_custom_margin": False,
         "leverage": STAGING_DEFAULT_LEVERAGE,
         "paper_wallet_inr": tgt,
@@ -5455,14 +5493,34 @@ def reset_staging_paper_wallet_fresh(
         "active_trade_lock": None,
         "active_trade_locks": {},
         "staging_row2_30k_5x_migrated": True,
+        "staging_3lakh_3slot_10x_migrated": True,
     }
-    return save_autotrade_config(updates, sync_sheet=sync_sheet)
+    saved = save_autotrade_config(updates, sync_sheet=sync_sheet)
+    if sync_sheet:
+        try:
+            import sheets_logger as _sl_rst
+            _sl_rst.log_staging_wallet_reset({
+                "reset_date": today,
+                "wallet_before_inr": round(float(get_autotrade_config().get("paper_wallet_inr", tgt) or tgt), 2),
+                "wallet_after_inr": tgt,
+                "skimmed_inr": 0.0,
+                "topup_inr": 0.0,
+                "withdrawn_total_inr": 0.0,
+                "topups_total_inr": 0.0,
+                "net_pnl_inr": 0.0,
+                "max_slots": STAGING_MAX_CONCURRENT_TRADES,
+                "leverage": STAGING_DEFAULT_LEVERAGE,
+                "notes": "Fresh Manual Reset",
+            })
+        except Exception:
+            pass
+    return saved
 
 
 def migrate_staging_row2_fresh_start_if_needed() -> tuple[bool, dict]:
     """
-    One-time Staging migration to Variation C ('Row #2 • Full ₹30k @ 5x + 5% Daily Lock'):
-    clears any legacy 3-slot/10x open paper locks and starts fresh at ₹30,000 @ 5x (0/1 slot).
+    Legacy one-time Staging migration marker preserved for backward compatibility.
+    Superseded on Staging by `migrate_staging_3lakh_3slot_10x_if_needed()`.
     """
     if not is_staging_environment():
         return False, get_autotrade_config()
@@ -5470,6 +5528,76 @@ def migrate_staging_row2_fresh_start_if_needed() -> tuple[bool, dict]:
     if cfg.get("staging_row2_30k_5x_migrated"):
         return False, cfg
     saved = reset_staging_paper_wallet_fresh(STAGING_DAILY_RESET_WALLET_INR, sync_sheet=True)
+    return True, saved
+
+
+def migrate_staging_3lakh_3slot_10x_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent Staging migration to fixed ₹3,00,000 Paper Wallet • 3 Slots • 10x Leverage:
+      - If NO paper positions are open: immediately refreshes wallet to ₹3,00,000, sets 3 slots / 10x / ₹1,00,000 margin,
+        clears daily locks, sets `paper_last_reset_date = today`, and logs to `Staging_Wallet_Resets`.
+      - If ANY paper position is open: keeps open paper positions & current wallet intact and queues
+        `paper_pending_morning_reset = True` so the wallet refreshes to ₹3,00,000 as soon as all positions close.
+    """
+    if not is_staging_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("staging_3lakh_3slot_10x_migrated"):
+        return False, cfg
+    today = get_box_trading_day_str()
+    tgt = round(float(STAGING_DAILY_RESET_WALLET_INR), 2)
+    slot_margin = round(tgt * STAGING_ALLOCATION_FRACTION, 2)
+    locks_map = _get_active_locks_map(cfg)
+    open_paper_locks = [
+        p for p, lk in locks_map.items()
+        if isinstance(lk, dict) and not lk.get("is_live_exchange")
+    ]
+    updates = {
+        "enabled": False,
+        "paper_only": True,
+        "max_concurrent_trades": STAGING_MAX_CONCURRENT_TRADES,
+        "leverage": STAGING_DEFAULT_LEVERAGE,
+        "user_custom_margin": False,
+        "single_trade_margin_inr": slot_margin,
+        "paper_starting_wallet_inr": tgt,
+        "staging_3lakh_3slot_10x_migrated": True,
+    }
+    if open_paper_locks:
+        updates["paper_pending_morning_reset"] = True
+        saved = save_autotrade_config(updates, sync_sheet=True)
+        return True, saved
+
+    cur_pw = round(float(cfg.get("paper_wallet_inr", tgt) or tgt), 2)
+    withdrawn = round(float(cfg.get("paper_withdrawn_inr", 0.0) or 0.0), 2)
+    topups = round(float(cfg.get("paper_topups_inr", 0.0) or 0.0), 2)
+    updates.update({
+        "paper_wallet_inr": tgt,
+        "wallet_balance_inr": tgt,
+        "paper_daily_start_wallet": {"date": today, "inr": tgt},
+        "paper_last_reset_date": today,
+        "paper_pending_morning_reset": False,
+        "daily_loss_stop_hit": "",
+        "daily_session_locked_day": "",
+        "daily_session_locked_reason": "",
+    })
+    saved = save_autotrade_config(updates, sync_sheet=True)
+    try:
+        import sheets_logger as _sl_mig
+        _sl_mig.log_staging_wallet_reset({
+            "reset_date": today,
+            "wallet_before_inr": cur_pw,
+            "wallet_after_inr": tgt,
+            "skimmed_inr": round(cur_pw - tgt, 2) if cur_pw > tgt else 0.0,
+            "topup_inr": round(tgt - cur_pw, 2) if cur_pw < tgt else 0.0,
+            "withdrawn_total_inr": withdrawn,
+            "topups_total_inr": topups,
+            "net_pnl_inr": round((tgt + withdrawn) - (tgt + topups), 2),
+            "max_slots": STAGING_MAX_CONCURRENT_TRADES,
+            "leverage": STAGING_DEFAULT_LEVERAGE,
+            "notes": "Initial Migration to ₹3,00,000 / 3-Slot / 10x",
+        })
+    except Exception:
+        pass
     return True, saved
 
 
@@ -5888,15 +6016,21 @@ def rebalance_staging_paper_wallet_if_due(
     withdrawn = round(float(cfg.get("paper_withdrawn_inr", 0.0) or 0.0), 2)
     topups = round(float(cfg.get("paper_topups_inr", 0.0) or 0.0), 2)
     diff = round(cur_pw - tgt, 2)
+    skimmed_today = 0.0
+    topup_today = 0.0
     action_note = f"Wallet already at ₹{tgt:,.2f}"
     if diff > 0.01:
+        skimmed_today = diff
         withdrawn = round(withdrawn + diff, 2)
         action_note = f"Morning skim: withdrew +₹{diff:,.2f} profit -> Vault ₹{withdrawn:,.2f}; wallet reset to ₹{tgt:,.2f}"
     elif diff < -0.01:
         add_amt = round(-diff, 2)
+        topup_today = add_amt
         topups = round(topups + add_amt, 2)
         action_note = f"Morning top-up: added ₹{add_amt:,.2f} -> Total Top-Ups ₹{topups:,.2f}; wallet reset to ₹{tgt:,.2f}"
 
+    eff_slots = int(cfg.get("max_concurrent_trades") or STAGING_MAX_CONCURRENT_TRADES)
+    eff_lev = int(cfg.get("leverage") or STAGING_DEFAULT_LEVERAGE)
     updates = {
         "paper_wallet_inr": tgt,
         "wallet_balance_inr": tgt,
@@ -5905,21 +6039,48 @@ def rebalance_staging_paper_wallet_if_due(
         "paper_topups_inr": topups,
         "paper_last_reset_date": today,
         "paper_pending_morning_reset": False,
+        "max_concurrent_trades": eff_slots,
+        "leverage": eff_lev,
         "daily_loss_stop_hit": "",
         "daily_session_locked_day": "",
         "daily_session_locked_reason": "",
     }
     if not cfg.get("user_custom_margin"):
-        updates["single_trade_margin_inr"] = tgt
+        updates["single_trade_margin_inr"] = round(tgt * STAGING_ALLOCATION_FRACTION, 2)
     saved = save_autotrade_config(updates, sync_sheet=True)
+    try:
+        import sheets_logger as _sl_rb
+        start_pw = round(float(cfg.get("paper_starting_wallet_inr", tgt) or tgt), 2)
+        _sl_rb.log_staging_wallet_reset({
+            "reset_date": today,
+            "wallet_before_inr": cur_pw,
+            "wallet_after_inr": tgt,
+            "skimmed_inr": skimmed_today,
+            "topup_inr": topup_today,
+            "withdrawn_total_inr": withdrawn,
+            "topups_total_inr": topups,
+            "net_pnl_inr": round((tgt + withdrawn) - (start_pw + topups), 2),
+            "max_slots": eff_slots,
+            "leverage": eff_lev,
+            "notes": action_note,
+        })
+    except Exception:
+        pass
     return True, action_note, saved
 
 
 def sync_setup_from_main(reset_paper_wallet: bool = False) -> tuple[bool, str, dict]:
     """
     Mirrors Main's exact live setup (Funds/Wallet Balance, Single-Trade Margin, Leverage, and
-    Strategy Mode) from the shared Google Sheet into Staging (Paper Trading) or Experiment (Backtest Lab).
+    Strategy Mode) from the shared Google Sheet into Experiment (Backtest Lab).
+    Staging is strictly isolated with a fixed ₹3,00,000 Paper Wallet (3 slots • 10x) and never syncs from Main.
     """
+    if is_staging_environment():
+        return (
+            False,
+            "Staging uses a fixed ₹3,00,000 Paper Wallet (3 slots • 10x) and does not sync from Main live wallet.",
+            get_autotrade_config(),
+        )
     try:
         import sheets_logger as _sl
         main_setup = _sl.load_main_live_setup_from_sheet(force_refresh=True)
@@ -6223,7 +6384,7 @@ def get_autotrade_config() -> dict:
         "daily_loss_pct": DEFAULT_DAILY_LOSS_PCT,
         "session_risk_frac": DEFAULT_SESSION_RISK_FRAC,
         "wallet_balance_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else DEFAULT_WALLET_INR,
-        "single_trade_margin_inr": STAGING_DAILY_RESET_WALLET_INR if _is_stg else round(DEFAULT_WALLET_INR * _eff_alloc, 2),
+        "single_trade_margin_inr": round(STAGING_DAILY_RESET_WALLET_INR * _eff_alloc, 2) if _is_stg else round(DEFAULT_WALLET_INR * _eff_alloc, 2),
         "user_custom_margin": False,
         "leverage": STAGING_DEFAULT_LEVERAGE if _is_stg else DEFAULT_LEVERAGE,
         "one_crypto_at_a_time": True,
@@ -8882,12 +9043,11 @@ def execute_autotrade_two_entry_signal(
     is_exp_env = is_experiment_environment()
     staging_paper_only = is_staging_environment() or is_exp_env or bool(cfg.get("paper_only", False))
 
-    # Live & Staging-Paper 5% Daily Loss Stop + wallet-aware sizing (same guards on Staging as Main!)
-    _live_wallet_raw = fetch_coindcx_futures_balance()
+    # Live & Staging-Paper 5% Daily Loss Stop + wallet-aware sizing (never sync live wallet on Staging!)
     _wallet_now = (
-        get_paper_wallet_snapshot(cfg, _live_wallet_raw)
+        get_paper_wallet_snapshot(cfg)
         if is_staging_environment()
-        else _live_wallet_raw
+        else fetch_coindcx_futures_balance()
     )
     _stop_hit, _stop_msg, _stop_info = check_live_daily_loss_stop(_wallet_now)
     if _stop_hit:
@@ -11818,6 +11978,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "get_paper_wallet_snapshot": get_paper_wallet_snapshot,
             "reset_staging_paper_wallet_fresh": reset_staging_paper_wallet_fresh,
             "migrate_staging_row2_fresh_start_if_needed": migrate_staging_row2_fresh_start_if_needed,
+            "migrate_staging_3lakh_3slot_10x_if_needed": migrate_staging_3lakh_3slot_10x_if_needed,
             "migrate_main_row2_1coin_5x_if_needed": migrate_main_row2_1coin_5x_if_needed,
             "migrate_main_box_fixed_rr_if_needed": migrate_main_box_fixed_rr_if_needed,
             "migrate_recommended_autotrade_v3_if_needed": migrate_recommended_autotrade_v3_if_needed,
@@ -11883,16 +12044,17 @@ def _upgrade_all_in_memory_functions_and_disarm():
             except Exception:
                 pass
 
-    # Proactively warm live positions & wallet balance in background if not yet verified,
+    # Proactively warm live positions & wallet balance in background if not yet verified (Main live only),
     # or immediately publish verified live account state to Crypto_Trades_Journal so peer deployments stay synced!
-    if _PERSIST.get("session_verified") and not _PERSIST.get("using_sheet_bridge"):
-        _trigger_bg_sheet_account_publish(
-            wallet_data=_WALLET_BALANCE_CACHE.get("data"),
-            positions_data=_ACTIVE_POSITIONS_CACHE.get("data"),
-        )
-    if not _PERSIST.get("session_verified") or not _ACTIVE_POSITIONS_CACHE.get("data"):
-        _trigger_bg_wallet_refresh()
-        _trigger_bg_positions_refresh()
+    if not _is_paper_only_env():
+        if _PERSIST.get("session_verified") and not _PERSIST.get("using_sheet_bridge"):
+            _trigger_bg_sheet_account_publish(
+                wallet_data=_WALLET_BALANCE_CACHE.get("data"),
+                positions_data=_ACTIVE_POSITIONS_CACHE.get("data"),
+            )
+        if not _PERSIST.get("session_verified") or not _ACTIVE_POSITIONS_CACHE.get("data"):
+            _trigger_bg_wallet_refresh()
+            _trigger_bg_positions_refresh()
 
     try:
         import importlib as _il

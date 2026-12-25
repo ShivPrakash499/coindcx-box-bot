@@ -92,6 +92,100 @@ def log_failed_trade_diagnostic(trade: dict, return_details: bool = False):
 
 
 STAGING_TRADES_SHEET_NAME = "Staging_Trades"
+STAGING_WALLET_RESETS_SHEET_NAME = "Staging_Wallet_Resets"
+
+STAGING_WALLET_RESETS_HEADERS = [
+    "Reset Date (IST Box Day)",
+    "Timestamp (IST)",
+    "Wallet Before (INR)",
+    "Wallet After (INR)",
+    "Profit Skimmed (INR)",
+    "Top-Up Added (INR)",
+    "Cumulative Withdrawn (INR)",
+    "Cumulative Top-Ups (INR)",
+    "Net Paper PnL (INR)",
+    "Slots",
+    "Default Leverage",
+    "Notes",
+]
+
+_JOURNAL_URL_CACHE: dict = {"ts": 0.0, "sheet_url": "", "ws_urls": {}}
+
+
+def get_trade_journal_url(worksheet_name: str | None = None, force_refresh: bool = False) -> str:
+    """Returns a clickable Google Sheets URL to Crypto_Trades_Journal (or a specific worksheet tab)."""
+    env_url = os.getenv("GOOGLE_SHEET_URL", "").strip()
+    now_t = _time.time()
+    cached_base = str(_JOURNAL_URL_CACHE.get("sheet_url") or "")
+    ws_map = _JOURNAL_URL_CACHE.setdefault("ws_urls", {})
+    if not force_refresh and (now_t - float(_JOURNAL_URL_CACHE.get("ts", 0.0) or 0.0)) < 21600.0:
+        if worksheet_name and ws_map.get(worksheet_name):
+            return str(ws_map[worksheet_name])
+        if cached_base and not worksheet_name:
+            return cached_base
+
+    target_sheet = os.getenv("GOOGLE_SHEET_NAME", "Crypto_Trades_Journal")
+    try:
+        book = _client().open(target_sheet)
+        book_id = str(getattr(book, "id", "") or "").strip()
+        base_url = str(
+            getattr(book, "url", "")
+            or (f"https://docs.google.com/spreadsheets/d/{book_id}" if book_id else "")
+        ).strip()
+        if base_url:
+            _JOURNAL_URL_CACHE["sheet_url"] = base_url
+            _JOURNAL_URL_CACHE["ts"] = now_t
+        if worksheet_name:
+            try:
+                ws = book.worksheet(worksheet_name)
+                gid = getattr(ws, "id", None)
+                if book_id and gid is not None:
+                    tab_url = f"https://docs.google.com/spreadsheets/d/{book_id}/edit#gid={gid}"
+                    ws_map[worksheet_name] = tab_url
+                    return tab_url
+            except Exception:
+                pass
+        return base_url or env_url
+    except Exception:
+        if worksheet_name and ws_map.get(worksheet_name):
+            return str(ws_map[worksheet_name])
+        return cached_base or env_url
+
+
+def log_staging_wallet_reset(reset_info: dict, return_details: bool = False):
+    """Appends a once-a-day ₹3,00,000 Staging Paper Wallet refresh/rebalance record to 'Staging_Wallet_Resets'."""
+    target_sheet = os.getenv("GOOGLE_SHEET_NAME", "Crypto_Trades_Journal")
+    try:
+        book = _client().open(target_sheet)
+        ws = _get_ws(book, STAGING_WALLET_RESETS_SHEET_NAME)
+        vals = ws.get_all_values()
+        if not vals:
+            ws.append_row(STAGING_WALLET_RESETS_HEADERS)
+        elif len(vals[0]) < len(STAGING_WALLET_RESETS_HEADERS):
+            for col in range(len(vals[0]) + 1, len(STAGING_WALLET_RESETS_HEADERS) + 1):
+                ws.update_cell(1, col, STAGING_WALLET_RESETS_HEADERS[col - 1])
+        lev_raw = reset_info.get("leverage", 10)
+        lev_str = str(lev_raw) if str(lev_raw).endswith("x") else f"{lev_raw}x"
+        row = [
+            str(reset_info.get("reset_date", "")),
+            str(reset_info.get("timestamp") or _dt.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")),
+            reset_info.get("wallet_before_inr", ""),
+            reset_info.get("wallet_after_inr", ""),
+            reset_info.get("skimmed_inr", 0.0),
+            reset_info.get("topup_inr", 0.0),
+            reset_info.get("withdrawn_total_inr", 0.0),
+            reset_info.get("topups_total_inr", 0.0),
+            reset_info.get("net_pnl_inr", 0.0),
+            reset_info.get("max_slots", 3),
+            lev_str,
+            str(reset_info.get("notes", "")),
+        ]
+        ws.append_row(row)
+        msg = f"Logged staging wallet reset to '{STAGING_WALLET_RESETS_SHEET_NAME}'."
+        return (True, msg) if return_details else True
+    except Exception as e:
+        print(f"[!] Staging wallet reset log error: {e}")
+        return (False, str(e)) if return_details else False
 
 LIVE_TRADES_HEADERS = [
     "Timestamp (IST)", "Pair", "Direction", "Entry ($)",
@@ -178,7 +272,8 @@ def log_trade_to_google_sheet(trade_data: dict, return_details: bool = False, wo
                 sheet.update_cell(1, col, headers[col - 1])
 
         margin_val = trade_data.get("margin_inr", 100000)
-        leverage_val = f"{trade_data.get('leverage', 5)}x"
+        default_lev_sheet = 10 if is_stg_tab else 5
+        leverage_val = f"{trade_data.get('leverage', default_lev_sheet)}x"
 
         row = [
             trade_data["timestamp"],
@@ -600,10 +695,14 @@ def fetch_all_sheet_trades(sheet_name: str | None = None) -> dict:
     result = {
         "ok": False,
         "sheet_name": target_sheet,
+        "sheet_url": os.getenv("GOOGLE_SHEET_URL", "").strip(),
+        "live_trades_url": "",
+        "staging_trades_url": "",
         "error": None,
         "live_trades": [],
         "closed_trades": [],
         "staging_trades": [],
+        "staging_wallet_resets": [],
         "failed_diagnostics": [],
         "total_logged": 0,
         "total_closed": 0,
@@ -619,6 +718,27 @@ def fetch_all_sheet_trades(sheet_name: str | None = None) -> dict:
     }
     try:
         book = _client().open(target_sheet)
+        book_id = str(getattr(book, "id", "") or "").strip()
+        book_url = str(
+            getattr(book, "url", "")
+            or (f"https://docs.google.com/spreadsheets/d/{book_id}" if book_id else "")
+        ).strip()
+        if book_url:
+            result["sheet_url"] = book_url
+            _JOURNAL_URL_CACHE["sheet_url"] = book_url
+            _JOURNAL_URL_CACHE["ts"] = _time.time()
+
+        def _ws_url(title: str) -> str:
+            try:
+                ws_u = book.worksheet(title)
+                gid = getattr(ws_u, "id", None)
+                if book_id and gid is not None:
+                    u = f"https://docs.google.com/spreadsheets/d/{book_id}/edit#gid={gid}"
+                    _JOURNAL_URL_CACHE.setdefault("ws_urls", {})[title] = u
+                    return u
+            except Exception:
+                pass
+            return book_url
 
         def _read_ws_records(title: str) -> list[dict]:
             try:
@@ -642,11 +762,15 @@ def fetch_all_sheet_trades(sheet_name: str | None = None) -> dict:
         live_rows = _read_ws_records("Live_Trades")
         closed_rows = _read_ws_records("Closed_Trades")
         staging_rows = _read_ws_records(STAGING_TRADES_SHEET_NAME)
+        staging_reset_rows = _read_ws_records(STAGING_WALLET_RESETS_SHEET_NAME)
         failed_rows = _read_ws_records("Failed_Trade_Diagnostics")
 
+        result["live_trades_url"] = _ws_url("Live_Trades") if book_url else ""
+        result["staging_trades_url"] = _ws_url(STAGING_TRADES_SHEET_NAME) if book_url else ""
         result["live_trades"] = live_rows
         result["closed_trades"] = closed_rows
         result["staging_trades"] = staging_rows
+        result["staging_wallet_resets"] = staging_reset_rows
         result["failed_diagnostics"] = failed_rows
         result["total_logged"] = len(live_rows)
         result["total_closed"] = len(closed_rows)

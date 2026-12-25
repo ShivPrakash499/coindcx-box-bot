@@ -220,7 +220,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 43
+_DAEMON_VERSION = 44
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -241,12 +241,12 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     _gcp_daemon_active, _ = coindcx_engine.is_external_daemon_active(
                         max_age_sec=240.0, deployment="main"
                     )
-                if not _is_exp_worker:
+                if not _is_exp_worker and not _is_stg_worker:
                     if not coindcx_engine._PERSIST.get("session_verified") or (time.time() - float(coindcx_engine._WALLET_BALANCE_CACHE.get("ts", 0.0))) > 25.0:
                         coindcx_engine._fetch_coindcx_futures_balance_sync()
                     if (time.time() - float(coindcx_engine._ACTIVE_POSITIONS_CACHE.get("ts", 0.0))) > 25.0:
                         coindcx_engine._fetch_coindcx_active_positions_sync()
-                    if not _is_stg_worker and not _gcp_daemon_active:
+                    if not _gcp_daemon_active:
                         coindcx_engine._trigger_bg_sheet_account_publish()
                 if signal_monitor and not _is_exp_worker:
                     if _gcp_daemon_active:
@@ -262,6 +262,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                         continue
                     if _is_stg_worker:
                         coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
+                        coindcx_engine.migrate_staging_3lakh_3slot_10x_if_needed()
                         coindcx_engine.rebalance_staging_paper_wallet_if_due()
                     else:
                         coindcx_engine.migrate_main_row2_1coin_5x_if_needed()
@@ -399,12 +400,13 @@ def check_authentication():
 
     if st.session_state.get("authenticated", False):
         return True
-    # Keep non-blocking background cache warm without exposing API/slot status on the lock screen
-    try:
-        fetch_coindcx_futures_balance(force_refresh=False)
-        fetch_coindcx_active_positions(force_refresh=False)
-    except Exception:
-        pass
+    # Keep non-blocking background cache warm without exposing API/slot status on the lock screen (Main live only)
+    if not coindcx_engine.is_staging_environment() and not coindcx_engine.is_experiment_environment():
+        try:
+            fetch_coindcx_futures_balance(force_refresh=False)
+            fetch_coindcx_active_positions(force_refresh=False)
+        except Exception:
+            pass
 
     _pin_bg_uri = ui_icons.load_bg_data_uri(is_light=False, compact=False)
     _pin_bg_compact_uri = ui_icons.load_bg_data_uri(is_light=False, compact=True) or _pin_bg_uri
@@ -559,18 +561,28 @@ def get_cached_funding(pair):
     return fetch_futures_funding_rate(pair)
 
 def get_cached_balance():
+    if coindcx_engine.is_staging_environment():
+        return coindcx_engine.get_paper_wallet_snapshot()
     return fetch_coindcx_futures_balance(force_refresh=False)
-get_cached_balance.clear = lambda: coindcx_engine._trigger_bg_wallet_refresh()
+get_cached_balance.clear = lambda: (
+    None
+    if (coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment())
+    else coindcx_engine._trigger_bg_wallet_refresh()
+)
 
 def get_cached_positions():
-    if _is_staging_env or _is_experiment_env:
+    if coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment():
         return []
     return fetch_coindcx_active_positions(force_refresh=False)
-get_cached_positions.clear = lambda: (None if (_is_staging_env or _is_experiment_env) else coindcx_engine._trigger_bg_positions_refresh())
+get_cached_positions.clear = lambda: (
+    None
+    if (coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment())
+    else coindcx_engine._trigger_bg_positions_refresh()
+)
 
 @st.cache_data(ttl=10, show_spinner=False)
 def _get_cached_open_orders_v(_version: int = 0):
-    if _is_staging_env or _is_experiment_env:
+    if coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment():
         return []
     return fetch_coindcx_open_orders()
 
@@ -967,7 +979,7 @@ elif _is_staging_env:
         ui_icons.banner_3d_html(
             "ledger",
             f"STAGING PAPER — v{_DAEMON_VERSION} MTF V1a (All-Weather)",
-            f"staging branch • {strategy_registry.active_autotrade_summary()} • Daily 05:30 IST ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} reset → Staging_Trades.",
+            f"staging branch • ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} Paper Wallet • {coindcx_engine.STAGING_MAX_CONCURRENT_TRADES} Slots • {coindcx_engine.STAGING_DEFAULT_LEVERAGE}x • Daily 05:30 IST Reset → Staging_Trades.",
             tone="warning",
             is_light=_sb_is_light,
             compact=True,
@@ -994,6 +1006,7 @@ _sb_strategy_slot.html(
 wallet_data = dict(get_cached_balance() or {})
 if _is_staging_env:
     _stg_migrated, _ = coindcx_engine.migrate_staging_row2_fresh_start_if_needed()
+    _stg_3l_migrated, _ = coindcx_engine.migrate_staging_3lakh_3slot_10x_if_needed()
     _stg_rec_migrated, _ = coindcx_engine.migrate_recommended_autotrade_v3_if_needed()
     _stg_mtf_migrated, _ = coindcx_engine.migrate_mtf_ema50_v2_if_needed()
     _stg_clean_migrated, _ = coindcx_engine.migrate_v37_clean_ui_if_needed()
@@ -1010,9 +1023,10 @@ if _is_staging_env:
         st.session_state.pop("sidebar_mtf_universe", None)
         st.session_state.pop("sidebar_max_concurrent_trades", None)
         st.session_state.pop("sidebar_box_autotrade_toggle", None)
-    if _stg_migrated:
+    if _stg_migrated or _stg_3l_migrated:
         st.session_state.pop("sidebar_single_trade_margin_input", None)
         st.session_state.pop("sidebar_leverage_slider", None)
+        st.session_state.pop("sidebar_max_concurrent_trades", None)
     coindcx_engine.rebalance_staging_paper_wallet_if_due()
 elif not _is_experiment_env:
     _main_migrated, _ = coindcx_engine.migrate_main_row2_1coin_5x_if_needed(wallet_data)
@@ -1073,36 +1087,37 @@ _wallet_delta = (
 )
 st.sidebar.metric(_wallet_lbl, f"₹{wallet_data['total_inr']:,.2f}", _wallet_delta)
 
-if wallet_data.get("is_live_api") and coindcx_engine._PERSIST.get("session_verified"):
-    st.sidebar.html(
-        f'<div style="font-size:0.78rem;color:{_sb_sub};margin:2px 0 8px 0;">'
-        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Connected &amp; Ready'
-        f'</div>'
-    )
-elif not _is_experiment_env:
-    _api_err = wallet_data.get("api_error", "") or coindcx_engine._PERSIST.get("last_auth_error", "")
-    if _api_err:
+if not _is_staging_env and not _is_experiment_env:
+    if wallet_data.get("is_live_api") and coindcx_engine._PERSIST.get("session_verified"):
         st.sidebar.html(
             f'<div style="font-size:0.78rem;color:{_sb_sub};margin:2px 0 8px 0;">'
-            f'{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">CoinDCX API Notice:</b> <code>{_api_err}</code>'
+            f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Connected &amp; Ready'
             f'</div>'
         )
     else:
-        st.sidebar.html(
-            f'<div style="font-size:0.78rem;color:{_sb_sub};margin:2px 0 8px 0;">'
-            f'{ui_icons.orb_3d("cyan", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Pinning Cloud NAT session...'
-            f'</div>'
-        )
-    if st.sidebar.button("Reconnect & Refresh Live Wallet", icon=":material/refresh:", key="btn_rescan_coindcx_nat", use_container_width=True):
-        coindcx_engine._PERSIST["last_nat_probe_ts"] = 0.0
-        coindcx_engine._PERSIST["last_proxy_401_ts"] = 0.0
-        coindcx_engine._WALLET_BALANCE_CACHE["data"] = None
-        coindcx_engine._WALLET_BALANCE_CACHE["last_good_live"] = None
-        coindcx_engine._WALLET_BALANCE_CACHE["ts"] = 0.0
-        coindcx_engine._ACTIVE_POSITIONS_CACHE["data"] = None
-        coindcx_engine._fetch_coindcx_futures_balance_sync()
-        coindcx_engine._fetch_coindcx_active_positions_sync()
-        st.rerun()
+        _api_err = wallet_data.get("api_error", "") or coindcx_engine._PERSIST.get("last_auth_error", "")
+        if _api_err:
+            st.sidebar.html(
+                f'<div style="font-size:0.78rem;color:{_sb_sub};margin:2px 0 8px 0;">'
+                f'{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">CoinDCX API Notice:</b> <code>{_api_err}</code>'
+                f'</div>'
+            )
+        else:
+            st.sidebar.html(
+                f'<div style="font-size:0.78rem;color:{_sb_sub};margin:2px 0 8px 0;">'
+                f'{ui_icons.orb_3d("cyan", size=9)} <b style="color:{_sb_txt};">CoinDCX Live API:</b> Pinning Cloud NAT session...'
+                f'</div>'
+            )
+        if st.sidebar.button("Reconnect & Refresh Live Wallet", icon=":material/refresh:", key="btn_rescan_coindcx_nat", use_container_width=True):
+            coindcx_engine._PERSIST["last_nat_probe_ts"] = 0.0
+            coindcx_engine._PERSIST["last_proxy_401_ts"] = 0.0
+            coindcx_engine._WALLET_BALANCE_CACHE["data"] = None
+            coindcx_engine._WALLET_BALANCE_CACHE["last_good_live"] = None
+            coindcx_engine._WALLET_BALANCE_CACHE["ts"] = 0.0
+            coindcx_engine._ACTIVE_POSITIONS_CACHE["data"] = None
+            coindcx_engine._fetch_coindcx_futures_balance_sync()
+            coindcx_engine._fetch_coindcx_active_positions_sync()
+            st.rerun()
 
 if not _is_staging_env and not _is_experiment_env:
     if hasattr(coindcx_engine, "get_cached_external_daemon_status"):
@@ -1174,7 +1189,7 @@ elif _is_experiment_env:
         _sm_ok, _sm_txt = st.session_state.pop("_sb_main_sync_msg")
         (st.sidebar.success if _sm_ok else st.sidebar.warning)(_sm_txt)
 
-if not wallet_data.get("is_live_api"):
+if (not _is_staging_env) and (not wallet_data.get("is_live_api")):
     _manual_wallet_inr = st.sidebar.number_input(
         "Sync Wallet Balance (INR)",
         min_value=500.0,
@@ -1328,13 +1343,6 @@ if _is_experiment_env:
 elif _is_staging_env:
     if _auto_cfg.get("enabled"):
         _auto_cfg = coindcx_engine.save_autotrade_config({"enabled": False, "paper_autotrade_enabled": True})
-    st.sidebar.toggle(
-        "Enable AutoTrade (Live CoinDCX) [DISABLED]",
-        value=False,
-        disabled=True,
-        key="sidebar_live_autotrade_disabled_staging",
-        help="Live CoinDCX AutoTrade is disabled on Staging (staging branch). Only Paper AutoTrade is permitted on Staging.",
-    )
     _disk_paper_auto = bool(_auto_cfg.get("paper_autotrade_enabled", True))
 
     def _on_sidebar_paper_autotrade_change():
@@ -1586,6 +1594,7 @@ with _sb_strategy_slot:
             on_change=_on_sidebar_daily_loss_pct_change,
             help="Closes AutoTrade positions & locks day when realized/overall loss >= X% (0 = off). Note: the +10% daily profit exit guard has been removed.",
         ))
+daily_profit_pct_cfg = float(_saved_profit_pct)
 
 _live_regime_info = get_cached_market_regime()
 _active_mode_strats = [selected_autotrade_mode]
@@ -1727,61 +1736,66 @@ if _dl_blocked_sb:
                 compact=True,
             )
         )
-if st.sidebar.button(
-    "Unlock AutoTrade", icon=":material/lock_open:", key="btn_sidebar_unlock_autotrade",
-    type="primary" if _dl_blocked_sb else "secondary", use_container_width=True,
-    help=f"Unlocks AutoTrade when blocked until the 05:30 AM IST Box refresh (00:00 UTC) by the {_sb_auto_loss:g}% Daily Loss Stop by syncing today's start balance to your current Futures Wallet.",
-):
-    _new_ds = coindcx_engine.unlock_autotrade_daily_loss_stop(wallet_data)
-    st.session_state["_sb_autotrade_unlocked_msg"] = f"Unlocked! Start wallet synced to ₹{float(_new_ds['inr']):,.2f}"
-    get_cached_signals_scan.clear()
-    st.rerun()
+if _dl_blocked_sb or (not _is_staging_env and not _is_experiment_env):
+    if st.sidebar.button(
+        "Unlock AutoTrade", icon=":material/lock_open:", key="btn_sidebar_unlock_autotrade",
+        type="primary" if _dl_blocked_sb else "secondary", use_container_width=True,
+        help=f"Unlocks AutoTrade when blocked until the 05:30 AM IST Box refresh (00:00 UTC) by the {_sb_auto_loss:g}% Daily Loss Stop by syncing today's start balance to your current {'Paper' if _is_staging_env else 'Futures'} Wallet.",
+    ):
+        _new_ds = coindcx_engine.unlock_autotrade_daily_loss_stop(wallet_data)
+        st.session_state["_sb_autotrade_unlocked_msg"] = f"Unlocked! Start wallet synced to ₹{float(_new_ds['inr']):,.2f}"
+        get_cached_signals_scan.clear()
+        st.rerun()
 
 with st.sidebar.expander("Watchlist & Tools", expanded=False, icon=":material/tune:"):
     _saved_email_on = bool(_auto_cfg.get("email_alerts_enabled", False if (_is_staging_env or _is_experiment_env) else True))
-    if "monitor_on" not in st.session_state:
-        st.session_state["monitor_on"] = _saved_email_on
+    if not _is_staging_env and not _is_experiment_env:
+        if "monitor_on" not in st.session_state:
+            st.session_state["monitor_on"] = _saved_email_on
 
-    def _on_monitor_email_toggle_change():
-        new_em_val = bool(st.session_state.get("monitor_on", False))
-        coindcx_engine.save_autotrade_config({"email_alerts_enabled": new_em_val})
-        get_cached_signals_scan.clear()
+        def _on_monitor_email_toggle_change():
+            new_em_val = bool(st.session_state.get("monitor_on", False))
+            coindcx_engine.save_autotrade_config({"email_alerts_enabled": new_em_val})
+            get_cached_signals_scan.clear()
 
-    monitor_on = st.toggle(
-        "24/7 Email Alerts",
-        value=_saved_email_on,
-        key="monitor_on",
-        on_change=_on_monitor_email_toggle_change,
-        help="Persisted across logins & restarts. Defaults to OFF on Staging so Staging never sends duplicate emails alongside Main.",
-    )
+        monitor_on = st.toggle(
+            "24/7 Email Alerts",
+            value=_saved_email_on,
+            key="monitor_on",
+            on_change=_on_monitor_email_toggle_change,
+            help="Persisted across logins & restarts.",
+        )
+    else:
+        monitor_on = False
     monitor_strategy_ids = [strategy_registry.UI_AUTOTRADE_MODE]
     if box_autotrade_on and "box_theory" not in monitor_strategy_ids:
         monitor_strategy_ids.append("box_theory")
     _default_watch = list(coindcx_engine.HIGH_VOL_FUTURES_UNIVERSE)
     monitor_pairs = st.multiselect(
-        f"Manual Watchlist ({strategy_registry.active_manual_label()})",
+        f"Watchlist ({strategy_registry.active_manual_label()})",
         GLOBAL_FUTURES_PAIRS,
         default=[p for p in _default_watch if p in GLOBAL_FUTURES_PAIRS],
         key="monitor_pairs"
     )
-    if st.button("Send Test Email", icon=":material/mail:", key="btn_send_test_email", use_container_width=True):
-        test_ticker = get_cached_ticker(st.session_state.selected_pair)
-        ok, msg = send_test_trade_email(st.session_state.selected_pair, test_ticker.get("last_price", 100.0), margin_inr)
-        (st.success if ok else st.error)(msg)
-    if st.button("Test Google Sheet Log", icon=":material/description:", key="btn_test_sheet_sidebar", use_container_width=True):
-        ok, msg = log_trade_to_google_sheet({
-            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
-            "pair": st.session_state.selected_pair,
-            "signal": "BUY", "entry": 100.0, "stop_loss": 95.0, "tp1": 105.0, "tp2": 110.0,
-            "crypto_qty": 1.0, "margin_inr": margin_inr, "leverage": leverage,
-            "profit_tp1_inr": 500.0, "loss_sl_inr": 500.0
-        }, return_details=True)
-        (st.success if ok else st.error)(msg)
-    _seen_list = coindcx_engine._PERSIST.get("seen_coindcx_ips") or []
-    _pinned_ip_str = coindcx_engine._PERSIST.get("pinned_ip") or (", ".join(_seen_list) if _seen_list else "Scanning...")
-    _verified_badge = "Verified" if coindcx_engine._PERSIST.get("session_verified") else "Not Allowlisted"
-    st.caption(f"**Server Outbound IP(s):** `{_pinned_ip_str}` ({_verified_badge})")
-    st.caption("**Permanent Static IP Proxy:** `35.230.95.39` (Auto-Active)")
+    if not _is_staging_env and not _is_experiment_env:
+        if st.button("Send Test Email", icon=":material/mail:", key="btn_send_test_email", use_container_width=True):
+            test_ticker = get_cached_ticker(st.session_state.selected_pair)
+            ok, msg = send_test_trade_email(st.session_state.selected_pair, test_ticker.get("last_price", 100.0), margin_inr)
+            (st.success if ok else st.error)(msg)
+        if st.button("Test Google Sheet Log", icon=":material/description:", key="btn_test_sheet_sidebar", use_container_width=True):
+            ok, msg = log_trade_to_google_sheet({
+                "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+                "pair": st.session_state.selected_pair,
+                "signal": "BUY", "entry": 100.0, "stop_loss": 95.0, "tp1": 105.0, "tp2": 110.0,
+                "crypto_qty": 1.0, "margin_inr": margin_inr, "leverage": leverage,
+                "profit_tp1_inr": 500.0, "loss_sl_inr": 500.0
+            }, return_details=True)
+            (st.success if ok else st.error)(msg)
+        _seen_list = coindcx_engine._PERSIST.get("seen_coindcx_ips") or []
+        _pinned_ip_str = coindcx_engine._PERSIST.get("pinned_ip") or (", ".join(_seen_list) if _seen_list else "Scanning...")
+        _verified_badge = "Verified" if coindcx_engine._PERSIST.get("session_verified") else "Not Allowlisted"
+        st.caption(f"**Server Outbound IP(s):** `{_pinned_ip_str}` ({_verified_badge})")
+        st.caption("**Permanent Static IP Proxy:** `35.230.95.39` (Auto-Active)")
     if st.button("Lock Session", icon=":material/lock:", use_container_width=True):
         st.session_state.authenticated = False
         st.rerun()
@@ -2613,7 +2627,7 @@ for _sp in list(_slot_info.get("active_pairs") or []) + ([_slot_info.get("active
     if _sp in GLOBAL_FUTURES_PAIRS and _sp not in _active_pos_pairs:
         _active_pos_pairs.append(_sp)
 
-if not wallet_data.get("is_live_api"):
+if (not _is_staging_env) and (not _is_experiment_env) and not wallet_data.get("is_live_api"):
     coindcx_engine._trigger_bg_wallet_refresh()
     coindcx_engine._trigger_bg_positions_refresh()
 
@@ -2655,24 +2669,25 @@ with _top_nav_col:
 
 @st.fragment(run_every="30s")
 def render_unified_live_pnl_header():
+    _is_paper_hdr = bool(_is_staging_env or _is_experiment_env)
+    _pnl_tile_title = "PAPER TRADE PNL" if _is_paper_hdr else "TOTAL PNL"
     live_positions = (
         coindcx_engine.get_staging_paper_positions()
-        if (_is_staging_env or _is_experiment_env)
+        if _is_paper_hdr
         else (get_cached_positions() or [])
     )
     if live_positions:
         total_pnl_inr = sum(float(p.get("pnl_inr", 0.0) or 0.0) for p in live_positions)
         total_margin_inr = sum(float(p.get("locked_margin_inr", 0.0) or 0.0) for p in live_positions)
-        _hdr_pfx = "PAPER " if (_is_staging_env or _is_experiment_env) else ""
         if len(live_positions) == 1:
             p0 = live_positions[0]
             roe_pct = float(p0.get("roe_pct", 0.0) or 0.0)
-            pos_tag = f"{_hdr_pfx}{clean_sym(p0['pair'])} {p0['direction']} {p0['leverage']}x"
+            pos_tag = f"{clean_sym(p0['pair'])} {p0['direction']} {p0['leverage']}x"
             right_meta = f"Entry: {fmt_px(float(p0['entry_price']))}"
         else:
             roe_pct = (total_pnl_inr / total_margin_inr * 100.0) if total_margin_inr > 0 else 0.0
             syms_s = ", ".join(clean_sym(p["pair"]) for p in live_positions[:3])
-            pos_tag = f"{len(live_positions)} {_hdr_pfx.strip() or 'LIVE'} ({syms_s})"
+            pos_tag = f"{len(live_positions)} {'OPEN' if _is_paper_hdr else 'LIVE'} ({syms_s})"
             right_meta = f"Margin: ₹{total_margin_inr:,.0f}"
         pnl_col = "#10b981" if total_pnl_inr >= 0 else "#ef4444"
         pnl_sgn = "+" if total_pnl_inr >= 0 else ""
@@ -2681,7 +2696,7 @@ def render_unified_live_pnl_header():
             <div class="pro-card" style="border-color:{pnl_col};padding:8px 13px;">
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
                     <span style="font-weight:700;color:{pnl_col};font-size:0.74rem;display:inline-flex;align-items:center;gap:5px;">
-                        {ui_icons.orb_3d(orb_t, size=8)} TOTAL PNL • {pos_tag}
+                        {ui_icons.orb_3d(orb_t, size=8)} {_pnl_tile_title} • {pos_tag}
                     </span>
                     <span style="font-size:0.72rem;color:{subtext_color};">{right_meta}</span>
                 </div>
@@ -2717,7 +2732,7 @@ def render_unified_live_pnl_header():
                 <div class="pro-card" style="border-color:{pnl_col};padding:8px 13px;">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
                         <span style="font-weight:700;color:{pnl_col};font-size:0.74rem;display:inline-flex;align-items:center;gap:5px;">
-                            {ui_icons.orb_3d(orb_t, size=8)} TOTAL PNL • PAPER {p_sym} ({pos_dir})
+                            {ui_icons.orb_3d(orb_t, size=8)} {_pnl_tile_title} • {p_sym} ({pos_dir})
                         </span>
                         <span style="font-size:0.72rem;color:{subtext_color};">Entry: {fmt_px(entry_p)}</span>
                     </div>
@@ -2728,18 +2743,23 @@ def render_unified_live_pnl_header():
                 </div>
             """)
         else:
-            other_note = f"Wallet: ₹{wallet_data['total_inr']:,.2f} • AutoTrade: {'ON' if autotrade_on else 'OFF'}"
+            other_note = (
+                f"Paper Wallet: ₹{wallet_data['total_inr']:,.2f} • Paper AutoTrade: {'ON' if autotrade_on else 'OFF'}"
+                if _is_paper_hdr
+                else f"Wallet: ₹{wallet_data['total_inr']:,.2f} • AutoTrade: {'ON' if autotrade_on else 'OFF'}"
+            )
+            flat_sub = "(FLAT • No Open Paper Position)" if _is_paper_hdr else "(FLAT • No Open Position)"
             st.html(f"""
                 <div class="pro-card" style="padding:8px 13px;">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
                         <span style="font-weight:700;color:{subtext_color};font-size:0.74rem;display:inline-flex;align-items:center;gap:5px;">
-                            {ui_icons.orb_3d('neutral', size=8)} TOTAL PNL
+                            {ui_icons.orb_3d('neutral', size=8)} {_pnl_tile_title}
                         </span>
                         <span style="font-size:0.72rem;color:{subtext_color};">{other_note}</span>
                     </div>
                     <div style="margin-top:2px;display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;">
                         <span style="font-size:1.12rem;font-weight:800;color:{text_color};">₹0.00</span>
-                        <span style="font-size:0.78rem;font-weight:600;color:{subtext_color};">(FLAT • No Open Position)</span>
+                        <span style="font-size:0.78rem;font-weight:600;color:{subtext_color};">{flat_sub}</span>
                     </div>
                 </div>
             """)
@@ -2800,9 +2820,10 @@ if active_section == "⚡ Signals":
                 st.html(
                     f'<div style="display:flex;align-items:center;gap:8px;font-size:0.84rem;color:{subtext_color};padding:6px 2px;">'
                     f'{ui_icons.orb_3d("bull", size=10)}'
-                    f'<span><b style="color:{text_color};">App Slots Free (0/{_s_max})</b> • Wallet: <b style="color:{text_color};">₹{wallet_data["total_inr"]:,.2f}</b> • '
-                    f'Single-Trade Margin: <b style="color:{text_color};">₹{margin_inr:,.2f}</b> (<code>{leverage}x</code>) • '
-                    f'AutoTrade: <b style="color:{"#10b981" if autotrade_on else subtext_color};">{"ON" if autotrade_on else "OFF"}</b></span></div>'
+                    f'<span><b style="color:{text_color};">{"Paper Slots Free" if _is_staging_env else "App Slots Free"} (0/{_s_max})</b> • '
+                    f'{"Paper Wallet" if _is_staging_env else "Wallet"}: <b style="color:{text_color};">₹{wallet_data["total_inr"]:,.2f}</b> • '
+                    f'{"Margin/Slot" if _is_staging_env else "Single-Trade Margin"}: <b style="color:{text_color};">₹{margin_inr:,.2f}</b> (<code>{leverage}x</code>) • '
+                    f'{"Paper AutoTrade" if _is_staging_env else "AutoTrade"}: <b style="color:{"#10b981" if autotrade_on else subtext_color};">{"ON" if autotrade_on else "OFF"}</b></span></div>'
                 )
         with hdr_s2:
             if st.button("Scan Now", icon=":material/refresh:", key="btn_force_rescan_signals", use_container_width=True):
@@ -2916,8 +2937,8 @@ if active_section == "⚡ Signals":
             if _err_r.get("autotrade_error"):
                 st.warning(f"**AutoTrade Notice ({clean_sym(_err_r['pair'])}):** {_err_r['autotrade_error']}", icon=":material/warning:")
 
-        # iPhone Air CoinDCX Push Notification Reader (shown only when Manual Trade is enabled)
-        if manual_trade_enabled:
+        # iPhone Air CoinDCX Push Notification Reader (Main live + Manual Trade only)
+        if manual_trade_enabled and not _is_staging_env and not _is_experiment_env:
             _recent_push_list = coindcx_engine.get_recent_coindcx_notifications(limit=5)
             with st.expander(
                 f"CoinDCX iPhone Air Notification Reader ({len(_recent_push_list)} Recent)",
@@ -3120,7 +3141,7 @@ if active_section == "⚡ Signals":
                     )
                 )
             with _ms_hdr_c2:
-                if st.button("Email Signals Now", icon=":material/mail:", key="btn_email_manual_signals_now", use_container_width=True):
+                if (not _is_staging_env and not _is_experiment_env) and st.button("Email Signals Now", icon=":material/mail:", key="btn_email_manual_signals_now", use_container_width=True):
                     if signal_monitor and hasattr(signal_monitor, "scan_manual_trade_signals"):
                         _em_res = signal_monitor.scan_manual_trade_signals(
                             pairs=list(monitor_pairs),
@@ -3164,7 +3185,11 @@ if active_section == "⚡ Signals":
                         mm3.metric("TP2 (50% Runner)", fmt_px(_msig["tp2"]), f"+{_msig.get('roe_tp2', 0)}%")
                         mm4.metric("Stop Loss", fmt_px(_msig["stop_loss"]), f"-{_msig.get('roe_sl', 0)}%")
 
-                        mb1, mb2, mb3 = st.columns(3)
+                        if _is_staging_env or _is_experiment_env:
+                            mb1, mb2 = st.columns(2)
+                            mb3 = None
+                        else:
+                            mb1, mb2, mb3 = st.columns(3)
                         mb1.button(
                             f"Load {_mname} in Execute",
                             icon=":material/target:",
@@ -3182,7 +3207,7 @@ if active_section == "⚡ Signals":
                             on_click=_switch_pair_and_nav,
                             args=(_mpair, "📈 Chart & Levels", None, None, _msid),
                         )
-                        if mb3.button(
+                        if mb3 is not None and mb3.button(
                             "Send Email Alert",
                             icon=":material/mail:",
                             key=f"btn_ms_email_{_mi}_{_msid}_{_mpair}",
@@ -3814,39 +3839,58 @@ elif active_section == "🎯 Execute":
             if is_below_min_val:
                 st.warning(f"Notional (₹{trade_notional_inr:,.0f}) is below CoinDCX ₹2,448 minimum.", icon=":material/warning:")
 
-            ctl1, ctl2, ctl3 = st.columns([1.2, 1.2, 0.8])
-            with ctl1:
-                _em_opts = ["Live CoinDCX", "Paper Trade"]
-                _em_def_idx = 1 if (coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment()) else (0 if wallet["is_live_api"] else 1)
-                _em_key = f"exec_mode_choice_{selected_pair}"
-                if _em_key in st.session_state and st.session_state[_em_key] not in _em_opts:
-                    st.session_state[_em_key] = _em_opts[_em_def_idx]
-                exec_mode = st.selectbox(
-                    "Target",
-                    _em_opts,
-                    index=_em_def_idx,
-                    key=_em_key,
-                )
-            with ctl2:
-                _e1_opts = ["Market (Instant)", "Limit"]
-                _e1_key = f"e1_fill_mode_{selected_pair}"
-                if _e1_key in st.session_state and st.session_state[_e1_key] not in _e1_opts:
-                    st.session_state[_e1_key] = "Limit"
-                e1_fill_mode = st.selectbox(
-                    "Entry 1 Type",
-                    _e1_opts,
-                    index=1,
-                    key=_e1_key,
-                )
-            with ctl3:
-                price_shield_pct = st.number_input(
-                    "Max Slip %",
-                    min_value=0.05, max_value=5.0, value=0.50, step=0.05,
-                    key=f"price_shield_{selected_pair}"
-                )
+            if _is_staging_env or _is_experiment_env:
+                ctl1, ctl2 = st.columns([1.2, 1.2])
+                with ctl1:
+                    exec_mode = "Paper Trade"
+                    st.caption("**Target:** `Paper Trade Only (Staging)`")
+                with ctl2:
+                    _e1_opts = ["Market (Instant)", "Limit"]
+                    _e1_key = f"e1_fill_mode_{selected_pair}"
+                    if _e1_key in st.session_state and st.session_state[_e1_key] not in _e1_opts:
+                        st.session_state[_e1_key] = "Limit"
+                    e1_fill_mode = st.selectbox(
+                        "Entry 1 Type",
+                        _e1_opts,
+                        index=1,
+                        key=_e1_key,
+                    )
+                price_shield_pct = 0.50
+            else:
+                ctl1, ctl2, ctl3 = st.columns([1.2, 1.2, 0.8])
+                with ctl1:
+                    _em_opts = ["Live CoinDCX", "Paper Trade"]
+                    _em_def_idx = 0 if wallet["is_live_api"] else 1
+                    _em_key = f"exec_mode_choice_{selected_pair}"
+                    if _em_key in st.session_state and st.session_state[_em_key] not in _em_opts:
+                        st.session_state[_em_key] = _em_opts[_em_def_idx]
+                    exec_mode = st.selectbox(
+                        "Target",
+                        _em_opts,
+                        index=_em_def_idx,
+                        key=_em_key,
+                    )
+                with ctl2:
+                    _e1_opts = ["Market (Instant)", "Limit"]
+                    _e1_key = f"e1_fill_mode_{selected_pair}"
+                    if _e1_key in st.session_state and st.session_state[_e1_key] not in _e1_opts:
+                        st.session_state[_e1_key] = "Limit"
+                    e1_fill_mode = st.selectbox(
+                        "Entry 1 Type",
+                        _e1_opts,
+                        index=1,
+                        key=_e1_key,
+                    )
+                with ctl3:
+                    price_shield_pct = st.number_input(
+                        "Max Slip %",
+                        min_value=0.05, max_value=5.0, value=0.50, step=0.05,
+                        key=f"price_shield_{selected_pair}"
+                    )
 
             _pos_matches_dir = bool(
-                matching_active_pos
+                (not _is_staging_env and not _is_experiment_env)
+                and matching_active_pos
                 and (
                     (str(matching_active_pos.get("direction", "")).upper() in ("LONG", "BUY") and trade_dir == "BUY")
                     or (str(matching_active_pos.get("direction", "")).upper() in ("SHORT", "SELL") and trade_dir == "SELL")
@@ -4029,21 +4073,25 @@ elif active_section == "🎯 Execute":
                         "leverage": trade_leverage, "usd_inr": trade_usd_inr,
                         "profit_tp1_inr": active_trade["profit_tp1_inr"], "loss_sl_inr": active_trade["loss_sl_inr"],
                         "status": order_status, "strategy_id": _sig_sid,
-                        "strategy_name": _sig_strat_obj.name, "trigger_reason": active_trade.get("trigger_reason", "")
+                        "strategy_name": (f"{_sig_strat_obj.name} (Staging Paper)" if _is_staging_env else _sig_strat_obj.name),
+                        "trigger_reason": active_trade.get("trigger_reason", ""),
+                        "is_staging_paper": bool(_is_staging_env),
+                        "worksheet_name": "Staging_Trades" if _is_staging_env else "Live_Trades",
                     }
 
                     if is_live or already_reached:
                         st.session_state.active_position = order_record
                         st.session_state.executed_trades.insert(0, order_record)
                         log_trade_to_google_sheet(order_record, return_details=True)
-                        send_trade_email(
-                            pair=selected_pair, direction=trade_dir, entry=limit_entry_px, stop_loss=active_trade["stop_loss"],
-                            tp1=active_trade["tp1"], tp2=active_trade["tp2"], margin_inr=trade_margin_inr,
-                            leverage=trade_leverage, kind="EXECUTED",
-                            note="Live order submitted." if is_live else "Paper order filled.",
-                            strategy_name=_sig_strat_obj.name, strategy_id=_sig_sid,
-                            trigger_reason=active_trade.get("trigger_reason", "")
-                        )
+                        if not _is_staging_env and not _is_experiment_env:
+                            send_trade_email(
+                                pair=selected_pair, direction=trade_dir, entry=limit_entry_px, stop_loss=active_trade["stop_loss"],
+                                tp1=active_trade["tp1"], tp2=active_trade["tp2"], margin_inr=trade_margin_inr,
+                                leverage=trade_leverage, kind="EXECUTED",
+                                note="Live order submitted." if is_live else "Paper order filled.",
+                                strategy_name=_sig_strat_obj.name, strategy_id=_sig_sid,
+                                trigger_reason=active_trade.get("trigger_reason", "")
+                            )
                         msg_out = f"{trade_dir} {active_trade['crypto_qty']} {cur_asset} @ {fmt_px(limit_entry_px)} ({live_api_msg or 'Filled'})"
                     else:
                         st.session_state.setdefault("paper_pending_orders", []).insert(0, order_record)
@@ -4061,8 +4109,13 @@ elif active_section == "🎯 Execute":
                     }
                     st.rerun()
 
-    if st.session_state.executed_trades or st.session_state.api_error_logs:
-        with st.expander(f"Session Orders ({len(st.session_state.executed_trades)}) & API Logs ({len(st.session_state.api_error_logs)})", expanded=False, icon=":material/description:"):
+    if st.session_state.executed_trades or (not _is_staging_env and st.session_state.api_error_logs):
+        _exp_lbl = (
+            f"Paper Session Orders ({len(st.session_state.executed_trades)})"
+            if _is_staging_env
+            else f"Session Orders ({len(st.session_state.executed_trades)}) & API Logs ({len(st.session_state.api_error_logs)})"
+        )
+        with st.expander(_exp_lbl, expanded=False, icon=":material/description:"):
             if st.session_state.executed_trades:
                 st.dataframe(pd.DataFrame([
                     {
@@ -4072,7 +4125,7 @@ elif active_section == "🎯 Execute":
                     }
                     for t in st.session_state.executed_trades[:8]
                 ]), use_container_width=True, hide_index=True)
-            if st.session_state.api_error_logs:
+            if (not _is_staging_env) and st.session_state.api_error_logs:
                 for entry in st.session_state.api_error_logs[:5]:
                     st.caption(f"`{entry.get('timestamp')}` • **{entry.get('status')}** ({entry.get('pair')}): {entry.get('message')}")
 
@@ -4125,11 +4178,17 @@ elif active_section == "📊 Positions":
             _p_unreal_pct = (_p_tot_unreal / _p_tot_margin * 100.0) if _p_tot_margin > 0 else 0.0
             _p_realized = float(_stg_cfg_p.get("paper_realized_pnl_inr", 0.0) or 0.0)
 
+            _pw_pos_snap = coindcx_engine.get_paper_wallet_snapshot(_auto_cfg)
             ps1, ps2, ps3, ps4 = st.columns(4)
             ps1.metric("Open Paper Positions", len(_paper_pos_list))
             ps2.metric("Paper Margin Deployed", f"₹{_p_tot_margin:,.0f}")
-            ps3.metric("Paper Unrealized PnL", f"{'+' if _p_tot_unreal >= 0 else ''}₹{_p_tot_unreal:,.2f}", f"{_p_unreal_pct:+.2f}%")
-            ps4.metric("Cumulative Paper Realized", f"{'+' if _p_realized >= 0 else ''}₹{_p_realized:,.2f}")
+            ps3.metric("Paper Trade Unrealized PnL", f"{'+' if _p_tot_unreal >= 0 else ''}₹{_p_tot_unreal:,.2f}", f"{_p_unreal_pct:+.2f}%")
+            ps4.metric("Paper Trade Realized PnL", f"{'+' if _p_realized >= 0 else ''}₹{_p_realized:,.2f}")
+            st.caption(
+                f"**Paper Wallet:** ₹{_pw_pos_snap['total_inr']:,.2f} | **Free:** ₹{_pw_pos_snap['available_inr']:,.2f} | "
+                f"**Daily ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} Reset:** "
+                + ("Queued until open paper positions close" if _pw_pos_snap.get("pending_morning_reset") else f"Active (Last reset: {_pw_pos_snap.get('last_reset_date') or 'Today'})")
+            )
 
             if _paper_pos_list and st.button("Close All Paper Positions (Paper Only)", icon=":material/cancel:", key="stg_close_all_paper", type="primary", use_container_width=True):
                 _p_msgs = []
@@ -4536,6 +4595,94 @@ elif active_section == "📊 Positions":
 # ==============================================================================
 # SECTION 3B: FUNDS, CAPITAL FLOWS & LIFETIME PORTFOLIO GROWTH
 # ==============================================================================
+elif active_section == "💰 Funds" and _is_staging_env:
+    _pf_l, _pf_r = st.columns([3.2, 1.1], vertical_alignment="center")
+    with _pf_l:
+        st.html(
+            ui_icons.heading_3d_html(
+                "funds",
+                f"Staging Paper Funds & Daily ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} Reset Ledger",
+                "Strictly isolated paper wallet (no live CoinDCX wallet sync). Refreshes to ₹3,00,000 once daily when all paper positions are closed.",
+                size=26,
+                font_size="1.18rem",
+                text_color=text_color,
+                sub_color=subtext_color,
+                margin_top="2px",
+                margin_bottom="6px",
+            )
+        )
+    with _pf_r:
+        if st.button("Refresh Paper Ledger", icon=":material/refresh:", key="btn_refresh_paper_funds", type="primary", use_container_width=True):
+            get_cached_sheet_trades.clear()
+            get_cached_ticker.clear()
+            st.rerun()
+
+    _pw_snap_f = coindcx_engine.get_paper_wallet_snapshot(_auto_cfg)
+    _paper_pos_f = coindcx_engine.get_staging_paper_positions(_auto_cfg)
+    _sheet_f = get_cached_sheet_trades() or {}
+    _pf_unreal = sum(float(p.get("pnl_inr", 0.0) or 0.0) for p in _paper_pos_f)
+    _pf_locked = sum(float(p.get("locked_margin_inr", 0.0) or 0.0) for p in _paper_pos_f)
+    _pf_unreal_pct = (_pf_unreal / _pf_locked * 100.0) if _pf_locked > 0 else 0.0
+    _pf_realized = float(_sheet_f.get("staging_net_realized_pnl_inr", _auto_cfg.get("paper_realized_pnl_inr", 0.0)) or 0.0)
+    _pf_stg_closed = int(_sheet_f.get("staging_total_closed", 0) or 0)
+    _pf_stg_w = int(_sheet_f.get("staging_win_count", 0) or 0)
+    _pf_stg_l = int(_sheet_f.get("staging_loss_count", 0) or 0)
+    _pf_stg_wr = round((_pf_stg_w / _pf_stg_closed) * 100.0, 1) if _pf_stg_closed > 0 else 0.0
+    _pf_tgt = float(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR)
+    _pf_slots = int(coindcx_engine.STAGING_MAX_CONCURRENT_TRADES)
+    _pf_lev = int(coindcx_engine.STAGING_DEFAULT_LEVERAGE)
+    _pf_slot_margin = round(_pf_tgt * float(coindcx_engine.STAGING_ALLOCATION_FRACTION), 2)
+    _pf_rst_status = (
+        "Pending until flat"
+        if _pw_snap_f.get("pending_morning_reset")
+        else f"Last reset: {_pw_snap_f.get('last_reset_date') or 'Today'}"
+    )
+
+    pf1, pf2, pf3, pf4 = st.columns(4)
+    pf1.metric("Paper Wallet Balance", f"₹{_pw_snap_f['total_inr']:,.2f}", f"Free: ₹{_pw_snap_f['available_inr']:,.2f} | Locked: ₹{_pw_snap_f['locked_inr']:,.0f}")
+    pf2.metric("Daily Reset Target", f"₹{_pf_tgt:,.0f}", f"{_pf_slots} Slots • {_pf_lev}x • {_pf_rst_status}")
+    pf3.metric("Paper Trade Unrealized PnL", f"{'+' if _pf_unreal >= 0 else ''}₹{_pf_unreal:,.2f}", f"{_pf_unreal_pct:+.2f}% on locked")
+    pf4.metric("Paper Trade Realized PnL", f"{'+' if _pf_realized >= 0 else ''}₹{_pf_realized:,.2f}", f"{_pf_stg_w}W / {_pf_stg_l}L ({_pf_stg_wr}% WR)")
+
+    pf5, pf6, pf7, pf8 = st.columns(4)
+    pf5.metric("Profit Skimmed (Vault)", f"₹{float(_pw_snap_f.get('withdrawn_inr', 0.0) or 0.0):,.2f}")
+    pf6.metric("Top-Ups Added", f"₹{float(_pw_snap_f.get('topups_inr', 0.0) or 0.0):,.2f}")
+    _pf_net_cf = float(_pw_snap_f.get("net_pnl_inr", 0.0) or 0.0)
+    pf7.metric("Net Paper Cashflow", f"{'+' if _pf_net_cf >= 0 else ''}₹{_pf_net_cf:,.2f}")
+    pf8.metric("Default Margin / Slot", f"₹{_pf_slot_margin:,.0f}", f"{_pf_lev}x Default Leverage")
+
+    ptab_trades, ptab_resets = st.tabs(["Staging_Trades Ledger", "Staging_Wallet_Resets Daily Log"])
+    with ptab_trades:
+        _stg_tr_rows = list(_sheet_f.get("staging_trades") or [])
+        if not _stg_tr_rows:
+            st.info("No paper trades logged in `Staging_Trades` yet.", icon=":material/info:")
+        else:
+            _stg_tr_df = pd.DataFrame(list(reversed(_stg_tr_rows)))
+            st.dataframe(_stg_tr_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Download Staging_Trades CSV",
+                icon=":material/download:",
+                data=_stg_tr_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"staging_trades_{datetime.now(IST).strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                key="dl_staging_trades_csv",
+            )
+    with ptab_resets:
+        _stg_rst_rows = list(_sheet_f.get("staging_wallet_resets") or [])
+        if not _stg_rst_rows:
+            st.info("No daily ₹3,00,000 wallet resets logged in `Staging_Wallet_Resets` yet.", icon=":material/info:")
+        else:
+            _stg_rst_df = pd.DataFrame(list(reversed(_stg_rst_rows)))
+            st.dataframe(_stg_rst_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                "Download Staging_Wallet_Resets CSV",
+                icon=":material/download:",
+                data=_stg_rst_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"staging_wallet_resets_{datetime.now(IST).strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                key="dl_staging_wallet_resets_csv",
+            )
+
 elif active_section == "💰 Funds":
     f_hdr_l, f_hdr_r = st.columns([3.2, 1.1], vertical_alignment="center")
     with f_hdr_l:
@@ -5303,17 +5450,21 @@ elif active_section == "📈 Chart & Levels":
                         key=_cq_dir_key,
                     )
                 with cq_mode_col:
-                    _cq_mode_opts = ["Live CoinDCX", "Paper Trade"]
-                    _cq_mode_def = 1 if (coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment()) else (0 if _ch_wallet.get("is_live_api") else 1)
-                    _cq_mode_key = f"chart_quick_mode_{selected_pair}"
-                    if _cq_mode_key in st.session_state and st.session_state[_cq_mode_key] not in _cq_mode_opts:
-                        st.session_state[_cq_mode_key] = _cq_mode_opts[_cq_mode_def]
-                    _cq_exec_mode = st.selectbox(
-                        "Target",
-                        _cq_mode_opts,
-                        index=_cq_mode_def,
-                        key=_cq_mode_key,
-                    )
+                    if _is_staging_env or _is_experiment_env:
+                        _cq_exec_mode = "Paper Trade"
+                        st.caption("**Target:** `Paper Only`")
+                    else:
+                        _cq_mode_opts = ["Live CoinDCX", "Paper Trade"]
+                        _cq_mode_def = 0 if _ch_wallet.get("is_live_api") else 1
+                        _cq_mode_key = f"chart_quick_mode_{selected_pair}"
+                        if _cq_mode_key in st.session_state and st.session_state[_cq_mode_key] not in _cq_mode_opts:
+                            st.session_state[_cq_mode_key] = _cq_mode_opts[_cq_mode_def]
+                        _cq_exec_mode = st.selectbox(
+                            "Target",
+                            _cq_mode_opts,
+                            index=_cq_mode_def,
+                            key=_cq_mode_key,
+                        )
                 with cq_fill_col:
                     _cq_fill_opts = ["Limit", "Market"]
                     _cq_fill_key = f"chart_quick_fill_{selected_pair}"
@@ -5478,14 +5629,16 @@ elif active_section == "📈 Chart & Levels":
                                 "loss_sl_inr": round(abs(_cq_e1 - _cq_sl) * _cq_qty * float(usd_inr), 2),
                                 "status": "LIVE_FILLED" if _cq_is_live else "PAPER_FILLED",
                                 "strategy_id": chart_strat_id,
-                                "strategy_name": _ch_strat_obj.name,
+                                "strategy_name": (f"{_ch_strat_obj.name} (Staging Paper)" if _is_staging_env else _ch_strat_obj.name),
                                 "trigger_reason": f"Chart Manual Quick-Execute ({_ch_strat_obj.name})",
+                                "is_staging_paper": bool(_is_staging_env),
+                                "worksheet_name": "Staging_Trades" if _is_staging_env else "Live_Trades",
                             }
                             st.session_state.active_position = _cq_rec
                             st.session_state.executed_trades.insert(0, _cq_rec)
                             log_trade_to_google_sheet(_cq_rec, return_details=False)
                             _cfg_em_c = coindcx_engine.get_autotrade_config()
-                            if bool(_cfg_em_c.get("email_alerts_enabled", False)):
+                            if (not _is_staging_env and not _is_experiment_env) and bool(_cfg_em_c.get("email_alerts_enabled", False)):
                                 send_trade_email(
                                     pair=selected_pair,
                                     direction=_cq_dir,
@@ -5546,12 +5699,12 @@ elif active_section == "🧪 Backtest":
     _bt_title = (
         f"Experiment Lab — Main-Parity {_bt_hdr_slots}-Slot Backtest"
         if _is_experiment_env
-        else f"{_bt_hdr_slots}-Slot Portfolio High-Volatility Backtest"
+        else (f"{_bt_hdr_slots}-Slot Paper-Parity Backtest" if _is_staging_env else f"{_bt_hdr_slots}-Slot Portfolio High-Volatility Backtest")
     )
     _bt_sub = (
         "Mirrors Main Funds, Margin, Signals & SL Threshold"
         if _is_experiment_env
-        else "Main-Parity Guards & SL Threshold"
+        else ("Paper Wallet ₹3,00,000 • 3 Slots • 10x Defaults" if _is_staging_env else "Main-Parity Guards & SL Threshold")
     )
     st.html(
         ui_icons.heading_3d_html(
@@ -5966,12 +6119,17 @@ elif active_section == "🧪 Backtest":
 # ==============================================================================
 elif active_section == "🤖 AI Advisor":
     _ai_hdr_l, _ai_hdr_r = st.columns([3.2, 1.0], vertical_alignment="center")
+    _ai_sub_txt = (
+        f"Reads Staging_Trades in Crypto_Trades_Journal, live Staging Paper positions, {strategy_registry.active_autotrade_label()} (1D/4H/1H), and {strategy_registry.active_manual_label()} Manual Levels."
+        if _is_staging_env
+        else f"Reads Crypto_Trades_Journal, live CoinDCX Futures positions, {strategy_registry.active_autotrade_label()} (1D/4H/1H), and {strategy_registry.active_manual_label()} Manual Levels."
+    )
     with _ai_hdr_l:
         st.html(
             ui_icons.heading_3d_html(
                 "ai",
                 "Gemini AI Trade Recommendation Bot & Google Sheet Reader",
-                f"Reads Crypto_Trades_Journal, live CoinDCX Futures positions, {strategy_registry.active_autotrade_label()} (1D/4H/1H), and {strategy_registry.active_manual_label()} Manual Levels.",
+                _ai_sub_txt,
                 size=26,
                 font_size="1.18rem",
                 text_color=text_color,
@@ -5992,48 +6150,96 @@ elif active_section == "🤖 AI Advisor":
 
     # 1. Fetch Google Sheet Trades
     sheet_data = get_cached_sheet_trades()
-    if sheet_data.get("ok") and int(sheet_data.get("total_logged", 0)) == 0:
-        # Auto-seed historical app-executed trades on first load if sheet is empty
+    if (not _is_staging_env) and sheet_data.get("ok") and int(sheet_data.get("total_logged", 0)) == 0:
+        # Auto-seed historical app-executed trades on first load if sheet is empty (Main only)
         sync_historical_app_trades_to_sheet()
         get_cached_sheet_trades.clear()
         sheet_data = get_cached_sheet_trades()
 
-    sh_col1, sh_col2, sh_col3, sh_col4 = st.columns(4)
-    _tot_log = int(sheet_data.get("total_logged", 0))
-    _tot_cls = int(sheet_data.get("total_closed", 0))
-    _w_cnt = int(sheet_data.get("win_count", 0))
-    _l_cnt = int(sheet_data.get("loss_count", 0))
-    _wr_sh = round((_w_cnt / _tot_cls) * 100.0, 1) if _tot_cls > 0 else 0.0
-    _net_sh = float(sheet_data.get("net_realized_pnl_inr", 0.0))
-
-    sh_col1.metric("Sheet Logged Trades", f"{_tot_log}", delta="Live_Trades Tab")
-    sh_col2.metric("Audited Closed Trades", f"{_tot_cls}", delta=f"{_w_cnt}W / {_l_cnt}L ({_wr_sh}% WR)")
-    sh_col3.metric(
-        "Sheet Realized PnL",
-        f"{'+' if _net_sh >= 0 else ''}₹{_net_sh:,.2f}",
-        delta="Closed_Trades Tab",
-        delta_color="normal" if _net_sh >= 0 else "inverse",
+    _journal_tab_name = sheets_logger.STAGING_TRADES_SHEET_NAME if _is_staging_env else "Live_Trades"
+    _journal_url = (
+        (sheet_data.get("staging_trades_url") if _is_staging_env else sheet_data.get("live_trades_url"))
+        or sheet_data.get("sheet_url")
+        or (sheets_logger.get_trade_journal_url(_journal_tab_name) if hasattr(sheets_logger, "get_trade_journal_url") else "")
     )
+
+    sh_col1, sh_col2, sh_col3, sh_col4 = st.columns(4)
+    if _is_staging_env:
+        _tot_log = int(sheet_data.get("staging_total_logged", 0))
+        _tot_cls = int(sheet_data.get("staging_total_closed", 0))
+        _w_cnt = int(sheet_data.get("staging_win_count", 0))
+        _l_cnt = int(sheet_data.get("staging_loss_count", 0))
+        _wr_sh = round((_w_cnt / _tot_cls) * 100.0, 1) if _tot_cls > 0 else 0.0
+        _net_sh = float(sheet_data.get("staging_net_realized_pnl_inr", 0.0))
+
+        sh_col1.metric("Paper Logged Trades", f"{_tot_log}", delta="Staging_Trades Tab")
+        sh_col2.metric("Paper Closed Trades", f"{_tot_cls}", delta=f"{_w_cnt}W / {_l_cnt}L ({_wr_sh}% WR)")
+        sh_col3.metric(
+            "Paper Trade Realized PnL",
+            f"{'+' if _net_sh >= 0 else ''}₹{_net_sh:,.2f}",
+            delta="Staging_Trades Tab",
+            delta_color="normal" if _net_sh >= 0 else "inverse",
+        )
+    else:
+        _tot_log = int(sheet_data.get("total_logged", 0))
+        _tot_cls = int(sheet_data.get("total_closed", 0))
+        _w_cnt = int(sheet_data.get("win_count", 0))
+        _l_cnt = int(sheet_data.get("loss_count", 0))
+        _wr_sh = round((_w_cnt / _tot_cls) * 100.0, 1) if _tot_cls > 0 else 0.0
+        _net_sh = float(sheet_data.get("net_realized_pnl_inr", 0.0))
+
+        sh_col1.metric("Sheet Logged Trades", f"{_tot_log}", delta="Live_Trades Tab")
+        sh_col2.metric("Audited Closed Trades", f"{_tot_cls}", delta=f"{_w_cnt}W / {_l_cnt}L ({_wr_sh}% WR)")
+        sh_col3.metric(
+            "Sheet Realized PnL",
+            f"{'+' if _net_sh >= 0 else ''}₹{_net_sh:,.2f}",
+            delta="Closed_Trades Tab",
+            delta_color="normal" if _net_sh >= 0 else "inverse",
+        )
     sh_col4.metric("Active Terminal Pair", f"{asset_name}/USDT", delta=fmt_px(live_price))
 
-    btn_sc1, btn_sc2, btn_sc3 = st.columns([1.2, 1.5, 2.3], vertical_alignment="center")
-    if btn_sc1.button("Refresh Google Sheet", icon=":material/refresh:", use_container_width=True):
-        get_cached_sheet_trades.clear()
-        st.rerun()
-    if btn_sc2.button("Sync App Trades to Sheet", icon=":material/cloud_sync:", use_container_width=True):
-        ok_sync, msg_sync = sync_historical_app_trades_to_sheet()
-        get_cached_sheet_trades.clear()
-        if ok_sync:
-            st.success(msg_sync, icon=":material/check_circle:")
-        else:
-            st.error(msg_sync, icon=":material/error:")
-        st.rerun()
+    if _is_staging_env:
+        btn_sc1, btn_sc_j, btn_sc3 = st.columns([1.2, 1.3, 2.5], vertical_alignment="center")
+        if btn_sc1.button("Refresh Google Sheet", icon=":material/refresh:", use_container_width=True):
+            get_cached_sheet_trades.clear()
+            st.rerun()
+        with btn_sc_j:
+            if _journal_url:
+                st.link_button("Open Trade Journal", url=_journal_url, icon=":material/open_in_new:", use_container_width=True)
+            else:
+                st.button("Open Trade Journal", icon=":material/open_in_new:", disabled=True, use_container_width=True, help="Set GOOGLE_SHEET_URL or configure Google Sheet credentials to enable direct link.")
+    else:
+        btn_sc1, btn_sc2, btn_sc_j, btn_sc3 = st.columns([1.1, 1.3, 1.2, 1.8], vertical_alignment="center")
+        if btn_sc1.button("Refresh Google Sheet", icon=":material/refresh:", use_container_width=True):
+            get_cached_sheet_trades.clear()
+            st.rerun()
+        if btn_sc2.button("Sync App Trades to Sheet", icon=":material/cloud_sync:", use_container_width=True):
+            ok_sync, msg_sync = sync_historical_app_trades_to_sheet()
+            get_cached_sheet_trades.clear()
+            if ok_sync:
+                st.success(msg_sync, icon=":material/check_circle:")
+            else:
+                st.error(msg_sync, icon=":material/error:")
+            st.rerun()
+        with btn_sc_j:
+            if _journal_url:
+                st.link_button("Open Trade Journal", url=_journal_url, icon=":material/open_in_new:", use_container_width=True)
+            else:
+                st.button("Open Trade Journal", icon=":material/open_in_new:", disabled=True, use_container_width=True, help="Set GOOGLE_SHEET_URL or configure Google Sheet credentials to enable direct link.")
     with btn_sc3:
         if sheet_data.get("ok"):
+            _conn_title = f"Connected to Google Sheet: {sheet_data.get('sheet_name', 'Crypto_Trades_Journal')}"
+            _conn_body = (
+                f'<a href="{_journal_url}" target="_blank" rel="noopener noreferrer" style="color:inherit;text-decoration:underline;font-weight:700;">'
+                f'Open {_journal_tab_name} in Google Sheets ↗</a>'
+                if _journal_url
+                else ""
+            )
             st.html(
                 ui_icons.banner_3d_html(
                     "bull",
-                    f"Connected to Google Sheet: {sheet_data.get('sheet_name', 'Crypto_Trades_Journal')}",
+                    _conn_title,
+                    _conn_body,
                     tone="success",
                     is_light=is_light_theme,
                     compact=True,
@@ -6042,9 +6248,14 @@ elif active_section == "🤖 AI Advisor":
         else:
             st.error(f"Sheet Read Error: {sheet_data.get('error')}", icon=":material/error:")
 
-    with st.expander(f"View All Trades Read from Google Sheet (`Crypto_Trades_Journal` — {_tot_log} Logged, {_tot_cls} Closed)", expanded=False, icon=":material/table_chart:"):
-        live_list = sheet_data.get("live_trades", [])
-        closed_list = sheet_data.get("closed_trades", [])
+    _exp_sheet_lbl = (
+        f"View All Staging Paper Trades (`Staging_Trades` — {_tot_log} Logged, {_tot_cls} Closed)"
+        if _is_staging_env
+        else f"View All Trades Read from Google Sheet (`Crypto_Trades_Journal` — {_tot_log} Logged, {_tot_cls} Closed)"
+    )
+    with st.expander(_exp_sheet_lbl, expanded=False, icon=":material/table_chart:"):
+        live_list = [] if _is_staging_env else sheet_data.get("live_trades", [])
+        closed_list = [] if _is_staging_env else sheet_data.get("closed_trades", [])
         if live_list:
             st.markdown("#### 1. `Live_Trades` Worksheet (Executed App Orders & Signals)")
             _lt_rows = []
@@ -6326,14 +6537,15 @@ elif active_section == "🤖 AI Advisor":
                 )
 
         # Initialize Chat History in Session State
+        _welcome_journal_link = f" • [Open Crypto_Trades_Journal]({_journal_url})" if _journal_url else ""
         if "gemini_chat_messages" not in st.session_state:
             st.session_state.gemini_chat_messages = [
                 {
                     "role": "assistant",
                     "content": (
                         f"**Connected to your `Crypto_Trades_Journal` Google Sheet** "
-                        f"(`{_tot_log}` logged trades, `{_tot_cls}` audited closed trades: `{_w_cnt}W / {_l_cnt}L`) "
-                        f"and live CoinDCX Futures data for **`{asset_name}/USDT`** (`{fmt_px(live_price)}`).\n\n"
+                        f"(`{_tot_log}` logged trades, `{_tot_cls}` audited closed trades: `{_w_cnt}W / {_l_cnt}L`){_welcome_journal_link} "
+                        f"and live {'Staging Paper' if _is_staging_env else 'CoinDCX Futures'} data for **`{asset_name}/USDT`** (`{fmt_px(live_price)}`).\n\n"
                         f"Click any quick action above or type a prompt below to get trade audits, risk checks, and high-probability setup recommendations."
                     ),
                     "model": "system",
@@ -6370,10 +6582,16 @@ elif active_section == "🤖 AI Advisor":
         quick_prompt = None
         if qa_c1.button("Audit All Sheet Trades", icon=":material/analytics:", use_container_width=True):
             quick_prompt = (
-                "Audit all of my App-executed trades from the Crypto_Trades_Journal Google Sheet (`Live_Trades` and `Closed_Trades`). "
-                "Break down: (1) Why my winning trades (`B-INJ_USDT LONG` and `B-FET_USDT LONG`) succeeded, "
-                "(2) The exact root causes of the losing trades (`B-SOL_USDT`, `B-ETH_USDT`, `B-AVAX_USDT`, `B-RENDER_USDT`, `B-FET_USDT`), "
-                "and (3) Concrete checklist rules I should follow today so I only take A+ setups."
+                "Audit all of my Staging Paper trades from the `Staging_Trades` worksheet in Crypto_Trades_Journal. "
+                "Break down winning vs losing setups, risk sizing consistency across the ₹3,00,000 / 3-slot / 10x paper wallet, "
+                "and concrete checklist rules for A+ entries."
+                if _is_staging_env
+                else (
+                    "Audit all of my App-executed trades from the Crypto_Trades_Journal Google Sheet (`Live_Trades` and `Closed_Trades`). "
+                    "Break down: (1) Why my winning trades (`B-INJ_USDT LONG` and `B-FET_USDT LONG`) succeeded, "
+                    "(2) The exact root causes of the losing trades (`B-SOL_USDT`, `B-ETH_USDT`, `B-AVAX_USDT`, `B-RENDER_USDT`, `B-FET_USDT`), "
+                    "and (3) Concrete checklist rules I should follow today so I only take A+ setups."
+                )
             )
         if qa_c2.button(f"Best Setup on {asset_name} Now", icon=":material/target:", use_container_width=True):
             quick_prompt = (
@@ -6383,7 +6601,8 @@ elif active_section == "🤖 AI Advisor":
             )
         if qa_c3.button("Review Open Position Risk", icon=":material/shield:", use_container_width=True):
             quick_prompt = (
-                f"Check my currently open CoinDCX Futures positions and {coindcx_engine.get_effective_max_concurrent_trades()}-Slot Portfolio Trade Locks. "
+                f"Check my currently open {'Staging Paper' if _is_staging_env else 'CoinDCX Futures'} positions and "
+                f"{coindcx_engine.get_effective_max_concurrent_trades()}-Slot Portfolio Trade Locks. "
                 "Evaluate my current unrealized PnL, distance to TP1/TP2/SL, and recommend whether I should hold, "
                 "ratchet my Stop Loss, or close the trade based on lessons from our Google Sheet journal."
             )
@@ -6485,8 +6704,8 @@ elif active_section == "🤖 AI Advisor":
             st.session_state["_ai_scroll_nonce"] = _scroll_nonce_done
             _scroll_ai_chat_into_view(mode="latest_answer", nonce=_scroll_nonce_done)
 
-# Auto-refresh UI at most ONCE at the very end of the page ONLY when transitioning from cold/unverified to Live Synced
-if (not wallet_data.get("is_live_api") or not coindcx_engine._PERSIST.get("session_verified")) and not st.session_state.get("_cold_wallet_synced_once"):
+# Auto-refresh UI at most ONCE at the very end of the page ONLY when transitioning from cold/unverified to Live Synced (Main live only)
+if (not _is_staging_env) and (not _is_experiment_env) and (not wallet_data.get("is_live_api") or not coindcx_engine._PERSIST.get("session_verified")) and not st.session_state.get("_cold_wallet_synced_once"):
     @st.fragment(run_every="4s")
     def _auto_sync_cold_wallet_fragment():
         cur_bal = coindcx_engine._WALLET_BALANCE_CACHE.get("data")

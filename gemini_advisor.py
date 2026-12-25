@@ -689,10 +689,19 @@ def build_live_market_context(selected_pair: str = "B-SOL_USDT") -> str:
         auto_cfg = coindcx_engine.get_autotrade_config()
         auto_mode_id = strat_reg.resolve_autotrade_mode(auto_cfg.get("autotrade_strategy_mode"))
         auto_mode_lbl = strat_reg.autotrade_mode_label(auto_mode_id)
-        bal = coindcx_engine.fetch_coindcx_futures_balance() or {}
+        _is_stg_adv = coindcx_engine.is_staging_environment() or coindcx_engine.is_experiment_environment()
+        bal = (
+            coindcx_engine.get_paper_wallet_snapshot(auto_cfg)
+            if _is_stg_adv
+            else (coindcx_engine.fetch_coindcx_futures_balance() or {})
+        )
         # Use manage_exchange=False so AI Advisor context builds in milliseconds (never blocks 10s on NAT pinning)
         slot = coindcx_engine.get_active_portfolio_trade_status(manage_exchange=False) or {}
-        positions = coindcx_engine.fetch_coindcx_active_positions() or []
+        positions = (
+            coindcx_engine.get_staging_paper_positions(auto_cfg)
+            if _is_stg_adv
+            else (coindcx_engine.fetch_coindcx_active_positions() or [])
+        )
 
         # Fetch market regime, selected pair structure, and 12-coin watchlist concurrently
         with ThreadPoolExecutor(max_workers=3) as _ctx_ex:
@@ -711,9 +720,10 @@ def build_live_market_context(selected_pair: str = "B-SOL_USDT") -> str:
 
         lines.append(f"- **Active AutoTrade / Strategy Mode**: `{auto_mode_lbl}` (`{auto_mode_id}`)")
         lines.append(f"- **Detected Market Trend Regime**: `{reg_info.get('summary', '')}`")
+        _wallet_mode_txt = "Paper Mode" if _is_stg_adv else f"Live API: `{bal.get('is_live_api')}`"
         lines.append(
-            f"- **Wallet Balance**: `Rs.{float(bal.get('total_inr', 0.0) or 0.0):,.2f}` "
-            f"(Available: `Rs.{float(bal.get('available_inr', 0.0) or 0.0):,.2f}`, Live API: `{bal.get('is_live_api')}`)"
+            f"- **{'Staging Paper Wallet' if _is_stg_adv else 'Wallet Balance'}**: `Rs.{float(bal.get('total_inr', 0.0) or 0.0):,.2f}` "
+            f"(Available: `Rs.{float(bal.get('available_inr', 0.0) or 0.0):,.2f}`, {_wallet_mode_txt})"
         )
         lines.append(f"- **Configured Sidebar Sizing**: `Rs.{cfg_margin:,.2f}` margin @ `{cfg_lev}x` leverage")
         lines.append(
@@ -721,7 +731,7 @@ def build_live_market_context(selected_pair: str = "B-SOL_USDT") -> str:
         )
 
         if positions:
-            lines.append("- **Open CoinDCX Futures Positions**:")
+            lines.append(f"- **{'Open Staging Paper Positions' if _is_stg_adv else 'Open CoinDCX Futures Positions'}**:")
             for p in positions:
                 p_pair = str(p.get("pair", selected_pair))
                 upnl = _pos_upnl_inr(p)
@@ -916,9 +926,10 @@ def _generate_live_quant_advisor_response(user_prompt: str, selected_pair: str =
     prompt_raw = str(user_prompt or "").strip()
     prompt_lower = prompt_raw.lower()
 
-    positions = eng.fetch_coindcx_active_positions() or []
-    bal = eng.fetch_coindcx_futures_balance() or {}
     auto_cfg = eng.get_autotrade_config() or {}
+    _is_stg_adv = eng.is_staging_environment() or eng.is_experiment_environment()
+    positions = eng.get_staging_paper_positions(auto_cfg) if _is_stg_adv else (eng.fetch_coindcx_active_positions() or [])
+    bal = eng.get_paper_wallet_snapshot(auto_cfg) if _is_stg_adv else (eng.fetch_coindcx_futures_balance() or {})
     auto_mode_id = strat_reg.resolve_autotrade_mode(auto_cfg.get("autotrade_strategy_mode"))
     auto_mode_lbl = strat_reg.autotrade_mode_label(auto_mode_id)
     wallet_tot = float(bal.get("total_inr", 0.0) or 0.0)
