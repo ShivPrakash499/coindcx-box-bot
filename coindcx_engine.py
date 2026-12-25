@@ -5601,6 +5601,56 @@ def migrate_staging_3lakh_3slot_10x_if_needed() -> tuple[bool, dict]:
     return True, saved
 
 
+def clean_staging_paper_journal_and_stats(clear_resets: bool = True) -> tuple[bool, str]:
+    """
+    Staging-only cleanup helper:
+      1. Clears all previous paper trade rows from `Staging_Trades` (and optionally `Staging_Wallet_Resets`).
+      2. Resets cumulative paper stats (Realized PnL, Withdrawn Vault, Top-Ups) to ₹0.
+      3. If flat (0 open paper positions), refreshes Paper Wallet to ₹3,00,000; otherwise preserves
+         open paper positions & current wallet and sets `paper_pending_morning_reset = True`.
+    """
+    if not is_staging_environment():
+        return False, "Blocked: Paper journal cleanup is permitted on Staging only."
+    import sheets_logger as _sl_cln
+    ok_cln, msg_cln = _sl_cln.clear_staging_paper_journal(clear_resets=clear_resets, return_details=True)
+    if not ok_cln:
+        return False, f"Google Sheet cleanup failed: {msg_cln}"
+
+    cfg = get_autotrade_config()
+    today = get_box_trading_day_str()
+    tgt = round(float(STAGING_DAILY_RESET_WALLET_INR), 2)
+    locks_map = _get_active_locks_map(cfg)
+    open_paper_locks = [
+        p for p, lk in locks_map.items()
+        if isinstance(lk, dict) and not lk.get("is_live_exchange")
+    ]
+    updates = {
+        "paper_realized_pnl_inr": 0.0,
+        "paper_withdrawn_inr": 0.0,
+        "paper_topups_inr": 0.0,
+        "paper_starting_wallet_inr": tgt,
+    }
+    if open_paper_locks:
+        updates["paper_pending_morning_reset"] = True
+        save_autotrade_config(updates, sync_sheet=True)
+        return True, f"{msg_cln} Paper stats reset to ₹0; wallet reset to ₹{tgt:,.0f} queued until open paper positions close."
+
+    updates.update({
+        "paper_wallet_inr": tgt,
+        "wallet_balance_inr": tgt,
+        "paper_daily_start_wallet": {"date": today, "inr": tgt},
+        "paper_last_reset_date": today,
+        "paper_pending_morning_reset": False,
+        "daily_loss_stop_hit": "",
+        "daily_session_locked_day": "",
+        "daily_session_locked_reason": "",
+    })
+    if not cfg.get("user_custom_margin"):
+        updates["single_trade_margin_inr"] = round(tgt * STAGING_ALLOCATION_FRACTION, 2)
+    save_autotrade_config(updates, sync_sheet=True)
+    return True, f"{msg_cln} Paper stats reset to ₹0 and wallet refreshed to ₹{tgt:,.0f}."
+
+
 def migrate_main_row2_1coin_5x_if_needed(live_wallet: dict | None = None) -> tuple[bool, dict]:
     """
     One-time LIVE Main migration to Variation C ('Row #2 • 1-Coin Full Wallet @ 5x + 5% Daily Lock'):
@@ -11979,6 +12029,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "reset_staging_paper_wallet_fresh": reset_staging_paper_wallet_fresh,
             "migrate_staging_row2_fresh_start_if_needed": migrate_staging_row2_fresh_start_if_needed,
             "migrate_staging_3lakh_3slot_10x_if_needed": migrate_staging_3lakh_3slot_10x_if_needed,
+            "clean_staging_paper_journal_and_stats": clean_staging_paper_journal_and_stats,
             "migrate_main_row2_1coin_5x_if_needed": migrate_main_row2_1coin_5x_if_needed,
             "migrate_main_box_fixed_rr_if_needed": migrate_main_box_fixed_rr_if_needed,
             "migrate_recommended_autotrade_v3_if_needed": migrate_recommended_autotrade_v3_if_needed,

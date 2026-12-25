@@ -3382,44 +3382,98 @@ if active_section == "⚡ Signals":
                     f"<tbody>{''.join(_m_trs)}</tbody></table></div>"
                 )
 
-        if manual_trade_enabled and selected_autotrade_mode != "box_theory":
-            with st.expander(f"{strategy_registry.active_manual_label()} Manual Levels Matrix ({strategy_registry.active_manual_summary()})", expanded=False, icon=":material/table_chart:"):
+        if (box_autotrade_on or manual_trade_enabled) and selected_autotrade_mode != "box_theory":
+            def _render_box_sweep_signals_matrix():
                 _tone_of = {"BULLISH": "bull", "BEARISH": "bear"}
                 _box_rows = []
                 for pair_w in monitor_pairs:
                     sym_w = clean_sym(pair_w)
                     lv = get_cached_box_levels(pair_w)
                     px = float(get_cached_ticker(pair_w).get("last_price", 0.0) or 0.0)
-                    if lv and px > 0:
-                        _db = str(lv.get("trend_bias", "NEUTRAL"))
-                        db_lbl = ui_icons.orb_3d(_tone_of.get(_db, "amber"), {"BULLISH": "BULL", "BEARISH": "BEAR"}.get(_db, "RANGE"), size=9)
-                        if px >= lv["RH"]:
-                            zone = ui_icons.orb_3d("bear", "Sell Zone" if px <= lv["SH"] else "Above SH", size=9)
-                        elif px <= lv["RL"]:
-                            zone = ui_icons.orb_3d("bull", "Buy Zone" if px >= lv["SL"] else "Below SL", size=9)
-                        else:
-                            zone = ui_icons.orb_3d("neutral", "Mid-Range", size=9)
-                        _box_rows.append({
-                            "Asset": sym_w, "Price": fmt_px(px), "Daily Bias": db_lbl, "Zone": zone,
-                            "SH": fmt_px(lv["SH"]), "RH": fmt_px(lv["RH"]), "MID": fmt_px(lv["MID"]),
-                            "RL": fmt_px(lv["RL"]), "SL": fmt_px(lv["SL"]),
-                        })
+                    if not (lv and px > 0):
+                        continue
+                    _brk = get_cached_shifted_box_state(pair_w) or {}
+                    _db = str(lv.get("trend_bias", "NEUTRAL"))
+                    db_lbl = ui_icons.orb_3d(_tone_of.get(_db, "amber"), {"BULLISH": "BULL", "BEARISH": "BEAR"}.get(_db, "RANGE"), size=9)
+                    if px >= lv["RH"]:
+                        zone = ui_icons.orb_3d("bear", "Sell Zone" if px <= lv["SH"] else "Above SH", size=9)
+                    elif px <= lv["RL"]:
+                        zone = ui_icons.orb_3d("bull", "Buy Zone" if px >= lv["SL"] else "Below SL", size=9)
+                    else:
+                        zone = ui_icons.orb_3d("neutral", "Mid-Range", size=9)
+                    if _brk.get("upper_box_broken"):
+                        _brk_lbl = ui_icons.orb_3d("bull", "BROKEN UP (2x30m)", size=8)
+                        _next_tp = fmt_px(lv.get("NEXT_SH_30D", 0.0))
+                    elif _brk.get("lower_box_broken"):
+                        _brk_lbl = ui_icons.orb_3d("bear", "BROKEN DN (2x30m)", size=8)
+                        _next_tp = fmt_px(lv.get("NEXT_SL_30D", 0.0))
+                    else:
+                        _brk_lbl = ui_icons.orb_3d("neutral", "Intact Box", size=8)
+                        _next_tp = f"{fmt_px(lv.get('NEXT_SH_30D', 0.0))} / {fmt_px(lv.get('NEXT_SL_30D', 0.0))}"
+                    _box_act_r = next(
+                        (
+                            r for r in results
+                            if r.get("pair") == pair_w
+                            and str((r.get("signal") or {}).get("strategy_id") or r.get("strategy_id") or "") == "box_theory"
+                            and (r.get("signal") or {}).get("signal") in ("LONG", "SHORT")
+                        ),
+                        None,
+                    )
+                    if _box_act_r:
+                        _b_dir = _box_act_r["signal"]["signal"]
+                        _b_st_cell = ui_icons.orb_3d("bull" if _b_dir == "LONG" else "bear", f"LIVE {_b_dir}", size=9)
+                    else:
+                        _b_st_cell = ui_icons.orb_3d("blue", "Waiting Setup", size=8)
+                    _box_rows.append({
+                        "Asset": sym_w, "Price": fmt_px(px), "Daily Bias": db_lbl, "Zone": zone,
+                        "30m Box": _brk_lbl, "SH": fmt_px(lv["SH"]), "RH": fmt_px(lv["RH"]),
+                        "MID": fmt_px(lv["MID"]), "RL": fmt_px(lv["RL"]), "SL": fmt_px(lv["SL"]),
+                        "Next 30d TP": _next_tp, "Status": _b_st_cell,
+                    })
                 if _box_rows:
-                    _b_cols = ["Asset", "Price", "Daily Bias", "Zone"]
-                    _lvl_cols = [("SH", "#ef4444"), ("RH", "#f97316"), ("MID", "#38bdf8"), ("RL", "#10b981"), ("SL", "#059669")]
+                    _b_cols = ["Asset", "Price", "Daily Bias", "Zone", "30m Box"]
+                    _lvl_cols = [("SH", "#ff3b3b"), ("RH", "#ff9f1c"), ("MID", "#38bdf8"), ("RL", "#00e676"), ("SL", "#2dd4bf")]
+                    _tail_cols = ["Next 30d TP", "Status"]
                     _b_trs = [
                         "<tr>"
                         + "".join(f"<td style='font-weight:800;'>{_br[c]}</td>" if c == "Asset" else f"<td>{_br[c]}</td>" for c in _b_cols)
-                        + "".join(f"<td style='color:{col};'>{_br[c]}</td>" for c, col in _lvl_cols)
+                        + "".join(f"<td style='color:{col};font-weight:700;'>{_br[c]}</td>" for c, col in _lvl_cols)
+                        + "".join(f"<td>{_br[c]}</td>" for c in _tail_cols)
                         + "</tr>"
                         for _br in _box_rows
                     ]
-                    _b_th = "".join(f"<th>{c}</th>" for c in _b_cols) + "".join(f"<th>{c}</th>" for c, _ in _lvl_cols)
+                    _b_th = (
+                        "".join(f"<th>{c}</th>" for c in _b_cols)
+                        + "".join(f"<th>{c}</th>" for c, _ in _lvl_cols)
+                        + "".join(f"<th>{c}</th>" for c in _tail_cols)
+                    )
                     st.html(
                         f"<div class='pro-table-wrap'><table class='pro-table'>"
                         f"<thead><tr>{_b_th}</tr></thead>"
                         f"<tbody>{''.join(_b_trs)}</tbody></table></div>"
                     )
+
+            if box_autotrade_on:
+                st.html(
+                    ui_icons.heading_3d_html(
+                        "watchlist",
+                        f"{strategy_registry.active_manual_label()} Signals & Watchlist Matrix",
+                        size=24,
+                        font_size="1.10rem",
+                        text_color=text_color,
+                        sub_color=subtext_color,
+                        margin_top="14px",
+                        margin_bottom="4px",
+                    )
+                )
+                st.caption(
+                    f"**{strategy_registry.active_manual_label()} AutoTrade ON** ({strategy_registry.active_manual_summary()}) • "
+                    f"All-12 coins • Shared `{max_trades_cfg}-Slot` pool • Daily SL Stop: **`-{daily_loss_pct_cfg:.1f}%`**."
+                )
+                _render_box_sweep_signals_matrix()
+            else:
+                with st.expander(f"{strategy_registry.active_manual_label()} Manual Levels Matrix ({strategy_registry.active_manual_summary()})", expanded=True, icon=":material/table_chart:"):
+                    _render_box_sweep_signals_matrix()
 
 # ==============================================================================
 # SECTION 2: STREAMLINED MANUAL ORDER EXECUTION STATION (v23 BOX SWEEP ONLY)
@@ -4596,7 +4650,11 @@ elif active_section == "📊 Positions":
 # SECTION 3B: FUNDS, CAPITAL FLOWS & LIFETIME PORTFOLIO GROWTH
 # ==============================================================================
 elif active_section == "💰 Funds" and _is_staging_env:
-    _pf_l, _pf_r = st.columns([3.2, 1.1], vertical_alignment="center")
+    def _fmt_signed_inr(val: float) -> str:
+        _v = float(val or 0.0)
+        return f"+₹{_v:,.2f}" if _v >= 0 else f"-₹{abs(_v):,.2f}"
+
+    _pf_l, _pf_r, _pf_cln = st.columns([2.9, 1.0, 1.05], vertical_alignment="center")
     with _pf_l:
         st.html(
             ui_icons.heading_3d_html(
@@ -4616,6 +4674,26 @@ elif active_section == "💰 Funds" and _is_staging_env:
             get_cached_sheet_trades.clear()
             get_cached_ticker.clear()
             st.rerun()
+    with _pf_cln:
+        with st.popover("Clean Paper Journal", icon=":material/delete_sweep:", use_container_width=True):
+            st.warning(
+                "Clears **all previous paper trade rows** from `Staging_Trades` & `Staging_Wallet_Resets` "
+                "and resets paper PnL, Vault & Top-Ups to ₹0.\n\n"
+                "If no paper positions are open, Paper Wallet resets to **₹3,00,000**. "
+                "**Main `Live_Trades` & `Closed_Trades` are never touched.**",
+                icon=":material/warning:",
+            )
+            if st.button("Yes, Clean Paper Journal", icon=":material/delete_forever:", key="btn_confirm_clean_paper_journal", type="primary", use_container_width=True):
+                with st.spinner("Cleaning Staging paper trade journal..."):
+                    _ok_cj, _msg_cj = coindcx_engine.clean_staging_paper_journal_and_stats(clear_resets=True)
+                get_cached_sheet_trades.clear()
+                get_cached_signals_scan.clear()
+                st.session_state["_stg_journal_clean_msg"] = (_ok_cj, _msg_cj)
+                st.rerun()
+
+    if st.session_state.get("_stg_journal_clean_msg"):
+        _cj_ok, _cj_txt = st.session_state.pop("_stg_journal_clean_msg")
+        (st.success if _cj_ok else st.error)(_cj_txt, icon=":material/check_circle:" if _cj_ok else ":material/error:")
 
     _pw_snap_f = coindcx_engine.get_paper_wallet_snapshot(_auto_cfg)
     _paper_pos_f = coindcx_engine.get_staging_paper_positions(_auto_cfg)
@@ -4632,23 +4710,19 @@ elif active_section == "💰 Funds" and _is_staging_env:
     _pf_slots = int(coindcx_engine.STAGING_MAX_CONCURRENT_TRADES)
     _pf_lev = int(coindcx_engine.STAGING_DEFAULT_LEVERAGE)
     _pf_slot_margin = round(_pf_tgt * float(coindcx_engine.STAGING_ALLOCATION_FRACTION), 2)
-    _pf_rst_status = (
-        "Pending until flat"
-        if _pw_snap_f.get("pending_morning_reset")
-        else f"Last reset: {_pw_snap_f.get('last_reset_date') or 'Today'}"
-    )
+    _pf_rst_short = "Pending" if _pw_snap_f.get("pending_morning_reset") else "Active"
 
     pf1, pf2, pf3, pf4 = st.columns(4)
-    pf1.metric("Paper Wallet Balance", f"₹{_pw_snap_f['total_inr']:,.2f}", f"Free: ₹{_pw_snap_f['available_inr']:,.2f} | Locked: ₹{_pw_snap_f['locked_inr']:,.0f}")
-    pf2.metric("Daily Reset Target", f"₹{_pf_tgt:,.0f}", f"{_pf_slots} Slots • {_pf_lev}x • {_pf_rst_status}")
-    pf3.metric("Paper Trade Unrealized PnL", f"{'+' if _pf_unreal >= 0 else ''}₹{_pf_unreal:,.2f}", f"{_pf_unreal_pct:+.2f}% on locked")
-    pf4.metric("Paper Trade Realized PnL", f"{'+' if _pf_realized >= 0 else ''}₹{_pf_realized:,.2f}", f"{_pf_stg_w}W / {_pf_stg_l}L ({_pf_stg_wr}% WR)")
+    pf1.metric("Paper Wallet Balance", f"₹{_pw_snap_f['total_inr']:,.2f}", f"Free ₹{_pw_snap_f['available_inr']:,.0f} • Lock ₹{_pw_snap_f['locked_inr']:,.0f}")
+    pf2.metric("Daily Reset Target", f"₹{_pf_tgt:,.0f}", f"{_pf_slots} Slots • {_pf_lev}x • {_pf_rst_short}")
+    pf3.metric("Paper Trade Unrealized PnL", _fmt_signed_inr(_pf_unreal), f"{_pf_unreal_pct:+.2f}% on locked")
+    pf4.metric("Paper Trade Realized PnL", _fmt_signed_inr(_pf_realized), f"{_pf_stg_w}W / {_pf_stg_l}L ({_pf_stg_wr}% WR)")
 
     pf5, pf6, pf7, pf8 = st.columns(4)
     pf5.metric("Profit Skimmed (Vault)", f"₹{float(_pw_snap_f.get('withdrawn_inr', 0.0) or 0.0):,.2f}")
     pf6.metric("Top-Ups Added", f"₹{float(_pw_snap_f.get('topups_inr', 0.0) or 0.0):,.2f}")
     _pf_net_cf = float(_pw_snap_f.get("net_pnl_inr", 0.0) or 0.0)
-    pf7.metric("Net Paper Cashflow", f"{'+' if _pf_net_cf >= 0 else ''}₹{_pf_net_cf:,.2f}")
+    pf7.metric("Net Paper Cashflow", _fmt_signed_inr(_pf_net_cf))
     pf8.metric("Default Margin / Slot", f"₹{_pf_slot_margin:,.0f}", f"{_pf_lev}x Default Leverage")
 
     ptab_trades, ptab_resets = st.tabs(["Staging_Trades Ledger", "Staging_Wallet_Resets Daily Log"])
@@ -5136,6 +5210,7 @@ elif active_section == "📈 Chart & Levels":
         active_tf = st.session_state.chart_timeframe
         _fetch_bars = max(int(candle_count), 700) if active_tf in ("5m", "15m", "1h") else int(candle_count)
 
+        _live_line_col = "#1d4ed8" if is_light_theme else "#ffffff"
         # Lightweight 10s fragment: dynamically updates ONLY the Live Price & Level distances + in-place Plotly LIVE line.
         # The Plotly chart itself stays OUTSIDE this fragment so Fullscreen Expand / Zoom / Pan NEVER collapses or resets!
         @st.fragment(run_every="10s" if chart_auto_refresh else None)
@@ -5198,7 +5273,7 @@ elif active_section == "📈 Chart & Levels":
                                     const shapes = gd.layout.shapes || [];
                                     for (let i = 0; i < shapes.length; i++) {{
                                         const sh = shapes[i];
-                                        if (sh && sh.type === 'line' && sh.line && sh.line.color === '#3b82f6' && sh.line.dash === 'dashdot') {{
+                                        if (sh && sh.type === 'line' && sh.line && sh.line.color === '{_live_line_col}' && sh.line.dash === 'solid') {{
                                             relayoutUpdate['shapes[' + i + '].y0'] = livePx;
                                             relayoutUpdate['shapes[' + i + '].y1'] = livePx;
                                         }}
@@ -5282,83 +5357,123 @@ elif active_section == "📈 Chart & Levels":
                 decreasing_line_color=candle_down, decreasing_fillcolor=candle_down
             ))
 
-            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name=f"{active_tf} 50 EMA", line=dict(color="#8b5cf6", width=2.2)))
+            _ema50_col = "#7e22ce" if is_light_theme else "#e879f9"
+            _ema200_col = "#b45309" if is_light_theme else "#facc15"
+            fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA50_CALC"], mode="lines", name=f"{active_tf} 50 EMA", line=dict(color=_ema50_col, width=2.6, dash="solid")))
             if chart_strat_id == "box_theory":
-                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA200_CALC"], mode="lines", name=f"{active_tf} 200 EMA", line=dict(color="#f59e0b", width=1.6, dash="dot")))
+                fig.add_trace(go.Scatter(x=ts_series, y=df_chart["EMA200_CALC"], mode="lines", name=f"{active_tf} 200 EMA", line=dict(color=_ema200_col, width=2.4, dash="solid")))
+
+            def _hc_fg(bg_hex: str) -> str:
+                return "#0f172a" if bg_hex.lower() in ("#facc15", "#00e676", "#22d3ee", "#2dd4bf", "#38bdf8", "#00f5d4", "#a3e635", "#ff9f1c", "#fb923c", "#e879f9", "#fbbf24") else "#ffffff"
 
             if chart_strat_id == "mtf_ema50_1d_4h_1h" and _mtf_lvls_ch:
-                for _mlbl, _mkey, _mcol, _mdsh in [
-                    ("1D 50 EMA", "EMA50_1D", "#8b5cf6", "solid"),
-                    ("4H 50 EMA", "EMA50_4H", "#f59e0b", "solid"),
-                    ("1H 50 EMA", "EMA50_1H", "#06b6d4", "dot"),
-                    ("4H Swing High", "SWING_4H_HIGH", "#ef4444", "dash"),
-                    ("4H Swing Low", "SWING_4H_LOW", "#10b981", "dash"),
-                ]:
+                _mtf_marker_specs = (
+                    [
+                        ("1D 50 EMA", "EMA50_1D", "#7e22ce"),
+                        ("4H 50 EMA", "EMA50_4H", "#b45309"),
+                        ("1H 50 EMA", "EMA50_1H", "#0369a1"),
+                        ("4H Swing High", "SWING_4H_HIGH", "#dc2626"),
+                        ("4H Swing Low", "SWING_4H_LOW", "#15803d"),
+                    ]
+                    if is_light_theme
+                    else [
+                        ("1D 50 EMA", "EMA50_1D", "#e879f9"),
+                        ("4H 50 EMA", "EMA50_4H", "#facc15"),
+                        ("1H 50 EMA", "EMA50_1H", "#22d3ee"),
+                        ("4H Swing High", "SWING_4H_HIGH", "#ff4d6d"),
+                        ("4H Swing Low", "SWING_4H_LOW", "#00e676"),
+                    ]
+                )
+                for _mlbl, _mkey, _mcol in _mtf_marker_specs:
                     _mv = float(_mtf_lvls_ch.get(_mkey, 0.0) or 0.0)
                     if _mv > 0:
                         fig.add_hline(
-                            y=_mv, line_dash=_mdsh, line_color=_mcol, line_width=1.8,
+                            y=_mv, line_dash="solid", line_color=_mcol, line_width=2.4,
                             annotation_text=f"<b>{_mlbl}: {fmt_px(_mv)}</b>",
                             annotation_position="top left" if _mkey in ("EMA50_1D", "EMA50_4H", "SWING_4H_HIGH") else "bottom left",
-                            annotation_bgcolor=_mcol, annotation_font=dict(size=10, color="#ffffff"),
+                            annotation_bgcolor=_mcol,
+                            annotation_bordercolor="#0f172a" if is_light_theme else "#ffffff",
+                            annotation_borderwidth=1,
+                            annotation_font=dict(size=11, color=_hc_fg(_mcol)),
                         )
             elif chart_strat_id == "box_theory" and levels:
-                for lbl, key_l, col_l, dsh in [
-                    ("SH", "SH", "#ef4444", "dash"),
-                    ("RH", "RH", "#f97316", "solid"),
-                    ("MID", "MID", "#0284c7", "dot"),
-                    ("RL", "RL", "#10b981", "solid"),
-                    ("SL", "SL", "#059669", "dash"),
-                ]:
+                _box_marker_specs = (
+                    [
+                        ("SH", "SH", "#b91c1c"),
+                        ("RH", "RH", "#c2410c"),
+                        ("MID", "MID", "#0284c7"),
+                        ("RL", "RL", "#16a34a"),
+                        ("SL", "SL", "#0f766e"),
+                    ]
+                    if is_light_theme
+                    else [
+                        ("SH", "SH", "#ff3b3b"),
+                        ("RH", "RH", "#ff9f1c"),
+                        ("MID", "MID", "#38bdf8"),
+                        ("RL", "RL", "#00e676"),
+                        ("SL", "SL", "#2dd4bf"),
+                    ]
+                )
+                for lbl, key_l, col_l in _box_marker_specs:
                     fig.add_hline(
-                        y=levels[key_l], line_dash=dsh, line_color=col_l, line_width=1.8,
+                        y=levels[key_l], line_dash="solid", line_color=col_l, line_width=2.4,
                         annotation_text=f"<b>{lbl}: {fmt_px(levels[key_l])}</b>",
                         annotation_position="top left" if key_l in ("SH", "RH", "MID") else "bottom left",
-                        annotation_bgcolor=col_l, annotation_font=dict(size=10, color="#ffffff")
+                        annotation_bgcolor=col_l,
+                        annotation_bordercolor="#0f172a" if is_light_theme else "#ffffff",
+                        annotation_borderwidth=1,
+                        annotation_font=dict(size=11, color=_hc_fg(col_l)),
                     )
                 if isinstance(_ch_reconfig, dict):
                     _rc_up = (_ch_reconfig.get("state") == "SHIFTED_UP")
                     _flip_lines = (
                         [
-                            ("Flip RH", "RH", "#06b6d4", "dashdot"),
-                            ("Flip MID", "MID", "#0ea5e9", "dot"),
-                            ("Flip RL (New Buy)", "RL", "#14b8a6", "dashdot"),
-                            ("Flip SL", "SL", "#0d9488", "dash"),
+                            ("Flip RH", "RH", "#00f5d4"),
+                            ("Flip MID", "MID", "#38bdf8"),
+                            ("Flip RL (New Buy)", "RL", "#a3e635"),
+                            ("Flip SL", "SL", "#2dd4bf"),
                         ]
                         if _rc_up
                         else [
-                            ("Flip SH", "SH", "#d97706", "dash"),
-                            ("Flip RH (New Sell)", "RH", "#f59e0b", "dashdot"),
-                            ("Flip MID", "MID", "#0ea5e9", "dot"),
-                            ("Flip RL", "RL", "#fbbf24", "dashdot"),
+                            ("Flip SH", "SH", "#fb923c"),
+                            ("Flip RH (New Sell)", "RH", "#facc15"),
+                            ("Flip MID", "MID", "#38bdf8"),
+                            ("Flip RL", "RL", "#a3e635"),
                         ]
                     )
-                    for _flbl, _fkl, _fcol, _fdsh in _flip_lines:
+                    for _flbl, _fkl, _fcol in _flip_lines:
                         fig.add_hline(
-                            y=_ch_reconfig[_fkl], line_dash=_fdsh, line_color=_fcol, line_width=1.7, opacity=0.92,
+                            y=_ch_reconfig[_fkl], line_dash="solid", line_color=_fcol, line_width=2.3, opacity=1.0,
                             annotation_text=f"<b>{_flbl}: {fmt_px(_ch_reconfig[_fkl])}</b>",
                             annotation_position="top left" if _fkl in ("SH", "RH", "MID") else "bottom left",
-                            annotation_bgcolor=_fcol, annotation_font=dict(size=9, color="#0f172a" if _fcol == "#fbbf24" else "#ffffff"),
+                            annotation_bgcolor=_fcol,
+                            annotation_bordercolor="#0f172a",
+                            annotation_borderwidth=1,
+                            annotation_font=dict(size=11, color="#0f172a"),
                         )
 
             if _ch_live_px > 0:
                 fig.add_hline(
-                    y=_ch_live_px, line_dash="dashdot", line_color="#3b82f6", line_width=2,
+                    y=_ch_live_px, line_dash="solid", line_color=_live_line_col, line_width=2.8,
                     annotation_text=f"<b>LIVE: {fmt_px(_ch_live_px)}</b>",
                     annotation_position="top right", annotation_bgcolor="#2563eb",
-                    annotation_font=dict(size=11, color="#ffffff")
+                    annotation_bordercolor=_live_line_col, annotation_borderwidth=1.5,
+                    annotation_font=dict(size=12, color="#ffffff"),
                 )
 
-            _ann_bg = "rgba(255,255,255,0.90)" if is_light_theme else "rgba(15,23,42,0.86)"
-            _ann_font = dict(size=10, color=text_color)
+            _buy_e_col = "#15803d" if is_light_theme else "#00e676"
+            _tp1_col = "#0369a1" if is_light_theme else "#38bdf8"
+            _buy_sl_col = "#b91c1c" if is_light_theme else "#ff3b3b"
+            _sell_e_col = "#be123c" if is_light_theme else "#ff4d8d"
+            _sell_sl_col = "#c2410c" if is_light_theme else "#ff9f1c"
             if ("BUY" in overlay_mode or "Both" in overlay_mode) and b_setup:
-                fig.add_hline(y=b_setup["entry"], line_color="#10b981", line_width=1.6, annotation_text=f"BUY Entry: {fmt_px(b_setup['entry'])}", annotation_position="bottom right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
-                fig.add_hline(y=b_setup["tp1"], line_dash="dot", line_color="#0284c7" if is_light_theme else "#38bdf8", line_width=1.2, annotation_text=f"BUY TP1: {fmt_px(b_setup['tp1'])}", annotation_position="top right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
-                fig.add_hline(y=b_setup["stop_loss"], line_dash="dash", line_color="#ef4444", line_width=1.5, annotation_text=f"BUY SL: {fmt_px(b_setup['stop_loss'])}", annotation_position="bottom right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
+                fig.add_hline(y=b_setup["entry"], line_dash="solid", line_color=_buy_e_col, line_width=2.2, annotation_text=f"<b>BUY Entry: {fmt_px(b_setup['entry'])}</b>", annotation_position="bottom right", annotation_font=dict(size=11, color=_hc_fg(_buy_e_col)), annotation_bgcolor=_buy_e_col, annotation_bordercolor="#0f172a" if is_light_theme else "#ffffff", annotation_borderwidth=1)
+                fig.add_hline(y=b_setup["tp1"], line_dash="solid", line_color=_tp1_col, line_width=2.2, annotation_text=f"<b>BUY TP1: {fmt_px(b_setup['tp1'])}</b>", annotation_position="top right", annotation_font=dict(size=11, color=_hc_fg(_tp1_col)), annotation_bgcolor=_tp1_col, annotation_bordercolor="#0f172a" if is_light_theme else "#ffffff", annotation_borderwidth=1)
+                fig.add_hline(y=b_setup["stop_loss"], line_dash="solid", line_color=_buy_sl_col, line_width=2.2, annotation_text=f"<b>BUY SL: {fmt_px(b_setup['stop_loss'])}</b>", annotation_position="bottom right", annotation_font=dict(size=11, color=_hc_fg(_buy_sl_col)), annotation_bgcolor=_buy_sl_col, annotation_bordercolor="#0f172a" if is_light_theme else "#ffffff", annotation_borderwidth=1)
             if ("SELL" in overlay_mode or "Both" in overlay_mode) and s_setup:
-                fig.add_hline(y=s_setup["entry"], line_color="#f43f5e", line_width=1.6, annotation_text=f"SELL Entry: {fmt_px(s_setup['entry'])}", annotation_position="top right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
-                fig.add_hline(y=s_setup["tp1"], line_dash="dot", line_color="#0284c7" if is_light_theme else "#38bdf8", line_width=1.2, annotation_text=f"SELL TP1: {fmt_px(s_setup['tp1'])}", annotation_position="bottom right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
-                fig.add_hline(y=s_setup["stop_loss"], line_dash="dash", line_color="#f97316", line_width=1.5, annotation_text=f"SELL SL: {fmt_px(s_setup['stop_loss'])}", annotation_position="top right", annotation_font=_ann_font, annotation_bgcolor=_ann_bg)
+                fig.add_hline(y=s_setup["entry"], line_dash="solid", line_color=_sell_e_col, line_width=2.2, annotation_text=f"<b>SELL Entry: {fmt_px(s_setup['entry'])}</b>", annotation_position="top right", annotation_font=dict(size=11, color=_hc_fg(_sell_e_col)), annotation_bgcolor=_sell_e_col, annotation_bordercolor="#0f172a" if is_light_theme else "#ffffff", annotation_borderwidth=1)
+                fig.add_hline(y=s_setup["tp1"], line_dash="solid", line_color=_tp1_col, line_width=2.2, annotation_text=f"<b>SELL TP1: {fmt_px(s_setup['tp1'])}</b>", annotation_position="bottom right", annotation_font=dict(size=11, color=_hc_fg(_tp1_col)), annotation_bgcolor=_tp1_col, annotation_bordercolor="#0f172a" if is_light_theme else "#ffffff", annotation_borderwidth=1)
+                fig.add_hline(y=s_setup["stop_loss"], line_dash="solid", line_color=_sell_sl_col, line_width=2.2, annotation_text=f"<b>SELL SL: {fmt_px(s_setup['stop_loss'])}</b>", annotation_position="top right", annotation_font=dict(size=11, color=_hc_fg(_sell_sl_col)), annotation_bgcolor=_sell_sl_col, annotation_bordercolor="#0f172a" if is_light_theme else "#ffffff", annotation_borderwidth=1)
 
             fig.update_layout(
                 height=480,
@@ -5366,12 +5481,12 @@ elif active_section == "📈 Chart & Levels":
                 paper_bgcolor=plot_paper, plot_bgcolor=plot_bg, showlegend=True,
                 dragmode="pan",
                 uirevision=f"{selected_pair}_{active_tf}_{chart_strat_id}",
-                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, font=dict(size=10)),
+                legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1, font=dict(size=11)),
                 xaxis=dict(
                     rangeslider=dict(visible=False),
                     fixedrange=False,
                     gridcolor=plot_grid,
-                    tickfont=dict(color=axis_font, size=10),
+                    tickfont=dict(color=axis_font, size=11),
                     showspikes=True,
                     spikemode="across",
                     spikesnap="cursor",
@@ -5382,7 +5497,7 @@ elif active_section == "📈 Chart & Levels":
                     fixedrange=False,
                     gridcolor=plot_grid,
                     side="right",
-                    tickfont=dict(color=axis_font, size=10),
+                    tickfont=dict(color=axis_font, size=11),
                     showspikes=True,
                     spikemode="across",
                     spikesnap="cursor",
@@ -5723,12 +5838,30 @@ elif active_section == "🧪 Backtest":
     _bt_mode_labels = dict(strategy_registry.UI_BACKTEST_MODE_CHOICES)
     if st.session_state.get("bt_multi_strat_mode") not in _bt_mode_keys:
         st.session_state.pop("bt_multi_strat_mode", None)
+    _default_bt_wallet = max(1000.0, round(float(wallet_data.get("total_inr", 24423.86) or 24423.86), 2))
+    _bt_live_slots = int(coindcx_engine.get_effective_max_concurrent_trades())
+    _bt_slot_opts = sorted(set([1, 2, 3, 4, _bt_live_slots]))
+    _bt_scope_opts = [
+        "Single Coin (Independent Test)",
+        "Top-4 High-Beta (ETH, SOL, DOGE, XRP)",
+        "Top-5 High-Volume Majors (BTC, ETH, SOL, XRP, DOGE)",
+        "All 12 High-Vol Movers",
+    ]
+    _bt_def_scope = (
+        "All 12 High-Vol Movers"
+        if selected_autotrade_mode == "box_theory"
+        else ("Top-4 High-Beta (ETH, SOL, DOGE, XRP)" if selected_mtf_universe == "top4_highbeta" else "Single Coin (Independent Test)")
+    )
     _seed_widgets_from_sidebar(
         "backtest",
         {
             "bt_multi_strat_mode": selected_autotrade_mode,
+            "bt_multi_wallet": float(_default_bt_wallet),
             "bt_multi_cap": max(500.0, round(float(margin_inr), 2)),
             "bt_multi_lev": int(leverage),
+            "bt_max_slots": int(_bt_live_slots),
+            "bt_daily_loss_stop_pct": float(daily_loss_pct_cfg),
+            "bt_coin_scope": _bt_def_scope,
         },
     )
 
@@ -5740,12 +5873,10 @@ elif active_section == "🧪 Backtest":
         key="bt_multi_strat_mode",
     )
     bt_dur_label = bc1.selectbox("Duration", ["30 Days", "60 Days", "90 Days", "180 Days", "365 Days", "730 Days"], index=0, key="bt_multi_dur")
-    _default_bt_wallet = max(1000.0, round(float(wallet_data.get("total_inr", 24423.86) or 24423.86), 2))
     bt_wallet_inr = bc2.number_input(
         "Starting Funds / Wallet (₹)",
         min_value=1000.0,
         max_value=10000000.0,
-        value=float(_default_bt_wallet),
         step=1000.0,
         format="%.2f",
         key="bt_multi_wallet",
@@ -5767,25 +5898,21 @@ elif active_section == "🧪 Backtest":
         "Daily Loss Stop / SL Threshold (%)",
         min_value=0.0,
         max_value=25.0,
-        value=float(getattr(strategy_registry, "DAILY_WALLET_LOSS_STOP_PCT", 5.0)),
         step=0.5,
         format="%.1f",
         key="bt_daily_loss_stop_pct",
-        help="Locks new trades until the 05:30 AM IST reset when realized daily loss reaches this % of day-start wallet (Main = 5.0%).",
+        help="Locks new trades until the 05:30 AM IST reset when realized daily loss reaches this % of day-start wallet (Default = 5.0%).",
     )
-    _bt_slot_opts = [1, 2, 3, 4]
-    _bt_live_slots = int(coindcx_engine.get_effective_max_concurrent_trades())
     bt_max_slots = bg3.selectbox(
         "Max Slots",
         _bt_slot_opts,
-        index=_bt_slot_opts.index(_bt_live_slots) if _bt_live_slots in _bt_slot_opts else 0,
         key="bt_max_slots",
         help="Maximum concurrent positions.",
     )
     with bg4:
         st.markdown("<div style='height:26px;'></div>", unsafe_allow_html=True)
         bt_free_margin_guard = st.checkbox(
-            "Enforce Main <90% Free-Margin Guard",
+            "Enforce <90% Free-Margin Guard",
             value=True,
             key="bt_free_margin_guard",
             help="Skips new entries when remaining free wallet equity is below 90% of Single-Trade Margin.",
@@ -5794,32 +5921,36 @@ elif active_section == "🧪 Backtest":
     _live_tuning = strategy_registry.get_strategy_tuning()
     if bt_strat_mode == "mtf_ema50_1d_4h_1h":
         with st.expander(f"v{_DAEMON_VERSION} MTF Backtest Settings", expanded=False, icon=":material/tune:"):
-            st.caption(f"Defaults to your live v{_DAEMON_VERSION} AutoTrade settings. Override here to test variations without affecting the live daemon.")
+            _bt_tun_cap = (
+                f"Defaults to your v{_DAEMON_VERSION} Paper AutoTrade settings. Override here to test variations without affecting the active daemon."
+                if _is_staging_env
+                else f"Defaults to your live v{_DAEMON_VERSION} AutoTrade settings. Override here to test variations without affecting the live daemon."
+            )
+            st.caption(_bt_tun_cap)
             bt_strategy_tuning = _render_mtf_tuning_inputs("bt_tuning", _live_tuning)
     else:
+        with st.expander(f"{strategy_registry.active_manual_label()} Backtest Settings", expanded=False, icon=":material/tune:"):
+            st.caption(f"Defaults to your active {strategy_registry.active_manual_label()} settings. Override here without affecting the daemon.")
+            _btx1, _btx2 = st.columns(2)
+            _bt_bx_risk = float(_btx1.number_input("Risk % / Trade", min_value=0.0, max_value=5.0, value=float(_live_tuning.get("box_risk_pct", coindcx_engine.DEFAULT_BOX_RISK_PCT)), step=0.5, format="%.2f", key="bt_box_risk_pct"))
+            _bt_bx_buf = float(_btx2.number_input("Breakout Buf %", min_value=0.0, max_value=5.0, value=float(_live_tuning.get("box_breakout_buf_pct", coindcx_engine.DEFAULT_BOX_BREAKOUT_BUF_PCT)), step=0.05, format="%.2f", key="bt_box_breakout_buf_pct"))
         bt_strategy_tuning = {
             "box_v23_manual_mode": False,
             "box_disable_daily_ema50_touch": True,
-            "box_breakout_buf_pct": float(_live_tuning.get("box_breakout_buf_pct", coindcx_engine.DEFAULT_BOX_BREAKOUT_BUF_PCT)),
+            "box_breakout_buf_pct": _bt_bx_buf,
             "box_broken_respect_daily_bias": True,
             "box_broken_trail_be_enabled": True,
-            "box_risk_pct": float(_live_tuning.get("box_risk_pct", coindcx_engine.DEFAULT_BOX_RISK_PCT)),
+            "box_risk_pct": _bt_bx_risk,
             "box_ext_atr_override": float(_live_tuning.get("box_ext_atr_override", 2.5)),
             "box_broken_vol_mult": float(_live_tuning.get("box_broken_vol_mult", 1.25)),
         }
 
     _sc1, _sc2 = st.columns([1.6, 1.2])
-    _bt_scope_opts = [
-        "Single Coin (Independent Test)",
-        "Top-4 High-Beta (ETH, SOL, DOGE, XRP)",
-        "Top-5 High-Volume Majors (BTC, ETH, SOL, XRP, DOGE)",
-        "All 12 High-Vol Movers",
-    ]
-    _def_scope_idx = 0 if bt_strat_mode == "mtf_ema50_1d_4h_1h" else 3
+    if st.session_state.get("bt_coin_scope") not in _bt_scope_opts:
+        st.session_state["bt_coin_scope"] = _bt_def_scope
     bt_coin_scope = _sc1.selectbox(
         "Coin Universe / Test Scope",
         _bt_scope_opts,
-        index=_def_scope_idx,
         key="bt_coin_scope",
         help="Run on a single coin (e.g. ETH Solo), Top-4 High-Beta, Top-5 Majors, or all 12 High-Vol Movers.",
     )
@@ -5837,10 +5968,13 @@ elif active_section == "🧪 Backtest":
         _bt_pairs = [bt_single_coin]
         _bt_scope_lbl = f"{clean_sym(bt_single_coin)} Solo"
     else:
+        _sd_opts = [None, 2, 1]
+        _sd_raw_def = int(round(float(bt_strategy_tuning.get("mtf_max_same_dir_slots", 2) or 0)))
+        _sd_def_val = _sd_raw_def if _sd_raw_def in (1, 2) else None
         _sd_choice = _sc2.selectbox(
             "Max Same-Direction Slots (Correlated Cap)",
-            [None, 2, 1],
-            index=0,
+            _sd_opts,
+            index=_sd_opts.index(_sd_def_val),
             format_func=lambda v: "No Cap" if v is None else f"Max {v} Same-Direction",
             key="bt_max_same_dir_slots",
         )
@@ -5863,7 +5997,12 @@ elif active_section == "🧪 Backtest":
         f"**Slots:** `{bt_max_slots}`. *Backtest results use historical CoinDCX data and are hypothetical.*"
     )
 
-    if st.button(f"Run Main-Parity Portfolio Backtest ({_bt_scope_lbl})", icon=":material/emoji_events:", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
+    _bt_run_lbl = (
+        f"Run Paper-Parity Portfolio Backtest ({_bt_scope_lbl})"
+        if _is_staging_env
+        else f"Run Main-Parity Portfolio Backtest ({_bt_scope_lbl})"
+    )
+    if st.button(_bt_run_lbl, icon=":material/emoji_events:", key="btn_run_portfolio_1slot", type="primary", use_container_width=True):
         days_p = int(bt_dur_label.split()[0])
         with st.spinner(f"Simulating {_bt_mode_labels.get(bt_strat_mode, bt_strat_mode)} across {_bt_scope_lbl} ({bt_dur_label} @ {bt_lev}x)..."):
             port_res = coindcx_engine.run_portfolio_single_slot_backtest(
@@ -5921,7 +6060,7 @@ elif active_section == "🧪 Backtest":
             st.html(
                 ui_icons.banner_3d_html(
                     "shield",
-                    f"Main-Parity Guards Audit ({_ga.get('daily_loss_stop_pct', 5.0):.1f}% SL Threshold)",
+                    f"{'Paper-Parity' if _is_staging_env else 'Main-Parity'} Guards Audit ({_ga.get('daily_loss_stop_pct', 5.0):.1f}% SL Threshold)",
                     f"{_lk_days} day(s) hit Daily Loss Stop ({_blk_sl} trades blocked{f': {_lk_dates_s}' if _lk_dates_s else ''}) • "
                     f"Slot Cap Blocked: {_blk_slot} • "
                     f"&lt;90% Free-Margin Blocked: {_blk_fm}"
@@ -5981,11 +6120,12 @@ elif active_section == "🧪 Backtest":
                 f"At **₹1,00,000 (`₹1L`)** Single-Trade Margin, this exact same `{_tot_roi:+.2f}% ROI` equals **+₹{_eq_1l_profit:,.2f}**."
             )
 
-        # 1. Shared Portfolio Breakdown Table (All 12 Coins + Exact Total Row)
+        cs_df = port_out.get("coin_summary_df")
+        _cs_cnt = len(cs_df) if (cs_df is not None and not cs_df.empty) else len(_bt_pairs)
         st.html(
             ui_icons.heading_3d_html(
                 "positions",
-                "Shared Portfolio Breakdown (All 12 Coins)",
+                f"Shared Portfolio Breakdown ({_cs_cnt} Coin{'s' if _cs_cnt != 1 else ''})",
                 size=22,
                 font_size="1.02rem",
                 text_color=text_color,
@@ -5994,7 +6134,6 @@ elif active_section == "🧪 Backtest":
                 margin_bottom="4px",
             )
         )
-        cs_df = port_out.get("coin_summary_df")
         if cs_df is not None and not cs_df.empty:
             _cs_rows = []
             for _, r in cs_df.iterrows():
@@ -6043,13 +6182,12 @@ elif active_section == "🧪 Backtest":
                 f"<tbody>{''.join(_cs_rows)}</tbody>{_tfoot_html}</table></div>"
             )
 
-        # 2. Standalone Per-Coin Backtest Table (Matches Section B of our 30-Day Report)
         st_df = port_out.get("standalone_summary_df")
-        if st_df is not None and not st_df.empty:
+        if st_df is not None and not st_df.empty and len(st_df) > 1:
             with st.expander("View Standalone Per-Coin Backtest (If Each Coin Is Traded Individually Without Sharing Portfolio Slots)", expanded=True, icon=":material/analytics:"):
                 st.caption(
                     f"Each row below shows that coin's **standalone {bt_dur_label} backtest** (`₹{_used_m:,.0f}` margin @ `{_used_l}x` leverage) "
-                    f"when taking all of its own valid setups without waiting on the other 11 coins."
+                    f"when taking all of its own valid setups without waiting on the other {len(st_df) - 1} coin(s)."
                 )
                 _st_rows = []
                 for _, sr in st_df.iterrows():

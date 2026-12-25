@@ -187,6 +187,40 @@ def log_staging_wallet_reset(reset_info: dict, return_details: bool = False):
         print(f"[!] Staging wallet reset log error: {e}")
         return (False, str(e)) if return_details else False
 
+
+def clear_staging_paper_journal(clear_resets: bool = True, return_details: bool = False):
+    """
+    Clears ALL previous paper trade rows strictly inside 'Staging_Trades' (and optionally
+    'Staging_Wallet_Resets'), re-writing clean header rows.
+    NEVER reads, modifies, or clears 'Live_Trades', 'Closed_Trades', 'Failed_Trade_Diagnostics',
+    '_Live_Account_Sync', or Main's '_AutoTrade_State'.
+    """
+    target_sheet = os.getenv("GOOGLE_SHEET_NAME", "Crypto_Trades_Journal")
+    try:
+        book = _client().open(target_sheet)
+        ws_tr = _get_ws(book, STAGING_TRADES_SHEET_NAME)
+        old_tr_vals = ws_tr.get_all_values()
+        removed_trades = max(0, len(old_tr_vals) - 1) if old_tr_vals else 0
+        ws_tr.clear()
+        ws_tr.append_row(STAGING_TRADES_HEADERS)
+
+        removed_resets = 0
+        if clear_resets:
+            ws_rs = _get_ws(book, STAGING_WALLET_RESETS_SHEET_NAME)
+            old_rs_vals = ws_rs.get_all_values()
+            removed_resets = max(0, len(old_rs_vals) - 1) if old_rs_vals else 0
+            ws_rs.clear()
+            ws_rs.append_row(STAGING_WALLET_RESETS_HEADERS)
+
+        msg = (
+            f"Cleared {removed_trades} paper trade(s) from {STAGING_TRADES_SHEET_NAME}"
+            + (f" and {removed_resets} reset row(s) from {STAGING_WALLET_RESETS_SHEET_NAME}." if clear_resets else ".")
+        )
+        return (True, msg) if return_details else True
+    except Exception as e:
+        print(f"[!] Staging journal cleanup error: {e}")
+        return (False, str(e)) if return_details else False
+
 LIVE_TRADES_HEADERS = [
     "Timestamp (IST)", "Pair", "Direction", "Entry ($)",
     "Stop Loss ($)", "TP1 Mid ($)", "TP2 Target ($)", "Qty",

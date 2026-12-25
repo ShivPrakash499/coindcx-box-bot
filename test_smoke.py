@@ -5383,6 +5383,124 @@ def test_40_staging_3lakh_3slot_10x_cleanup_and_journal_link():
     print("  -> PASS: Staging Fixed Rs.3L/3-Slot/10x, Zero Live Sync, Once-Daily Reset, Resets Sheet & Journal Link verified!")
 
 
+def test_41_signals_v40_table_journal_clean_solid_chart_backtest():
+    print("[41/41] Verifying Signals Box Matrix, Staging Journal Clean, Solid High-Contrast Chart & Backtest Cleanup...")
+    import tempfile
+    import coindcx_engine as eng
+    import sheets_logger as sl
+    import strategies as strat_reg
+
+    # 1. sheets_logger.clear_staging_paper_journal clears ONLY Staging_Trades & Staging_Wallet_Resets
+    cleared_tabs = []
+    appended_rows = {}
+    untouched_tabs = []
+
+    class _FakeWS:
+        def __init__(self, name, rows):
+            self.name = name
+            self._rows = list(rows)
+        def get_all_values(self):
+            return list(self._rows)
+        def clear(self):
+            if self.name in ("Live_Trades", "Closed_Trades"):
+                untouched_tabs.append(self.name)
+                raise AssertionError(f"MUST NEVER clear {self.name}!")
+            cleared_tabs.append(self.name)
+            self._rows = []
+        def append_row(self, row):
+            appended_rows[self.name] = list(row)
+            self._rows.append(list(row))
+
+    fake_sheets = {
+        sl.STAGING_TRADES_SHEET_NAME: _FakeWS(sl.STAGING_TRADES_SHEET_NAME, [list(sl.STAGING_TRADES_HEADERS), ["row1"], ["row2"]]),
+        sl.STAGING_WALLET_RESETS_SHEET_NAME: _FakeWS(sl.STAGING_WALLET_RESETS_SHEET_NAME, [list(sl.STAGING_WALLET_RESETS_HEADERS), ["rst1"]]),
+        "Live_Trades": _FakeWS("Live_Trades", [list(sl.LIVE_TRADES_HEADERS), ["live1"]]),
+        "Closed_Trades": _FakeWS("Closed_Trades", [["Exit Time"], ["cls1"]]),
+    }
+
+    class _FakeBook:
+        def worksheet(self, title):
+            return fake_sheets[title]
+
+    class _FakeClient:
+        def open(self, name):
+            return _FakeBook()
+
+    with patch.object(sl, "_client", return_value=_FakeClient()):
+        ok_c, msg_c = sl.clear_staging_paper_journal(clear_resets=True, return_details=True)
+    assert ok_c and "2 paper trade(s)" in msg_c and "1 reset row(s)" in msg_c, (ok_c, msg_c)
+    assert set(cleared_tabs) == {sl.STAGING_TRADES_SHEET_NAME, sl.STAGING_WALLET_RESETS_SHEET_NAME}, cleared_tabs
+    assert not untouched_tabs
+    assert appended_rows[sl.STAGING_TRADES_SHEET_NAME] == sl.STAGING_TRADES_HEADERS
+    assert appended_rows[sl.STAGING_WALLET_RESETS_SHEET_NAME] == sl.STAGING_WALLET_RESETS_HEADERS
+
+    # 2. clean_staging_paper_journal_and_stats blocks on Main, succeeds on Staging (flat & open-position modes)
+    with patch.dict(os.environ, {"APP_ENV": "main"}):
+        ok_m, msg_m = eng.clean_staging_paper_journal_and_stats()
+        assert not ok_m and "Staging only" in msg_m, (ok_m, msg_m)
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.dict(os.environ, {"APP_ENV": "staging"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "clear_staging_paper_journal", return_value=(True, "Cleared 5 paper trade(s).")):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "paper_wallet_inr": 284000.0,
+                "paper_realized_pnl_inr": -16074.92,
+                "paper_withdrawn_inr": 650.23,
+                "paper_topups_inr": 2370.10,
+                "active_trade_locks": {},
+            })
+            ok_sf, msg_sf = eng.clean_staging_paper_journal_and_stats(clear_resets=True)
+            cfg_sf = eng.get_autotrade_config()
+            assert ok_sf and abs(float(cfg_sf["paper_wallet_inr"]) - 300000.0) < 0.01, (ok_sf, msg_sf, cfg_sf)
+            assert cfg_sf["paper_realized_pnl_inr"] == 0.0
+            assert cfg_sf["paper_withdrawn_inr"] == 0.0 and cfg_sf["paper_topups_inr"] == 0.0
+
+            # With open paper position: preserves lock & queues reset
+            eng.save_autotrade_config({
+                "paper_wallet_inr": 290000.0,
+                "paper_realized_pnl_inr": -10000.0,
+                "active_trade_locks": {"B-ETH_USDT": {"pair": "B-ETH_USDT", "is_live_exchange": False, "margin_inr": 50000.0}},
+            })
+            ok_so, msg_so = eng.clean_staging_paper_journal_and_stats(clear_resets=True)
+            cfg_so = eng.get_autotrade_config()
+            assert ok_so and cfg_so["paper_pending_morning_reset"] is True and "B-ETH_USDT" in eng._get_active_locks_map(cfg_so), (ok_so, msg_so, cfg_so)
+            assert abs(float(cfg_so["paper_wallet_inr"]) - 290000.0) < 0.01
+
+    # 3. app.py UI checks: Box matrix visible on box_autotrade_on, Clean Paper Journal, solid Chart lines, Backtest cleanup
+    with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
+        app_src = f_app.read()
+    for must_have in (
+        "if (box_autotrade_on or manual_trade_enabled) and selected_autotrade_mode != \"box_theory\":",
+        "Signals & Watchlist Matrix",
+        "Clean Paper Journal",
+        "btn_confirm_clean_paper_journal",
+        "Enforce <90% Free-Margin Guard",
+        "Run Paper-Parity Portfolio Backtest",
+        "Shared Portfolio Breakdown ({_cs_cnt} Coin",
+        "Backtest Settings",
+    ):
+        assert must_have in app_src, f"Missing expected marker in app.py: {must_have}"
+
+    ch_start = app_src.index('elif active_section == "📈 Chart & Levels":')
+    ch_end = app_src.index('elif active_section == "🧪 Backtest":')
+    chart_block = app_src[ch_start:ch_end]
+    for dashed_tok in ('line_dash="dot"', 'line_dash="dash"', 'line_dash="dashdot"', 'dash="dot"', 'dash="dash"', 'dash="dashdot"'):
+        assert dashed_tok not in chart_block, f"Found non-solid line marker '{dashed_tok}' in Chart & Levels section!"
+
+    # 4. Main strategy invariants remain untouched
+    assert eng.MAX_CONCURRENT_TRADES == 1
+    assert eng.DEFAULT_LEVERAGE == 5
+    assert abs(eng.TRADE_ALLOCATION_FRACTION - 1.0) < 1e-6
+    assert abs(eng.DEFAULT_WALLET_INR - 30000.0) < 1e-6
+    assert strat_reg.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
+
+    print("  -> PASS: Signals Box Matrix, Staging Journal Clean, Solid High-Contrast Chart, Backtest Cleanup & Main Parity verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -5432,6 +5550,7 @@ if __name__ == "__main__":
     test_38_v43_dual_autotrade_and_no_10pct_profit_guard()
     test_39_staging_paper_only_isolation()
     test_40_staging_3lakh_3slot_10x_cleanup_and_journal_link()
+    test_41_signals_v40_table_journal_clean_solid_chart_backtest()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")
