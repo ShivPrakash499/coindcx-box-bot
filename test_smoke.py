@@ -1735,7 +1735,9 @@ def test_16_three_tier_main_staging_experiment_parity():
             hit_after_u, _, _ = eng.check_live_daily_loss_stop(eng.get_paper_wallet_snapshot())
             assert not hit_after_u
 
-            # Verify Staging Paper Free-Margin Anti-Crumb Guard blocks 3rd trade when free paper margin < 90% of slot margin
+            # Verify Staging Paper Free-Margin Anti-Crumb Guard:
+            # (a) Fixed-slot mode (box_risk_pct=0.0): free Rs.4,000 (< 90% of Rs.8,000 slot) MUST be blocked!
+            import strategies as _st_t16
             eng.save_autotrade_config({
                 "paper_wallet_inr": 20000.0,
                 "paper_daily_start_wallet": {"date": today_s, "inr": 20000.0},
@@ -1745,13 +1747,44 @@ def test_16_three_tier_main_staging_experiment_parity():
                     "B-ETH_USDT": {"pair": "B-ETH_USDT", "margin_inr": 8000.0, "is_live_exchange": False, "opened_ts": time.time()},
                 },
             })
-            # Remaining free paper margin = 20000 - 16000 = Rs.4,000 (< 90% of Rs.8,000)
-            ok_fm_stg, msg_fm_stg, _ = eng.execute_autotrade_two_entry_signal(
-                pair="B-SOL_USDT",
-                sig={"signal": "SHORT", "strategy_id": "box_theory", "entry": 70.0, "tp1": 69.0, "tp2": 67.5, "stop_loss": 71.5, "levels": {"trend_bias": "BEARISH", "RH": 70.5, "RL": 67.5, "MID": 69.0, "SH": 71.2, "SL": 66.5}},
-                single_trade_margin_inr=8000.0, leverage=10,
-            )
+            _sig_sol_t16 = {"signal": "SHORT", "strategy_id": "box_theory", "entry": 70.0, "tp1": 69.0, "tp2": 67.5, "stop_loss": 71.5, "levels": {"trend_bias": "BEARISH", "RH": 70.5, "RL": 67.5, "MID": 69.0, "SH": 71.2, "SL": 66.5}}
+            with _st_t16.strategy_tuning_override({"box_risk_pct": 0.0}):
+                ok_fm_stg, msg_fm_stg, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-SOL_USDT", sig=_sig_sol_t16, single_trade_margin_inr=8000.0, leverage=10,
+                )
             assert not ok_fm_stg and "Insufficient Free Margin Guard" in msg_fm_stg, (ok_fm_stg, msg_fm_stg)
+
+            # (b) Risk-sized mode (box_risk_pct=2.0, est risk margin ~Rs.3,440): Rs.2,000 free IS blocked,
+            #     while Rs.11,732 free on a Rs.15,062 wallet with Sidebar Margin=Rs.15,000 PASSES free-margin guard!
+            eng.save_autotrade_config({
+                "paper_wallet_inr": 20000.0,
+                "active_trade_locks": {
+                    "B-BTC_USDT": {"pair": "B-BTC_USDT", "margin_inr": 9000.0, "is_live_exchange": False, "opened_ts": time.time()},
+                    "B-ETH_USDT": {"pair": "B-ETH_USDT", "margin_inr": 9000.0, "is_live_exchange": False, "opened_ts": time.time()},
+                },
+            })
+            with _st_t16.strategy_tuning_override({"box_risk_pct": 2.0}):
+                ok_fm_rs, msg_fm_rs, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-SOL_USDT", sig=_sig_sol_t16, single_trade_margin_inr=8000.0, leverage=5,
+                )
+                assert not ok_fm_rs and "Insufficient Free Margin Guard" in msg_fm_rs, (ok_fm_rs, msg_fm_rs)
+
+                eng.save_autotrade_config({
+                    "paper_wallet_inr": 15062.13,
+                    "paper_daily_start_wallet": {"date": today_s, "inr": 15062.13},
+                    "single_trade_margin_inr": 15000.0,
+                    "user_custom_margin": True,
+                    "max_concurrent_trades": 3,
+                    "active_trade_locks": {
+                        "B-SOL_USDT": {"pair": "B-SOL_USDT", "direction": "SHORT", "margin_inr": 3329.53, "is_live_exchange": False, "opened_ts": time.time()},
+                    },
+                })
+                with patch.object(eng, "compute_market_bias", return_value={"bias": "BEARISH"}), \
+                     patch.object(eng, "fetch_live_ticker", return_value={"last_price": 70.0, "bid": 69.95, "ask": 70.05}):
+                    ok_fm_pass, msg_fm_pass, _ = eng.execute_autotrade_two_entry_signal(
+                        pair="B-ETH_USDT", sig=_sig_sol_t16, single_trade_margin_inr=15000.0, leverage=5,
+                    )
+                assert ok_fm_pass and "Insufficient Free Margin Guard" not in msg_fm_pass, (ok_fm_pass, msg_fm_pass)
 
     # 3. Verify Experiment Backtest Engine enforces Main's 5% SL Threshold, Free-Margin Guard, & Guard Telemetry
     synth_trades = pd.DataFrame([
@@ -3076,6 +3109,64 @@ def test_26_one_time_sl_no_reinforcement_keep_profit_ratchets():
                         f"Full fill after dust initial SL must NOT re-send sl_price, got {mock_tpsl_dust.call_args}"
                     )
 
+            # 7. Failed initial TP/SL in sync_full_2entry_runner_to_position marks Pending Retry (NOT Synced),
+            #    retries ONCE on next daemon tick, then stops re-attaching if user later removes SL!
+            sol_naked_pos = {
+                "id": "pos_sol_retry_1",
+                "pair": "B-SOL_USDT",
+                "direction": "SHORT",
+                "quantity": 2.59,
+                "entry_price": 60.46,
+                "mark_price": 60.55,
+                "leverage": 5,
+                "stop_loss": None,
+                "take_profit": None,
+            }
+            with patch.object(eng, "fetch_coindcx_active_positions", return_value=[sol_naked_pos]), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(False, "CoinDCX TP/SL Error: 502")), \
+                 patch("sheets_logger.save_autotrade_state_to_sheet", return_value=True):
+                ok_sy_f, _, det_sy_f = eng.sync_full_2entry_runner_to_position(
+                    pair="B-SOL_USDT", direction="SHORT", entry1_px=60.46,
+                    tp1_px=59.6179, tp2_px=57.90, sl_px=61.4457,
+                    total_margin_inr=3323.26, leverage=5, strategy_id="box_theory", set_sl=True,
+                )
+            assert ok_sy_f and det_sy_f["sl_attached"] is False and det_sy_f["tp_attached"] is False, det_sy_f
+            lk_retry = det_sy_f["lock"]
+            assert lk_retry["initial_sl_set"] is False and lk_retry["initial_tp_set"] is False, lk_retry
+            assert "Pending Retry" in lk_retry["mode"] and "Synced" not in lk_retry["mode"], lk_retry
+
+            # Next daemon cycle retries TP/SL cleanly while mark is safe, flips flags True & restores Synced mode!
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[sol_naked_pos]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 60.55}), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_rt_ok, \
+                 patch("sheets_logger.save_autotrade_state_to_sheet", return_value=True):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_rt_ok.call_count == 1, f"Expected initial TP/SL retry once, got {mock_rt_ok.call_count}"
+                assert mock_rt_ok.call_args.kwargs.get("sl_price") == lk_retry["stop_loss"], mock_rt_ok.call_args
+                assert mock_rt_ok.call_args.kwargs.get("tp_price") == lk_retry["tp2"], mock_rt_ok.call_args
+                lk_after = eng._get_active_locks_map()["B-SOL_USDT"]
+                assert lk_after["initial_sl_set"] is True and lk_after["initial_tp_set"] is True, lk_after
+                assert "Synced" in lk_after["mode"] and lk_after["last_tpsl_error"] == "", lk_after
+                # User subsequently removes SL on CoinDCX (stop_loss=None) -> MUST NOT re-attach!
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_rt_ok.call_count == 1, f"Must NOT re-attach SL after initial retry succeeded, got {mock_rt_ok.call_count}"
+
+            # 8. Emergency Breach Guard: if initial SL never attached & mark already breached SL, close immediately!
+            breached_lock = {
+                **lk_retry, "opened_ts": time.time() - 120.0, "entry1_pending": False,
+                "initial_sl_set": False, "initial_tp_set": False, "stop_loss": 61.4457,
+            }
+            eng.save_autotrade_config({"active_trade_lock": breached_lock, "active_trade_locks": {"B-SOL_USDT": breached_lock}})
+            sol_breached_pos = {**sol_naked_pos, "mark_price": 61.49}
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[sol_breached_pos]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 61.49}), \
+                 patch.object(eng, "exit_coindcx_position", return_value=(True, "Closed")) as mock_em_exit, \
+                 patch("sheets_logger.save_autotrade_state_to_sheet", return_value=True):
+                st_em = eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert mock_em_exit.call_count == 1, f"Expected emergency exit for naked breached SL, got {mock_em_exit.call_count}"
+                assert "B-SOL_USDT" not in eng._get_active_locks_map(), st_em
+                assert "emergency-closed" in str(st_em.get("source", "")), st_em
+
     print("  -> PASS: One-Time Initial SL (Zero Auto-Heal / Reinforcement on Manual & Open App Trades) + Profit Ratchets verified!")
 
 
@@ -4239,6 +4330,19 @@ def test_33_gcp_headless_daemon_heartbeat_and_lock_guard():
                     cleared_lks = eng.reconcile_local_locks_from_sheet_if_flat("main")
                     assert cleared_lks == ["B-SOL_USDT"] and "B-SOL_USDT" not in eng._get_active_locks_map(), cleared_lks
                     assert not mock_rec_save2.called, "reconcile_local_locks_from_sheet_if_flat must NOT echo back to Sheet!"
+
+                # 4c-ii. Remote Sheet holds filled lock (entry1_pending=False) -> updates stale local pending lock locally!
+                stale_pend_sol2 = dict(fresh_pend_sol, entry1_pending=True, initial_sl_set=False, opened_ts=time.time() - 300.0)
+                filled_rem_sol2 = dict(fresh_pend_sol, entry1_pending=False, initial_sl_set=True, initial_tp_set=True, mode="App/API Live Execution (TP1/TP2/SL Synced)")
+                eng.save_autotrade_config({"active_trade_locks": {"B-SOL_USDT": stale_pend_sol2}, "active_trade_lock": stale_pend_sol2}, persist_sheet=False)
+                eng._ACTIVE_POSITIONS_CACHE["data"] = [{"pair": "B-SOL_USDT", "direction": "LONG", "quantity": 2.0}]
+                with patch.object(sl, "load_autotrade_state_from_sheet", return_value={"active_trade_locks": {"B-SOL_USDT": filled_rem_sol2}}), \
+                     patch.object(sl, "save_autotrade_state_to_sheet", return_value=True) as mock_rec_save3:
+                    upd_lks = eng.reconcile_local_locks_from_sheet_if_flat("main")
+                    assert upd_lks == ["B-SOL_USDT"], upd_lks
+                    assert eng._get_active_locks_map()["B-SOL_USDT"]["entry1_pending"] is False
+                    assert not mock_rec_save3.called, "Stale-pending sync must NOT echo back to Sheet!"
+                eng._ACTIVE_POSITIONS_CACHE["data"] = []
 
                 # 4d. Live register_app_trade_lock syncs synchronously to Google Sheet (`sync_sheet=True`)
                 with patch.object(sl, "save_autotrade_state_to_sheet", return_value=True) as mock_reg_save, \
