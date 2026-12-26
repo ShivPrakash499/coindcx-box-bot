@@ -267,7 +267,8 @@ def _note(strategy_id: str, sig: dict) -> str:
 
 
 def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd_inr: float = 85.0,
-                   send: bool = True, strategy_ids=None, autotrade: bool = None) -> list:
+                   send: bool = True, strategy_ids=None, autotrade: bool = None,
+                   allow_execution: bool = True) -> list:
     """
     Scans high-volatility crypto futures pairs (ordered by live 24h volatility) at 10x leverage:
       1. Suppresses alerts and trades for any asset ALREADY in an active Live CoinDCX trade (`open_live_pairs`).
@@ -577,7 +578,9 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                 # If AutoTrade is toggled ON in Sidebar and no other coin is active, place the 2-Entry + Runner trade!
                 # Even if a SIGNAL email was already sent earlier while AutoTrade was OFF, execute immediately
                 # as long as this confirmed signal has not already been autotraded!
-                _strat_auto_enabled = (
+                # When `allow_execution=False` (e.g. Streamlit UI while 24/7 GCP VM leads on main), scan only
+                # and never place split-brain live orders from the UI render thread.
+                _strat_auto_enabled = bool(allow_execution) and (
                     box_autotrade_on
                     if (auto_mode == "mtf_ema50_1d_4h_1h" and str(sig.get("strategy_id") or s.id) == "box_theory")
                     else bool(autotrade)

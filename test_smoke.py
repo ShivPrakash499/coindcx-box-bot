@@ -1160,7 +1160,8 @@ def test_10_strategy3_four_improvements_and_staging_paper_autotrade():
             eng.save_autotrade_config({"active_trade_lock": lk_run})
             with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
                  patch.object(eng, "fetch_live_ticker", return_value={"last_price": 7.140}), \
-                 patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=(1, "Cancelled")) as mock_canc:
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=1) as mock_canc:
                 st_canc = eng.get_active_portfolio_trade_status(manage_exchange=True)
                 assert st_canc["is_occupied"] is False and mock_canc.called, f"Expected unfilled Entry 1 cancelled at TP1, got {st_canc}"
 
@@ -1856,7 +1857,7 @@ def test_17_paper_trading_journal_fixes():
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 44, f"Expected v44, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 45, f"Expected v45, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -4669,7 +4670,7 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 44
+    assert eng._REQUIRED_DAEMON_VERSION == 45
     assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
     assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
@@ -4834,7 +4835,7 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 44
+    assert eng._REQUIRED_DAEMON_VERSION == 45
     assert "v42_v1a_rule_ab_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert "mtf_sl_streak_state" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
@@ -5501,6 +5502,291 @@ def test_41_signals_v40_table_journal_clean_solid_chart_backtest():
     print("  -> PASS: Signals Box Matrix, Staging Journal Clean, Solid High-Contrast Chart, Backtest Cleanup & Main Parity verified!")
 
 
+def test_42_v45_live_tpsl_split_brain_cancel_and_ast_signature_guard():
+    print("[42/42] Verifying v45 Live SL/TP Safety, Split-Brain Guard, Fail-Closed Cancel, Orphan Recovery & AST Signature Check...")
+    import ast
+    import inspect
+    import tempfile
+    import coindcx_engine as eng
+    import signal_monitor as sm
+    import sheets_logger as sl
+    import strategies as strat_reg
+
+    assert eng._REQUIRED_DAEMON_VERSION == 45
+
+    # 1. Static AST Keyword-Argument Signature Verification across app.py, signal_scanner.py, signal_monitor.py, strategies.py
+    # Catches any call-site kwarg mismatch (like `deployment="main"` vs `deployment_id="main"`) BEFORE commit!
+    alias_modules = {
+        "coindcx_engine": eng,
+        "eng": eng,
+        "signal_monitor": sm,
+        "sm": sm,
+        "sheets_logger": sl,
+        "sl": sl,
+        "_sl": sl,
+        "strategy_registry": strat_reg,
+        "strat_registry": strat_reg,
+        "_strat_mod": strat_reg,
+    }
+    bad_calls = []
+    for fname in ("app.py", "signal_scanner.py", "signal_monitor.py", "strategies.py"):
+        fpath = os.path.join(ROOT_DIR, fname)
+        with open(fpath, "r", encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), filename=fname)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if not isinstance(node.func.value, ast.Name):
+                continue
+            mod = alias_modules.get(node.func.value.id)
+            if mod is None:
+                continue
+            fn_name = node.func.attr
+            fn_obj = getattr(mod, fn_name, None)
+            if not callable(fn_obj) or inspect.isclass(fn_obj):
+                continue
+            try:
+                sig = inspect.signature(fn_obj)
+            except (TypeError, ValueError):
+                continue
+            params = sig.parameters
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for kw in node.keywords:
+                if kw.arg is None:
+                    continue  # **kwargs unpack
+                if not has_var_kw and kw.arg not in params:
+                    bad_calls.append(f"{fname}:{node.lineno} {node.func.value.id}.{fn_name}({kw.arg}=...) not in {list(params.keys())}")
+    assert not bad_calls, f"AST call-site keyword signature mismatches detected:\n" + "\n".join(bad_calls)
+
+    # 2. Split-brain execution guard: app.py gates Signals tab UI execution when GCP VM daemon leads,
+    #    and signal_monitor.scan_and_alert(..., allow_execution=False) blocks BOTH MTF V1a and Box Sweep execution!
+    with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app:
+        app_src = f_app.read()
+    assert 'reconcile_local_locks_from_sheet_if_flat(deployment_id="main")' in app_src
+    assert 'reconcile_local_locks_from_sheet_if_flat(deployment="main")' not in app_src
+    assert "_ui_allow_exec = bool(_is_staging_env or not _gcp_lead_signals)" in app_src
+    assert "allow_execution=_ui_allow_exec" in app_src
+    assert "if _ui_allow_exec and (autotrade_on or box_autotrade_on)" in app_src
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        t_state = os.path.join(tmpdir, "alert_state.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(sm, "STATE_FILE", t_state), \
+             patch.dict(os.environ, {"APP_ENV": "main", "APP_DEPLOYMENT_ID": "main"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_to_google_sheet", return_value=True):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng._PERSIST["recently_cleared_locks"] = {}
+            eng._PERSIST["last_sheet_cfg_pull_ts"] = 0.0
+            sm._MEM_STATE.clear()
+            sm._LAST_SCAN_CACHE["ts"] = 0.0
+            eng.save_autotrade_config({
+                "enabled": True,
+                "box_autotrade_enabled": True,
+                "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+                "max_concurrent_trades": 3,
+                "active_trade_locks": {},
+                "active_trade_lock": None,
+            }, persist_sheet=False)
+            fake_box_sig = {
+                "signal": "SHORT", "signal_kind": "SELL_SWEEP", "strategy_id": "box_theory",
+                "candle_ts": 1798260000000, "entry": 1.05, "stop_loss": 1.07, "tp1": 1.02, "tp2": 0.99,
+                "roe_tp1": 14.0, "margin_inr": 3000.0, "leverage": 5, "trigger_zone": "RH-SH",
+            }
+            with patch.object(sm, "scan_pair", return_value=fake_box_sig), \
+                 patch.object(eng, "fetch_top_volatility_movers", return_value=[{"pair": "B-ETH_USDT"}]), \
+                 patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False, "active_pairs": [], "count": 0}), \
+                 patch.object(eng, "fetch_coindcx_active_positions", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": True, "total_inr": 15000.0, "available_inr": 15000.0}), \
+                 patch.object(eng, "get_open_entry_limit_orders", return_value=[]), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})), \
+                 patch.object(eng, "execute_autotrade_two_entry_signal") as mock_exec_sb:
+                sm.scan_and_alert(
+                    pairs=["B-ETH_USDT"], margin_inr=3000.0, leverage=5, usd_inr=106.0,
+                    send=False, strategy_ids=["box_theory"], autotrade=True, allow_execution=False,
+                )
+                assert not mock_exec_sb.called, "allow_execution=False MUST block BOTH MTF and Box Sweep execution!"
+
+            # 3. Multi-process lock merge in sync_durable_config_from_sheet + anti-resurrection + progression
+            now_t = time.time()
+            xrp_lk = {
+                "pair": "B-XRP_USDT", "direction": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h",
+                "entry": 0.80, "stop_loss": 0.84, "tp1": 0.72, "tp2": 0.52,
+                "entry1_pending": True, "initial_sl_set": False, "initial_tp_set": False,
+                "is_live_exchange": True, "is_manual": False, "opened_ts": now_t - 300.0,
+            }
+            eth_lk = {
+                "pair": "B-ETH_USDT", "direction": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h",
+                "entry": 1562.15, "stop_loss": 1615.0, "tp1": 1456.0, "tp2": 1015.0,
+                "entry1_pending": True, "initial_sl_set": False, "initial_tp_set": False,
+                "is_live_exchange": True, "is_manual": False, "opened_ts": now_t - 120.0,
+            }
+            eng.save_autotrade_config({"active_trade_locks": {"B-XRP_USDT": xrp_lk}, "active_trade_lock": xrp_lk}, persist_sheet=False)
+            with patch.object(sl, "load_autotrade_state_from_sheet", return_value={
+                "active_trade_locks": {"B-XRP_USDT": xrp_lk, "B-ETH_USDT": eth_lk},
+            }):
+                merged_cfg = eng.sync_durable_config_from_sheet(deployment_id="main", force=True)
+            m_locks = eng._get_active_locks_map(merged_cfg)
+            assert "B-XRP_USDT" in m_locks and "B-ETH_USDT" in m_locks, f"GCP VM failed to merge missing remote ETH lock! {m_locks}"
+
+            # Filled lock progression: remote filled advances local pending, and stale remote pending NEVER regresses local filled!
+            eth_filled = dict(eth_lk, entry1_pending=False, initial_sl_set=True, initial_tp_set=True)
+            with patch.object(sl, "load_autotrade_state_from_sheet", return_value={"active_trade_locks": {"B-XRP_USDT": xrp_lk, "B-ETH_USDT": eth_filled}}):
+                prog_cfg = eng.sync_durable_config_from_sheet(deployment_id="main", force=True)
+            assert eng._get_active_locks_map(prog_cfg)["B-ETH_USDT"]["entry1_pending"] is False
+            with patch.object(sl, "load_autotrade_state_from_sheet", return_value={"active_trade_locks": {"B-XRP_USDT": xrp_lk, "B-ETH_USDT": eth_lk}}):
+                no_reg_cfg = eng.sync_durable_config_from_sheet(deployment_id="main", force=True)
+            assert eng._get_active_locks_map(no_reg_cfg)["B-ETH_USDT"]["entry1_pending"] is False, "Stale remote pending lock regressed filled lock!"
+
+            # Anti-resurrection: after daemon clears XRP locally+Sheet, a stale Sheet snapshot with old XRP must NOT resurrect it!
+            eng.clear_autotrade_active_lock("B-XRP_USDT", sync_sheet=True)
+            with patch.object(sl, "load_autotrade_state_from_sheet", return_value={"active_trade_locks": {"B-XRP_USDT": xrp_lk, "B-ETH_USDT": eth_filled}}):
+                no_res_cfg = eng.sync_durable_config_from_sheet(deployment_id="main", force=True)
+            assert "B-XRP_USDT" not in eng._get_active_locks_map(no_res_cfg), "Cleared lock was resurrected from stale Sheet!"
+
+            # Reconcile hydrates missing GCP locks into empty UI cache without writing back to Sheet
+            eng.save_autotrade_config({"active_trade_locks": {}, "active_trade_lock": None}, persist_sheet=False)
+            prev_pos_d = eng._ACTIVE_POSITIONS_CACHE.get("data")
+            prev_pos_t = eng._ACTIVE_POSITIONS_CACHE.get("last_ok_ts")
+            try:
+                eng._ACTIVE_POSITIONS_CACHE["data"] = []
+                eng._ACTIVE_POSITIONS_CACHE["last_ok_ts"] = time.time()
+                with patch.object(sl, "load_autotrade_state_from_sheet", return_value={"active_trade_locks": {"B-ETH_USDT": eth_filled}}), \
+                     patch.object(sl, "save_autotrade_state_to_sheet", return_value=True) as mock_rec_no_write:
+                    hyd = eng.reconcile_local_locks_from_sheet_if_flat(deployment_id="main")
+                assert hyd == ["B-ETH_USDT"] and "B-ETH_USDT" in eng._get_active_locks_map()
+                assert not mock_rec_no_write.called
+            finally:
+                eng._ACTIVE_POSITIONS_CACHE["data"] = prev_pos_d
+                eng._ACTIVE_POSITIONS_CACHE["last_ok_ts"] = prev_pos_t
+
+            # 4. Verified open-orders error handling + fail-closed 45-min cancel + cancel-race fill recovery!
+            class _Resp:
+                def __init__(self, code, data):
+                    self.status_code = code
+                    self._data = data
+                def json(self):
+                    return self._data
+
+            with patch.object(eng, "_send_coindcx_signed_request", side_effect=[(_Resp(200, []), None), (_Resp(500, {}), "err")]):
+                assert eng.fetch_coindcx_open_orders(return_none_on_error=True) is None, "API failure on sell side must return None!"
+
+            # 4a. 45-min expiry when CoinDCX cancel FAILS (order still open) -> lock MUST be preserved!
+            exp_eth_lk = dict(eth_lk, entry1_order_id="oid_eth_1", opened_ts=time.time() - (eng.ENTRY1_LIMIT_EXPIRY_SEC + 120.0))
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": exp_eth_lk}, "active_trade_lock": exp_eth_lk}, persist_sheet=False)
+            still_open_ord = [{"id": "oid_eth_1", "pair": "B-ETH_USDT", "side": "sell", "stage": "entry", "order_type": "limit_order"}]
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1558.0}), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=0), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=still_open_ord), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert "B-ETH_USDT" in eng._get_active_locks_map(), "Lock MUST stay active when resting order is still open after cancel attempt!"
+
+            # 4b. 45-min expiry cancel-race: order FILLED right before cancel -> MUST attach SL/TP immediately, NOT clear lock!
+            race_pos = {
+                "id": "pos_eth_race", "pair": "B-ETH_USDT", "direction": "SHORT", "quantity": 0.029,
+                "entry_price": 1562.15, "mark_price": 1560.0, "leverage": 5, "stop_loss": None, "take_profit": None,
+            }
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", side_effect=[[], [race_pos]]), \
+                 patch.object(eng, "fetch_coindcx_active_positions", return_value=[race_pos]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1560.0}), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=0), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_race_tpsl, \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert mock_race_tpsl.call_count == 1, f"Cancel-race fill MUST attach TP/SL immediately! calls={mock_race_tpsl.call_count}"
+            assert mock_race_tpsl.call_args.kwargs.get("sl_price") == 1615.0
+            lk_after_race = eng._get_active_locks_map().get("B-ETH_USDT") or {}
+            assert lk_after_race.get("entry1_pending") is False and lk_after_race.get("initial_sl_set") is True, lk_after_race
+
+            # 4c. 45-min expiry when CoinDCX confirms order absent & no position -> clears lock cleanly!
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": exp_eth_lk}, "active_trade_lock": exp_eth_lk}, persist_sheet=False)
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1558.0}), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders", return_value=1), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})):
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert "B-ETH_USDT" not in eng._get_active_locks_map(), "Verified cancelled expired order must clear lock cleanly!"
+
+            # 4d. UI fast-path (manage_exchange=False) when Streamlit leads (_ext_lead_ok=False) MUST NOT clear pending lock!
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": exp_eth_lk}, "active_trade_lock": exp_eth_lk}, persist_sheet=False)
+            prev_sv = eng._PERSIST.get("session_verified")
+            prev_pd2 = eng._ACTIVE_POSITIONS_CACHE.get("data")
+            prev_pt2 = eng._ACTIVE_POSITIONS_CACHE.get("last_ok_ts")
+            try:
+                eng._PERSIST["session_verified"] = True
+                eng._ACTIVE_POSITIONS_CACHE["data"] = []
+                eng._ACTIVE_POSITIONS_CACHE["last_ok_ts"] = time.time()
+                with patch.object(eng, "get_cached_external_daemon_status", return_value=(False, {})):
+                    eng.get_active_portfolio_trade_status(manage_exchange=False)
+                assert "B-ETH_USDT" in eng._get_active_locks_map(), "UI fast-path must NEVER clear entry1_pending when GCP is not leading!"
+            finally:
+                eng._PERSIST["session_verified"] = prev_sv
+                eng._ACTIVE_POSITIONS_CACHE["data"] = prev_pd2
+                eng._ACTIVE_POSITIONS_CACHE["last_ok_ts"] = prev_pt2
+
+            # 5. Orphan-Fill Initial SL/TP Safety Net + Manual & User-Removed-SL Immunity!
+            # 5a. Naked live ETH position with NO active lock, matching recent pending history (`initial_sl_set=False`) -> RECOVERED!
+            orphan_hist = [{
+                **eth_lk, "closed": True, "initial_sl_set": False, "initial_tp_set": False,
+                "opened_ts": time.time() - 3600.0, "status": "APP_API_LOCK_SET",
+            }]
+            eng.save_autotrade_config({"active_trade_locks": {}, "active_trade_lock": None, "history": orphan_hist}, persist_sheet=False)
+            orphan_pos = {
+                "id": "pos_eth_orphan", "pair": "B-ETH_USDT", "direction": "SHORT", "quantity": 0.029,
+                "entry_price": 1562.15, "mark_price": 1559.0, "leverage": 5, "stop_loss": None, "take_profit": None,
+            }
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[orphan_pos]), \
+                 patch.object(eng, "fetch_coindcx_active_positions", return_value=[orphan_pos]), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_orph_tpsl:
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert mock_orph_tpsl.call_count == 1, f"Orphan naked AutoTrade MUST be recovered with SL/TP! calls={mock_orph_tpsl.call_count}"
+            assert mock_orph_tpsl.call_args.kwargs.get("sl_price") == 1615.0
+            assert "B-ETH_USDT" in eng._get_active_locks_map()
+
+            # 5b. User-removed-SL immunity: most-recent history row ALREADY had `initial_sl_set=True` -> NEVER re-attach!
+            user_removed_hist = [
+                {**eth_lk, "entry1_pending": False, "initial_sl_set": True, "initial_tp_set": True, "opened_ts": time.time() - 1800.0},
+                {**eth_lk, "entry1_pending": True, "initial_sl_set": False, "initial_tp_set": False, "opened_ts": time.time() - 2400.0},
+            ]
+            eng.save_autotrade_config({"active_trade_locks": {}, "active_trade_lock": None, "history": user_removed_hist}, persist_sheet=False)
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[orphan_pos]), \
+                 patch.object(eng, "fetch_coindcx_active_positions", return_value=[orphan_pos]), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_no_heal:
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert not mock_no_heal.called, "MUST NOT re-attach SL when initial SL was already set once (user-removed-SL immunity)!"
+
+            # 5c. Pure manual CoinDCX trade (not in history) -> 100% untouched!
+            eng.save_autotrade_config({"active_trade_locks": {}, "active_trade_lock": None, "history": []}, persist_sheet=False)
+            with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[orphan_pos]), \
+                 patch.object(eng, "fetch_coindcx_active_positions", return_value=[orphan_pos]), \
+                 patch.object(eng, "update_coindcx_position_tpsl", return_value=(True, "OK")) as mock_man_no:
+                eng.get_active_portfolio_trade_status(manage_exchange=True)
+            assert not mock_man_no.called, "MUST NOT touch pure manual CoinDCX trades!"
+
+            # 5d. Cold-start / version-bump _upgrade_all_in_memory_functions_and_disarm() MUST preserve active_trade_locks!
+            eng.save_autotrade_config({"active_trade_locks": {"B-ETH_USDT": eth_lk}, "active_trade_lock": eth_lk}, persist_sheet=False)
+            prev_dv = eng._PERSIST.get("emergency_disarm_version")
+            prev_sv2 = eng._PERSIST.get("session_verified")
+            try:
+                eng._PERSIST["emergency_disarm_version"] = -1
+                eng._PERSIST["session_verified"] = False
+                with patch.object(eng, "_trigger_bg_wallet_refresh"), \
+                     patch.object(eng, "_trigger_bg_positions_refresh"):
+                    eng._upgrade_all_in_memory_functions_and_disarm()
+                assert "B-ETH_USDT" in eng._get_active_locks_map(), "Cold-start version bump MUST NEVER wipe active_trade_locks!"
+            finally:
+                eng._PERSIST["emergency_disarm_version"] = prev_dv
+                eng._PERSIST["session_verified"] = prev_sv2
+
+    print("  -> PASS: v45 Live SL/TP Safety, Split-Brain Guard, Fail-Closed Cancel, Orphan Recovery & AST Signature Check verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -5551,6 +5837,7 @@ if __name__ == "__main__":
     test_39_staging_paper_only_isolation()
     test_40_staging_3lakh_3slot_10x_cleanup_and_journal_link()
     test_41_signals_v40_table_journal_clean_solid_chart_backtest()
+    test_42_v45_live_tpsl_split_brain_cancel_and_ast_signature_guard()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

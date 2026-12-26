@@ -450,7 +450,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 44
+_REQUIRED_DAEMON_VERSION = 45
 _AUTOTRADE_SHORT_NAME = "MTF V1a"
 _MANUAL_BOX_VERSION = 40
 _MANUAL_SHORT_NAME = "Box Sweep"
@@ -1865,10 +1865,12 @@ def classify_coindcx_open_order(
     }
 
 
-def fetch_coindcx_open_orders():
+def fetch_coindcx_open_orders(return_none_on_error: bool = False):
     """
     Fetches open/pending futures orders (Limit, TP/SL, Untriggered) from CoinDCX Futures API.
     Filters out filled/cancelled/zero-remaining orders and deduplicates by order ID.
+    When `return_none_on_error=True`, returns `None` if either side query fails or returns non-200
+    so callers never mistake a transient API error for 'zero open orders'.
     """
     if _is_paper_only_env():
         return []
@@ -1881,6 +1883,7 @@ def fetch_coindcx_open_orders():
 
     orders = []
     seen_ids = set()
+    all_sides_ok = True
     for side in ("buy", "sell"):
         req_payload = dict(base_payload, side=side)
         res, _ = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders", req_payload)
@@ -1897,9 +1900,14 @@ def fetch_coindcx_open_orders():
                                 continue
                             seen_ids.add(oid)
                         orders.append(item)
-            except Exception:
-                pass
+            except Exception as _oo_e:
+                all_sides_ok = False
+                print(f"[Open Orders Parse Error] ({side}): {_oo_e}")
+        else:
+            all_sides_ok = False
 
+    if return_none_on_error and not all_sides_ok:
+        return None
     return orders
 
 
@@ -6275,9 +6283,10 @@ def sync_durable_config_from_sheet(deployment_id: str | None = None, force: bool
     """
     Pulls UI-controlled AutoTrade settings (`enabled`, `manual_trade_enabled`, `strategy_tuning`,
     `email_alerts_enabled`, margin/leverage) from `_AutoTrade_State[deployment_id]` into local config
-    without clobbering active daemon-owned `active_trade_locks` (hydrates locks only if local is empty).
-    Used by the 24/7 external GCP VM daemon (`signal_scanner.py`) so Streamlit sidebar toggles take
-    effect on the GCP VM within one 60-second scan cycle.
+    while safely merging missing/newer remote active locks without clobbering active daemon locks or
+    resurrecting locks this process just closed.
+    Used by the 24/7 external GCP VM daemon (`signal_scanner.py`) so Streamlit sidebar toggles and
+    failover locks take effect on the GCP VM within one 60-second scan cycle.
     """
     dep_id = str(deployment_id or _get_deployment_id() or "").strip()
     local_cfg = get_autotrade_config()
@@ -6297,12 +6306,44 @@ def sync_durable_config_from_sheet(deployment_id: str | None = None, force: bool
         for k in _UI_SYNCED_AUTOTRADE_KEYS:
             if k in remote and remote.get(k) != local_cfg.get(k):
                 updates[k] = remote.get(k)
-        # Hydrate active_trade_locks from Sheet ONLY when local daemon has no active locks yet (e.g. cold boot)
-        if not _get_active_locks_map(local_cfg):
-            rem_locks = _get_active_locks_map(remote)
-            if rem_locks:
-                updates["active_trade_locks"] = rem_locks
-                updates["active_trade_lock"] = max(rem_locks.values(), key=lambda x: float(x.get("opened_ts", 0.0) or 0.0))
+        # Safely merge remote active_trade_locks without ever wiping local daemon locks
+        # or resurrecting a lock that this process just closed/cancelled.
+        local_locks = _get_active_locks_map(local_cfg)
+        rem_locks = _get_active_locks_map(remote)
+        if rem_locks:
+            recently_cleared = _PERSIST.setdefault("recently_cleared_locks", {})
+            merged_locks = {k: dict(v) for k, v in local_locks.items()}
+            locks_changed = False
+            for rk, rlk in rem_locks.items():
+                if not isinstance(rlk, dict) or not rlk.get("pair"):
+                    continue
+                rem_ts = float(rlk.get("opened_ts", 0.0) or 0.0)
+                if rk not in merged_locks:
+                    clr_ts = float(recently_cleared.get(rk, 0.0) or 0.0)
+                    if clr_ts > 0.0 and rem_ts > 0.0 and rem_ts <= (clr_ts + 2.0):
+                        continue
+                    merged_locks[rk] = dict(rlk)
+                    locks_changed = True
+                else:
+                    loc_lk = merged_locks[rk]
+                    loc_ts = float(loc_lk.get("opened_ts", 0.0) or 0.0)
+                    loc_pair = str(loc_lk.get("pair") or str(rk).split("::")[0])
+                    rem_pair = str(rlk.get("pair") or str(rk).split("::")[0])
+                    loc_dir = str(loc_lk.get("direction", "")).upper()
+                    rem_dir = str(rlk.get("direction", "")).upper()
+                    if loc_pair == rem_pair and loc_dir == rem_dir and (loc_ts <= 0 or rem_ts <= 0 or abs(loc_ts - rem_ts) < 60.0):
+                        # Only advance state forward (pending->filled or initial TP/SL False->True); never regress.
+                        rem_progressed = (
+                            (bool(loc_lk.get("entry1_pending", False)) and not bool(rlk.get("entry1_pending", False)))
+                            or (loc_lk.get("initial_sl_set") is False and rlk.get("initial_sl_set") is True)
+                            or (loc_lk.get("initial_tp_set") is False and rlk.get("initial_tp_set") is True)
+                        )
+                        if rem_progressed:
+                            merged_locks[rk] = dict(rlk)
+                            locks_changed = True
+            if locks_changed and merged_locks:
+                updates["active_trade_locks"] = merged_locks
+                updates["active_trade_lock"] = max(merged_locks.values(), key=lambda x: float(x.get("opened_ts", 0.0) or 0.0))
         if updates:
             # Write directly to local cache without echoing back to Sheet (prevents ping-pong writes)
             merged = dict(local_cfg)
@@ -6321,13 +6362,14 @@ def sync_durable_config_from_sheet(deployment_id: str | None = None, force: bool
 
 def reconcile_local_locks_from_sheet_if_flat(deployment_id: str | None = None) -> list[str]:
     """
-    Reconciles stale local UI live AutoTrade locks against remote `_AutoTrade_State[deployment_id]`
+    Reconciles local UI live AutoTrade locks against remote `_AutoTrade_State[deployment_id]`
     without writing back to Google Sheets:
       1. If CoinDCX positions (fresh < 120s) AND remote `_AutoTrade_State` confirm 0 open positions/locks,
          clears stale non-manual live locks older than 90s locally.
-      2. If remote `_AutoTrade_State` holds a filled lock (`entry1_pending=False`) for a pair/direction
-         where local UI still holds a stale `entry1_pending=True` lock, syncs the filled lock locally so
-         Streamlit Cloud never overwrites the GCP VM's filled state back to pending.
+      2. If remote `_AutoTrade_State` holds a filled/updated lock (`entry1_pending=False` or initial TP/SL set)
+         where local UI still holds a stale pending lock, syncs the progressed lock locally.
+      3. Drops stale non-manual local locks removed by the GCP VM (when not present in CoinDCX positions & >=90s)
+         and hydrates missing non-manual live locks created by the GCP VM so the UI banner stays in sync.
     """
     if is_staging_environment() or is_experiment_environment():
         return []
@@ -6336,8 +6378,6 @@ def reconcile_local_locks_from_sheet_if_flat(deployment_id: str | None = None) -
         return []
     local_cfg = get_autotrade_config()
     locks_map = _get_active_locks_map(local_cfg)
-    if not locks_map:
-        return []
     cached_pos = _ACTIVE_POSITIONS_CACHE.get("data")
     last_ok_ts = float(_ACTIVE_POSITIONS_CACHE.get("last_ok_ts", 0.0) or 0.0)
     if not (isinstance(cached_pos, list) and (time.time() - last_ok_ts) < 120.0):
@@ -6345,11 +6385,14 @@ def reconcile_local_locks_from_sheet_if_flat(deployment_id: str | None = None) -
     try:
         import sheets_logger as _sl
         remote = _sl.load_autotrade_state_from_sheet(dep_id)
-    except Exception:
+    except Exception as _rec_err:
+        print(f"[Lock Reconcile Sheet Load Error] ({dep_id}): {_rec_err}")
         return []
     if not isinstance(remote, dict):
         return []
     rem_locks = _get_active_locks_map(remote)
+    if not locks_map and not rem_locks:
+        return []
     if not rem_locks:
         if len(cached_pos) != 0:
             return []
@@ -6367,28 +6410,53 @@ def reconcile_local_locks_from_sheet_if_flat(deployment_id: str | None = None) -
                 cleared.append(str(l_key))
         return cleared
 
+    now_r = time.time()
+    cached_pos_pairs = {str(p.get("pair")) for p in cached_pos if isinstance(p, dict) and p.get("pair")}
     updated_keys: list[str] = []
-    merged_locks = dict(locks_map)
+    merged_locks = {k: dict(v) for k, v in locks_map.items()}
+
+    # 1. Remove local non-manual live locks already closed/cancelled on GCP VM, or advance stale pending locks
     for l_key, lk in list(locks_map.items()):
         if not isinstance(lk, dict):
             continue
         is_manual_lk = bool(lk.get("is_manual", False)) or ("manual" in str(lk.get("mode") or "").lower())
         if not bool(lk.get("is_live_exchange", False)) or is_manual_lk:
             continue
-        if not bool(lk.get("entry1_pending", False)):
-            continue
-        rem_lk = rem_locks.get(l_key)
-        if not isinstance(rem_lk, dict) or bool(rem_lk.get("entry1_pending", False)):
-            continue
         loc_pair = str(lk.get("pair") or str(l_key).split("::")[0])
+        rem_lk = rem_locks.get(l_key)
+        if not isinstance(rem_lk, dict):
+            lk_ts = float(lk.get("opened_ts", 0.0) or 0.0)
+            if loc_pair not in cached_pos_pairs and lk_ts > 0 and (now_r - lk_ts) >= 90.0:
+                merged_locks.pop(l_key, None)
+                updated_keys.append(str(l_key))
+            continue
         rem_pair = str(rem_lk.get("pair") or str(l_key).split("::")[0])
         loc_dir = str(lk.get("direction", "")).upper()
         rem_dir = str(rem_lk.get("direction", "")).upper()
         if loc_pair == rem_pair and loc_dir == rem_dir:
-            merged_locks[l_key] = dict(rem_lk)
-            updated_keys.append(str(l_key))
+            rem_progressed = (
+                (bool(lk.get("entry1_pending", False)) and not bool(rem_lk.get("entry1_pending", False)))
+                or (lk.get("initial_sl_set") is False and rem_lk.get("initial_sl_set") is True)
+                or (lk.get("initial_tp_set") is False and rem_lk.get("initial_tp_set") is True)
+            )
+            if rem_progressed:
+                merged_locks[l_key] = dict(rem_lk)
+                updated_keys.append(str(l_key))
+
+    # 2. Hydrate missing non-manual live locks created by the GCP VM into local UI state
+    for r_key, r_lk in rem_locks.items():
+        if r_key in merged_locks or not isinstance(r_lk, dict) or not r_lk.get("pair"):
+            continue
+        r_is_manual = bool(r_lk.get("is_manual", False)) or ("manual" in str(r_lk.get("mode") or "").lower())
+        if bool(r_lk.get("is_live_exchange", False)) and not r_is_manual:
+            merged_locks[r_key] = dict(r_lk)
+            updated_keys.append(str(r_key))
+
     if updated_keys:
-        next_primary = max(merged_locks.values(), key=lambda x: float(x.get("opened_ts", 0.0) or 0.0))
+        next_primary = (
+            max(merged_locks.values(), key=lambda x: float(x.get("opened_ts", 0.0) or 0.0))
+            if merged_locks else None
+        )
         save_autotrade_config(
             {"active_trade_lock": next_primary, "active_trade_locks": merged_locks},
             sync_sheet=False,
@@ -6523,9 +6591,15 @@ def clear_autotrade_active_lock(pair: str = None, sync_sheet: bool = False, pers
         locks_map = _get_active_locks_map(cfg)
         hist = list(cfg.get("history") or [])
         target_pairs = [str(pair)] if pair else list(locks_map.keys())
+        recently_cleared = _PERSIST.setdefault("recently_cleared_locks", {})
         for p_pair in target_pairs:
             prev_lock = locks_map.pop(p_pair, None)
             p_ts = float((prev_lock or {}).get("opened_ts", 0.0) or 0.0)
+            if persist_sheet:
+                recently_cleared[str(p_pair)] = max(
+                    float(recently_cleared.get(str(p_pair), 0.0) or 0.0),
+                    p_ts if p_ts > 0 else time.time(),
+                )
             for h in hist:
                 if isinstance(h, dict) and h.get("pair") == p_pair:
                     if p_ts <= 0 or abs(float(h.get("opened_ts", 0.0) or 0.0) - p_ts) < 5.0:
@@ -6743,6 +6817,7 @@ def sync_full_2entry_runner_to_position(
     is_manual: bool = False,
     register_lock: bool = True,
     single_tp_only: bool = False,
+    matched_pos_override: dict | None = None,
 ) -> tuple[bool, str, dict]:
     """
     Synchronizes all components of the Smart Hybrid setup onto an active CoinDCX position:
@@ -6756,6 +6831,8 @@ def sync_full_2entry_runner_to_position(
     u_inr = float(usd_inr or get_coindcx_live_usdt_inr_rate())
     positions = fetch_coindcx_active_positions(force_refresh=True)
     matched_pos = next((p for p in positions if p.get("pair") == pair), None)
+    if (not matched_pos or not matched_pos.get("id")) and isinstance(matched_pos_override, dict) and matched_pos_override.get("id"):
+        matched_pos = matched_pos_override
     if not matched_pos or not matched_pos.get("id"):
         return False, f"No active position found on CoinDCX for {pair} yet.", {}
 
@@ -7105,6 +7182,9 @@ def register_app_trade_lock(
         )
     )
     locks_map[lock_key] = lock_info
+    recently_cleared = _PERSIST.setdefault("recently_cleared_locks", {})
+    recently_cleared.pop(str(lock_key), None)
+    recently_cleared.pop(str(pair), None)
     hist = cfg.get("history", [])
     hist.insert(0, {**lock_info, "status": "APP_API_LOCK_SET"})
     save_autotrade_config(
@@ -7395,6 +7475,104 @@ def _find_matching_app_trade_record(pos: dict) -> dict | None:
     return None
 
 
+def _recover_orphan_autotrade_position_tpsl(pos: dict, cfg: dict | None = None) -> dict | None:
+    """
+    Orphan-Fill Safety Net: if a live CoinDCX position appears with NO exchange SL and NO exchange TP
+    and has NO active lock in `active_trade_locks`, checks recent non-manual AutoTrade `history`
+    (most-recent matching pair+direction within 6h).
+    ONLY recovers if the most-recent matching record had `initial_sl_set is False` (i.e. initial SL
+    was NEVER attached — e.g. a pending Maker Limit filled after a lock/cancel race).
+    STRICTLY preserves manual-trade immunity AND never re-attaches SL if initial SL was already set
+    once (`initial_sl_set is True`) and later removed by the user on CoinDCX.
+    """
+    if _is_paper_only_env() or not isinstance(pos, dict):
+        return None
+    pid = pos.get("id")
+    pair = str(pos.get("pair") or "").strip()
+    if not pid or not pair:
+        return None
+    if pos.get("stop_loss") is not None or pos.get("take_profit") is not None:
+        return None
+    direction = str(pos.get("direction", "LONG")).upper()
+    is_long = direction in ("LONG", "BUY")
+    entry_p = float(pos.get("entry_price", 0.0) or 0.0)
+    mark_p = float(pos.get("mark_price", entry_p) or entry_p)
+    if entry_p <= 0:
+        return None
+
+    cur_cfg = cfg if isinstance(cfg, dict) else get_autotrade_config()
+    now_ts = time.time()
+    hist = list(cur_cfg.get("history") or [])
+    matched_idx = None
+    matched_rec = None
+    for idx_h, h in enumerate(hist[:20]):
+        if not isinstance(h, dict) or str(h.get("pair") or "") != pair:
+            continue
+        if bool(h.get("is_manual", False)) or ("manual" in str(h.get("mode") or "").lower()):
+            return None
+        if not bool(h.get("is_live_exchange", False)):
+            continue
+        h_ts = float(h.get("opened_ts", 0.0) or 0.0)
+        if h_ts <= 0 or (now_ts - h_ts) > 6 * 3600:
+            continue
+        h_dir = str(h.get("direction", "")).upper()
+        if (h_dir in ("LONG", "BUY")) != is_long:
+            continue
+        h_entry = float(h.get("entry", 0.0) or 0.0)
+        if h_entry > 0 and abs(entry_p - h_entry) / entry_p > 0.015:
+            continue
+        # Most-recent matching record for this pair+direction decides eligibility:
+        # if initial SL was ALREADY set once (or already recovered), never touch it!
+        if h.get("initial_sl_set") is not False or bool(h.get("orphan_tpsl_recovered", False)):
+            return None
+        matched_idx = idx_h
+        matched_rec = h
+        break
+
+    if matched_rec is None:
+        return None
+
+    h_sl = float(matched_rec.get("stop_loss", 0.0) or 0.0)
+    h_tp1 = float(matched_rec.get("tp1", 0.0) or 0.0)
+    h_tp2 = float(matched_rec.get("tp2", 0.0) or h_tp1 or 0.0)
+    h_e2 = float(matched_rec.get("entry2_sweep", 0.0) or 0.0)
+    h_strat = str(matched_rec.get("strategy_id") or "box_theory")
+    h_single_tp = str(matched_rec.get("tp1_order_id") or "") == "BOX_SINGLE_TP_ONLY"
+    h_margin = float(matched_rec.get("margin_inr", 20000.0) or 20000.0)
+    h_lev = int(matched_rec.get("leverage", 5) or 5)
+
+    if matched_idx is not None:
+        hist[matched_idx] = {**matched_rec, "orphan_tpsl_recovered": True}
+        save_autotrade_config({"history": hist[:30]}, sync_sheet=True)
+
+    # Emergency breach check: if naked orphan already breached its planned SL, exit immediately
+    if h_sl > 0 and mark_p > 0 and ((mark_p <= h_sl) if is_long else (mark_p >= h_sl)):
+        ex_ok, ex_msg = exit_coindcx_position(str(pid), pair=pair)
+        print(f"[Orphan AutoTrade Recovery] {pair}: naked orphan breached SL ${h_sl} (mark ${mark_p}) -> emergency exit ok={ex_ok}: {ex_msg}")
+        return None
+
+    ok_rec, msg_rec, det_rec = sync_full_2entry_runner_to_position(
+        pair=pair,
+        direction="LONG" if is_long else "SHORT",
+        entry1_px=entry_p,
+        entry2_px=h_e2,
+        tp1_px=h_tp1,
+        tp2_px=h_tp2,
+        sl_px=h_sl,
+        total_margin_inr=h_margin,
+        leverage=h_lev,
+        strategy_id=h_strat,
+        set_sl=True,
+        is_manual=False,
+        register_lock=True,
+        single_tp_only=h_single_tp,
+        matched_pos_override=pos,
+    )
+    print(f"[Orphan AutoTrade Recovery] {pair}: recovered pending AutoTrade & attached SL/TP (ok={ok_rec}): {msg_rec}")
+    rec_lock = (det_rec or {}).get("lock")
+    return rec_lock if isinstance(rec_lock, dict) else None
+
+
 def _auto_protect_live_position_tp1_sl(pos: dict) -> None:
     """
     Manages in-profit SL ratchets (80% TP1 breakeven, TP1 profit-lock, halfway-to-TP2 runner)
@@ -7573,7 +7751,12 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                 _lk_pair = str(_lk_v.get("pair") or str(_lp_k).split("::")[0])
                 _lk_ts = float(_lk_v.get("opened_ts", 0.0) or 0.0)
                 _lk_is_manual = bool(_lk_v.get("is_manual", False)) or ("manual" in str(_lk_v.get("mode") or "").lower())
-                _lk_min_age = ENTRY1_LIMIT_EXPIRY_SEC if bool(_lk_v.get("entry1_pending", False)) else 90.0
+                _lk_is_pend = bool(_lk_v.get("entry1_pending", False))
+                # Never clear an entry1_pending lock in UI fast-path unless the external GCP VM daemon is leading
+                # (when Streamlit is leading, only `manage_exchange=True` with verified CoinDCX cancellation may clear it).
+                if _lk_is_pend and not _ext_lead_ok:
+                    continue
+                _lk_min_age = ENTRY1_LIMIT_EXPIRY_SEC if _lk_is_pend else 90.0
                 if (
                     bool(_lk_v.get("is_live_exchange", False))
                     and not _lk_is_manual
@@ -7581,7 +7764,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                     and (_now_ui - _lk_ts) >= _lk_min_age
                     and not any(isinstance(p, dict) and p.get("pair") == _lk_pair for p in _cached_p)
                 ):
-                    clear_autotrade_active_lock(_lp_k, persist_sheet=not _ext_lead_ok)
+                    clear_autotrade_active_lock(_lp_k, persist_sheet=False if _lk_is_pend else (not _ext_lead_ok))
                     locks_map.pop(_lp_k, None)
             if not locks_map and len(_cached_p) == 0:
                 return {"is_occupied": False, "has_active_trade": False, "active_pair": None, "active_pairs": [], "count": 0, "max_slots": _max_slots_eff, "source": "Slot Free (App Trade Closed on Exchange)"}
@@ -7675,6 +7858,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
             print(f"[Daily Profit/Loss Exit Guard Notice]: {_dg_e}")
 
         cached_open_orders = None
+        cached_open_orders_fetched = False
         managed_locks: dict[str, dict] = {}
         closed_notes: list[str] = []
 
@@ -7763,7 +7947,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                         lock["initial_sl_set"] = True
                                         save_autotrade_config({"active_trade_lock": lock})
                             else:
-                                _sync_ok_p, _, _sync_det_p = sync_full_2entry_runner_to_position(
+                                _sync_ok_p, _sync_msg_p, _sync_det_p = sync_full_2entry_runner_to_position(
                                     pair=l_pair,
                                     direction=l_dir,
                                     entry1_px=float(matched_live_pos.get("entry_price") or l_entry),
@@ -7776,12 +7960,19 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     strategy_id=str(lock.get("strategy_id", "box_theory") or "box_theory"),
                                     set_sl=not bool(lock.get("initial_sl_set")),
                                     single_tp_only=is_single_tp_lock,
+                                    matched_pos_override=matched_live_pos,
                                 )
                                 if _sync_ok_p and isinstance((_sync_det_p or {}).get("lock"), dict):
                                     lock = _sync_det_p["lock"]
                                 else:
                                     lock["entry1_pending"] = False
-                                    save_autotrade_config({"active_trade_lock": lock})
+                                    if not bool(lock.get("initial_sl_set")):
+                                        lock["initial_sl_set"] = False
+                                    if not bool(lock.get("initial_tp_set")):
+                                        lock["initial_tp_set"] = False
+                                    lock["mode"] = "App/API Live Execution (TP/SL Pending Retry)"
+                                    lock["last_tpsl_error"] = str(_sync_msg_p or "Initial fill sync failed")[:200]
+                                    save_autotrade_config({"active_trade_lock": lock}, sync_sheet=True)
                                 e1_pending = False
                                 l_entry = float(lock.get("entry", l_entry) or l_entry)
                                 l_tp1 = float(lock.get("tp1", l_tp1) or l_tp1)
@@ -7921,20 +8112,77 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                     elif e1_pending:
                         _pend_px = float(fetch_live_ticker(l_pair).get("last_price", 0.0) or 0.0)
                         _is_long_p = l_dir in ("LONG", "BUY")
+                        _want_side = "BUY" if _is_long_p else "SELL"
                         _ran_to_tp1 = (_pend_px >= l_tp1) if (_is_long_p and _pend_px > 0 and l_tp1 > 0) else ((_pend_px <= l_tp1) if (not _is_long_p and _pend_px > 0 and l_tp1 > 0) else False)
                         _broke_sl = (_pend_px <= l_sl) if (_is_long_p and _pend_px > 0 and l_sl > 0) else ((_pend_px >= l_sl) if (not _is_long_p and _pend_px > 0 and l_sl > 0) else False)
                         _expired_e1 = (l_ts > 0 and (time.time() - l_ts) >= ENTRY1_LIMIT_EXPIRY_SEC)
                         if _ran_to_tp1 or _broke_sl or _expired_e1:
-                            cancel_coindcx_open_entry_orders(l_pair, e1_oid or None)
-                            clear_autotrade_active_lock(l_pair)
+                            _c_cnt = cancel_coindcx_open_entry_orders(l_pair, e1_oid or None)
+                            if _c_cnt == 0 and e1_oid:
+                                cancel_coindcx_open_entry_orders(l_pair, order_id=None, side=_want_side.lower())
+                            # Fail-closed verification: NEVER clear a pending lock until CoinDCX confirms BOTH
+                            # that the resting order is absent AND that no live position opened in a fill/cancel race!
+                            _oo_after = fetch_coindcx_open_orders(return_none_on_error=True)
+                            _pos_after = _fetch_coindcx_active_positions_sync(return_none_on_error=True)
+                            _filled_in_race = (
+                                next((p for p in _pos_after if isinstance(p, dict) and p.get("pair") == l_pair), None)
+                                if isinstance(_pos_after, list) else None
+                            )
+                            if _filled_in_race and _filled_in_race.get("id"):
+                                _rc_ok, _rc_msg, _rc_det = sync_full_2entry_runner_to_position(
+                                    pair=l_pair,
+                                    direction=l_dir,
+                                    entry1_px=float(_filled_in_race.get("entry_price") or l_entry),
+                                    entry2_px=l_entry2,
+                                    tp1_px=l_tp1,
+                                    tp2_px=l_tp2,
+                                    sl_px=l_sl,
+                                    total_margin_inr=float(lock.get("margin_inr", 20000.0) or 20000.0),
+                                    leverage=int(lock.get("leverage", 10) or 10),
+                                    strategy_id=str(lock.get("strategy_id", "box_theory") or "box_theory"),
+                                    set_sl=not bool(lock.get("initial_sl_set")),
+                                    single_tp_only=is_single_tp_lock,
+                                    matched_pos_override=_filled_in_race,
+                                )
+                                print(f"[Cancel-Race Fill Recovered] {l_pair}: filled before cancel; attached TP/SL (ok={_rc_ok}): {_rc_msg}")
+                                if _rc_ok and isinstance((_rc_det or {}).get("lock"), dict):
+                                    lock = _rc_det["lock"]
+                                else:
+                                    lock["entry1_pending"] = False
+                                    lock["initial_sl_set"] = False
+                                    lock["initial_tp_set"] = False
+                                    lock["mode"] = "App/API Live Execution (TP/SL Pending Retry)"
+                                    save_autotrade_config({"active_trade_lock": lock}, sync_sheet=True)
+                                managed_locks[l_key] = lock
+                                continue
+                            _still_open_after = (
+                                _oo_after is None
+                                or _pos_after is None
+                                or any(
+                                    o.get("pair") == l_pair
+                                    and o.get("stage") != "tpsl_exit"
+                                    and str(o.get("side", "")).upper() == _want_side
+                                    and (not e1_oid or str(o.get("id", "")) == e1_oid)
+                                    for o in _oo_after
+                                )
+                            )
+                            if _still_open_after:
+                                print(f"[Cancel Verify Hold] {l_pair}: order still open or unverified after cancel attempt; keeping lock active.")
+                                managed_locks[l_key] = lock
+                                continue
+                            clear_autotrade_active_lock(l_key, sync_sheet=True)
                             _why_c = "TP1 Reached Before Fill" if _ran_to_tp1 else ("SL Breached" if _broke_sl else "45m Limit Expired")
                             closed_notes.append(f"{l_pair} cancelled ({_why_c})")
                             continue
 
                         if l_ts > 0 and (time.time() - l_ts) >= 90 and fetch_coindcx_futures_balance().get("is_live_api"):
+                            if not cached_open_orders_fetched:
+                                cached_open_orders = fetch_coindcx_open_orders(return_none_on_error=True)
+                                cached_open_orders_fetched = True
                             if cached_open_orders is None:
-                                cached_open_orders = fetch_coindcx_open_orders() or []
-                            _want_side = "BUY" if _is_long_p else "SELL"
+                                # Fail closed on transient open-orders API error: never drop a live pending lock!
+                                managed_locks[l_key] = lock
+                                continue
                             _still_open = any(
                                 o.get("pair") == l_pair
                                 and str(o.get("side", "")).upper() == _want_side
@@ -7948,13 +8196,39 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                             else:
                                 miss_cnt = int(lock.get("missing_count", 0)) + 1
                                 if miss_cnt >= 2:
+                                    _pos_mchk = _fetch_coindcx_active_positions_sync(return_none_on_error=True)
+                                    if _pos_mchk is None:
+                                        managed_locks[l_key] = lock
+                                        continue
+                                    _filled_mchk = next((p for p in _pos_mchk if isinstance(p, dict) and p.get("pair") == l_pair), None)
+                                    if _filled_mchk and _filled_mchk.get("id"):
+                                        _rm_ok, _rm_msg, _rm_det = sync_full_2entry_runner_to_position(
+                                            pair=l_pair,
+                                            direction=l_dir,
+                                            entry1_px=float(_filled_mchk.get("entry_price") or l_entry),
+                                            entry2_px=l_entry2,
+                                            tp1_px=l_tp1,
+                                            tp2_px=l_tp2,
+                                            sl_px=l_sl,
+                                            total_margin_inr=float(lock.get("margin_inr", 20000.0) or 20000.0),
+                                            leverage=int(lock.get("leverage", 10) or 10),
+                                            strategy_id=str(lock.get("strategy_id", "box_theory") or "box_theory"),
+                                            set_sl=not bool(lock.get("initial_sl_set")),
+                                            single_tp_only=is_single_tp_lock,
+                                            matched_pos_override=_filled_mchk,
+                                        )
+                                        print(f"[Missing-Order Fill Recovered] {l_pair}: filled before missing-order clear (ok={_rm_ok}): {_rm_msg}")
+                                        if _rm_ok and isinstance((_rm_det or {}).get("lock"), dict):
+                                            lock = _rm_det["lock"]
+                                        managed_locks[l_key] = lock
+                                        continue
                                     cancel_coindcx_open_entry_orders(l_pair, e1_oid or "")
-                                    clear_autotrade_active_lock(l_pair)
+                                    clear_autotrade_active_lock(l_key, sync_sheet=True)
                                     closed_notes.append(f"{l_pair} Entry 1 Limit cancelled on exchange")
                                     continue
                                 lock["missing_count"] = miss_cnt
                                 save_autotrade_config({"active_trade_lock": lock})
-                        managed_locks[l_pair] = lock
+                        managed_locks[l_key] = lock
                         continue
                     elif l_ts > 0 and (time.time() - l_ts) >= 90 and fetch_coindcx_futures_balance().get("is_live_api"):
                         # Require 2 consecutive confirmed 200-OK missing position checks for THIS pair before releasing lock
@@ -7968,7 +8242,7 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     "Daily Target Hit (1:3 R:R TP)" if _miss_win else "Daily Stop Loss Hit (Fixed SH/SL)",
                                     pair=l_pair,
                                 )
-                            clear_autotrade_active_lock(l_pair)
+                            clear_autotrade_active_lock(l_key, sync_sheet=True)
                             closed_notes.append(f"{l_pair} closed on exchange")
                             continue
                         else:
@@ -8494,20 +8768,28 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 continue
 
                 managed_locks[l_key] = lock
-            except Exception:
+            except Exception as _mlk_e:
+                print(f"[Active Lock Manage Error] {l_pair}: {_mlk_e}")
                 managed_locks[l_key] = lock
 
         # Safeguard any OTHER live CoinDCX positions that don't have a local lock entry
+        # (never re-process a pair that was already handled/closed in `sorted_locks` during this tick!)
         if any_live_lock and live_positions:
             _managed_base_pairs = {str(lk.get("pair") or k.split("::")[0]) for k, lk in managed_locks.items()}
+            _handled_base_pairs = _managed_base_pairs | {str(lk.get("pair") or k.split("::")[0]) for k, lk in sorted_locks}
             for other_pos in live_positions:
                 o_pair = other_pos.get("pair")
-                if not o_pair or o_pair in _managed_base_pairs:
+                if not o_pair or o_pair in _handled_base_pairs:
                     continue
                 try:
+                    _rec_lk = _recover_orphan_autotrade_position_tpsl(other_pos, get_autotrade_config())
+                    if isinstance(_rec_lk, dict) and _rec_lk.get("pair"):
+                        managed_locks[str(_rec_lk.get("lock_key") or o_pair)] = _rec_lk
+                        _handled_base_pairs.add(o_pair)
+                        continue
                     _auto_protect_live_position_tp1_sl(other_pos)
-                except Exception:
-                    pass
+                except Exception as _op_e:
+                    print(f"[Other Live Pos Safeguard Error] {o_pair}: {_op_e}")
 
         if managed_locks:
             primary_lock = max(managed_locks.values(), key=lambda x: float(x.get("opened_ts", 0.0) or 0.0))
@@ -8566,7 +8848,9 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
             if live_pos:
                 if manage_exchange:
                     for lp_item in live_pos:
-                        _auto_protect_live_position_tp1_sl(lp_item)
+                        _rec_fb = _recover_orphan_autotrade_position_tpsl(lp_item, cfg)
+                        if not _rec_fb:
+                            _auto_protect_live_position_tp1_sl(lp_item)
                 first_p = live_pos[0]
                 _act_pairs3 = [p.get("pair") for p in live_pos if p.get("pair")]
                 return {
@@ -12005,6 +12289,10 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "_pin_coindcx_nat_session": _pin_coindcx_nat_session,
             "_fetch_coindcx_futures_balance_sync": _fetch_coindcx_futures_balance_sync,
             "_fetch_coindcx_active_positions_sync": _fetch_coindcx_active_positions_sync,
+            "fetch_coindcx_open_orders": fetch_coindcx_open_orders,
+            "sync_durable_config_from_sheet": sync_durable_config_from_sheet,
+            "reconcile_local_locks_from_sheet_if_flat": reconcile_local_locks_from_sheet_if_flat,
+            "_recover_orphan_autotrade_position_tpsl": _recover_orphan_autotrade_position_tpsl,
             "get_autotrade_config": get_autotrade_config,
             "get_rotational_margin_inr": get_rotational_margin_inr,
             "get_coindcx_live_usdt_inr_rate": get_coindcx_live_usdt_inr_rate,
@@ -12090,10 +12378,9 @@ def _upgrade_all_in_memory_functions_and_disarm():
             _WALLET_BALANCE_CACHE["last_good_live"] = None
             _ACTIVE_POSITIONS_CACHE["data"] = None
             _ACTIVE_POSITIONS_CACHE["last_ok_ts"] = 0.0
-            try:
-                clear_autotrade_active_lock()
-            except Exception:
-                pass
+            # NEVER wipe active_trade_locks on cold import / version bump!
+            # Pending CoinDCX limit orders and open live/paper positions rely on their locks
+            # surviving restarts so post-fill TP/SL attachment and trailing exits never get orphaned.
 
     # Proactively warm live positions & wallet balance in background if not yet verified (Main live only),
     # or immediately publish verified live account state to Crypto_Trades_Journal so peer deployments stay synced!

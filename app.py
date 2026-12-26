@@ -188,7 +188,7 @@ def _inject_browser_favicon():
 
 IST = pytz.timezone("Asia/Kolkata")
 
-def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strategy_ids=None, autotrade=False):
+def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strategy_ids=None, autotrade=False, allow_execution=True):
     """Calls signal_monitor.scan_and_alert safely even across hot-reloads on Streamlit Cloud."""
     if not signal_monitor:
         return []
@@ -201,6 +201,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             send=send,
             strategy_ids=strategy_ids,
             autotrade=autotrade,
+            allow_execution=allow_execution,
         )
     except TypeError:
         try:
@@ -213,6 +214,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
                 send=send,
                 strategy_ids=strategy_ids,
                 autotrade=autotrade,
+                allow_execution=allow_execution,
             )
         except TypeError:
             return signal_monitor.scan_and_alert(
@@ -220,7 +222,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 44
+_DAEMON_VERSION = 45
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -255,9 +257,9 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                         # and clear any stale local UI locks once Sheet + CoinDCX both confirm flat.
                         try:
                             if hasattr(coindcx_engine, "reconcile_local_locks_from_sheet_if_flat"):
-                                coindcx_engine.reconcile_local_locks_from_sheet_if_flat(deployment="main")
-                        except Exception:
-                            pass
+                                coindcx_engine.reconcile_local_locks_from_sheet_if_flat(deployment_id="main")
+                        except Exception as _rec_err:
+                            print(f"[Lock Reconcile Error]: {_rec_err}")
                         time.sleep(60)
                         continue
                     if _is_stg_worker:
@@ -644,12 +646,12 @@ def get_cached_top_movers(watch_tuple: tuple, top_n: int = 6):
     return coindcx_engine.fetch_top_volatility_movers(list(watch_tuple), top_n=top_n)
 
 @st.cache_data(ttl=60, show_spinner=False)
-def get_cached_signals_scan(watch_tuple: tuple, m_inr: float, lev: int, u_inr: float, strat_tuple: tuple, auto_send: bool, auto_trade: bool):
+def get_cached_signals_scan(watch_tuple: tuple, m_inr: float, lev: int, u_inr: float, strat_tuple: tuple, auto_send: bool, auto_trade: bool, allow_execution: bool = True):
     # UI render calls `send=False` so browser refreshes never block or send duplicate emails while cold;
-    # the 24/7 background daemon (`_monitor_worker`) handles `send=True` with synchronous live position verification!
+    # when the 24/7 GCP VM daemon leads on main, `allow_execution=False` prevents split-brain UI orders.
     return _safe_scan_and_alert(
         list(watch_tuple), m_inr, lev, u_inr,
-        send=False, strategy_ids=list(strat_tuple), autotrade=auto_trade
+        send=False, strategy_ids=list(strat_tuple), autotrade=auto_trade, allow_execution=allow_execution
     )
 
 @st.cache_data(ttl=45, show_spinner=False)
@@ -2871,16 +2873,26 @@ if active_section == "⚡ Signals":
             if box_autotrade_on
             else strategy_registry.active_autotrade_label()
         )
+        _gcp_lead_signals = False
+        if not _is_staging_env and not _is_experiment_env and hasattr(coindcx_engine, "get_cached_external_daemon_status"):
+            _gcp_lead_signals, _ = coindcx_engine.get_cached_external_daemon_status(max_age_sec=240.0, deployment="main")
+        _ui_allow_exec = bool(_is_staging_env or not _gcp_lead_signals)
         with st.spinner(f"Scanning live {_scan_lbl} AutoTrade signals..."):
             results = get_cached_signals_scan(
                 tuple(_v37_scope_pairs), round(float(margin_inr), 0), int(leverage), round(float(usd_inr), 0),
-                tuple(monitor_strategy_ids), bool(monitor_on), bool(autotrade_on)
+                tuple(monitor_strategy_ids), bool(monitor_on), bool(autotrade_on), allow_execution=_ui_allow_exec
             )
         active_signals = [r for r in results if r.get("signal") and r["signal"].get("signal") not in (None, "NEUTRAL")]
 
-        # If AutoTrade is ON and a slot is still free,
+        if _gcp_lead_signals and (autotrade_on or box_autotrade_on):
+            st.caption(
+                "24/7 GCP VM Daemon is actively leading live AutoTrade execution & TP/SL protection "
+                "(browser UI runs in read-only scan mode to prevent split-brain orders)."
+            )
+
+        # If AutoTrade is ON, no external GCP daemon is leading, and a slot is still free,
         # immediately execute the highest-priority confirmed signal so already-confirmed signals trigger right away!
-        if (autotrade_on or box_autotrade_on) and active_signals and not _slot_status.get("is_occupied"):
+        if _ui_allow_exec and (autotrade_on or box_autotrade_on) and active_signals and not _slot_status.get("is_occupied"):
             _just_autotraded = next((r for r in results if r.get("autotraded")), None)
             if _just_autotraded:
                 st.session_state["last_autotrade_banner"] = (
