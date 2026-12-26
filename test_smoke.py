@@ -1857,7 +1857,7 @@ def test_17_paper_trading_journal_fixes():
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 45, f"Expected v45, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 46, f"Expected v46, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -2664,6 +2664,7 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
             assert int(cfg_m["max_concurrent_trades"]) == 3
             assert int(cfg_m["leverage"]) == 10
             assert cfg_m["fixed_risk_sizing_enabled"] is False
+            assert cfg_m["box_autotrade_enabled"] is False, "Box Sweep AutoTrade must be OFF by default on Staging too!"
             assert eng._get_active_locks_map(cfg_m) == {}
             assert cfg_m["staging_3lakh_3slot_10x_migrated"] is True
             mig_again, _ = eng.migrate_staging_row2_fresh_start_if_needed()
@@ -2673,7 +2674,8 @@ def test_23_staging_row2_1coin_5x_daily_30k_reset():
             slot_0 = eng.get_active_portfolio_trade_status(manage_exchange=False)
             assert slot_0["is_occupied"] is False and slot_0["max_slots"] == 3 and slot_0["count"] == 0, slot_0
 
-            # Execute Trade #1 (with box_risk_pct=0.0 opt-out to test fixed Rs.1,00,000 slot margin)
+            # Execute Trade #1 (explicitly opt-in box_autotrade_enabled=True + box_risk_pct=0.0 to test fixed Rs.1,00,000 slot margin)
+            eng.save_autotrade_config({"box_autotrade_enabled": True})
             import strategies as _st_v23
             sig_sol = {
                 "signal": "SHORT", "strategy_id": "box_theory",
@@ -4670,7 +4672,7 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 45
+    assert eng._REQUIRED_DAEMON_VERSION == 46
     assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
     assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
@@ -4835,7 +4837,7 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 45
+    assert eng._REQUIRED_DAEMON_VERSION == 46
     assert "v42_v1a_rule_ab_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert "mtf_sl_streak_state" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
@@ -5158,7 +5160,7 @@ def test_38_v43_dual_autotrade_and_no_10pct_profit_guard():
                 assert cfg_s["daily_profit_target_pct"] == 0.0 and cfg_s["max_concurrent_trades"] == 3
                 assert sm._autotrade_signal_eligible("box_theory", "LONG", "mtf_ema50_1d_4h_1h", "B-APT_USDT") is True
 
-                # Register MTF LONG ETH + Box LONG ETH on Staging Paper -> composite key keeps both, counts 2/3 slots!
+                # Register MTF LONG ETH on Staging Paper -> v46 enforces 100% Main/Staging One-Way Netting Parity (blocks 2nd same-pair strategy)!
                 eng.register_app_trade_lock(
                     pair="B-ETH_USDT", direction="LONG", entry=1600.0, stop_loss=1540.0, tp1=1720.0, tp2=2000.0,
                     margin_inr=3000.0, leverage=5, qty1=0.1, mode="Staging Paper AutoTrade", is_live_exchange=False,
@@ -5166,12 +5168,19 @@ def test_38_v43_dual_autotrade_and_no_10pct_profit_guard():
                 )
                 with patch.object(eng, "compute_market_bias", return_value={"bias": "BULLISH"}), \
                      patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1600.0, "bid": 1599.9, "ask": 1600.1}):
-                    ok_sd_p, msg_sd_p, meta_sd_p = eng.execute_autotrade_two_entry_signal(
+                    ok_sd_p, msg_sd_p, _ = eng.execute_autotrade_two_entry_signal(
                         pair="B-ETH_USDT",
                         sig={"strategy_id": "box_theory", "signal": "LONG", "entry": 1600.0, "stop_loss": 1540.0, "tp1": 1680.0, "tp2": 1750.0, "levels": {"trend_bias": "BULLISH"}},
                         single_trade_margin_inr=10000.0, leverage=5, usd_inr=90.0,
                     )
-                    assert ok_sd_p and meta_sd_p["lock"]["lock_key"] == "B-ETH_USDT::box_theory", (ok_sd_p, msg_sd_p, meta_sd_p)
+                    assert (not ok_sd_p) and ("One-Way Netting" in msg_sd_p), (ok_sd_p, msg_sd_p)
+
+                # Direct composite lock_key storage & active slot counting remain intact
+                eng.register_app_trade_lock(
+                    pair="B-ETH_USDT", direction="LONG", entry=1600.0, stop_loss=1540.0, tp1=1680.0, tp2=1750.0,
+                    margin_inr=3000.0, leverage=5, qty1=0.1, mode="Staging Paper AutoTrade", is_live_exchange=False,
+                    strategy_id="box_theory", tp1_order_id="DAEMON_50PCT_REDUCE_AT_TP1",
+                )
                 locks_now = eng._get_active_locks_map()
                 assert "B-ETH_USDT" in locks_now and "B-ETH_USDT::box_theory" in locks_now, locks_now
                 assert eng.get_active_portfolio_trade_status()["count"] == 2
@@ -5512,7 +5521,7 @@ def test_42_v45_live_tpsl_split_brain_cancel_and_ast_signature_guard():
     import sheets_logger as sl
     import strategies as strat_reg
 
-    assert eng._REQUIRED_DAEMON_VERSION == 45
+    assert eng._REQUIRED_DAEMON_VERSION == 46
 
     # 1. Static AST Keyword-Argument Signature Verification across app.py, signal_scanner.py, signal_monitor.py, strategies.py
     # Catches any call-site kwarg mismatch (like `deployment="main"` vs `deployment_id="main"`) BEFORE commit!
@@ -5787,6 +5796,322 @@ def test_42_v45_live_tpsl_split_brain_cancel_and_ast_signature_guard():
     print("  -> PASS: v45 Live SL/TP Safety, Split-Brain Guard, Fail-Closed Cancel, Orphan Recovery & AST Signature Check verified!")
 
 
+def test_43_v46_seven_bugfixes_mtf_ema200_taker_and_box_upgrades():
+    print("[43/43] Verifying v46 7 Bug Fixes, Main/Staging Parity, MTF EMA200 + Taker Execution & Box Sweep Upgrades...")
+    import tempfile
+    import numpy as np
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as st_mod
+    import signal_monitor as sm
+    import sheets_logger as sl
+
+    assert eng._REQUIRED_DAEMON_VERSION == 46
+    assert "v46_parity_and_upgrades_migrated" in eng._DURABLE_AUTOTRADE_KEYS
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_ema200_filter"] is True
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_sweep_vol_mult"] == 1.35
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_max_adx_for_fade"] == 22.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_funding_filter_enabled"] is True
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["box_min_tp1_r"] == 1.2
+
+    # 1. Bug #1 Fix: live_mtf_ema50_exit_check MUST NOT prematurely scale out 50% when 4H ST(10,3) was ALREADY
+    #    counter-trend (-1) during a LONG pullback entry; it scales out ONLY after ST aligns (+1) and flips (-1)!
+    base_4h = 1796000000000
+    pb_4h_df = pd.DataFrame([
+        {
+            "timestamp": base_4h + i * 14400000,
+            "open": 200.0 - i * 1.2,
+            "high": 201.0 - i * 1.2,
+            "low": 198.0 - i * 1.2,
+            "close": 199.0 - i * 1.2,
+            "EMA50": 205.0,
+        }
+        for i in range(60)
+    ])
+    up_1d_df = pd.DataFrame([
+        {"timestamp": base_4h + i * 86400000, "open": 150.0, "high": 165.0, "low": 148.0, "close": 162.0, "EMA50": 155.0}
+        for i in range(60)
+    ])
+    # Entry happened at bar 57 (when st_dir_4[57..59] are already -1) -> MUST NOT scale out!
+    entry_during_pb_s = (base_4h + 57 * 14400000 + 3600000) / 1000.0
+    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda p, iv, lim: up_1d_df if iv == "1d" else pb_4h_df), \
+         st_mod.strategy_tuning_override({"mtf_scale_out_mode": "supertrend_4h", "mtf_exit_mode": "split_4h_1d_be", "mtf_scale_out_profit_only": False}):
+        ex_no_dump = st_mod.live_mtf_ema50_exit_check(
+            "B-ETH_USDT", is_long=True, entry_px=125.0, opened_ts=entry_during_pb_s, already_scaled_out=False
+        )
+    assert ex_no_dump["scale_out_50"] is False, f"Bug #1 regressed: dumped 50% while 4H ST was already -1 at pullback entry! {ex_no_dump}"
+
+    # Now append rally bars (ST flips +1) followed by sharp drop (ST flips -1 post-entry) -> MUST scale out!
+    rally_then_flip = []
+    for j in range(12):
+        px_r = 130.0 + j * 4.0
+        rally_then_flip.append({"timestamp": base_4h + (60 + j) * 14400000, "open": px_r - 1.0, "high": px_r + 2.0, "low": px_r - 2.0, "close": px_r, "EMA50": 140.0})
+    for j in range(4):
+        px_d = 155.0 - j * 12.0
+        rally_then_flip.append({"timestamp": base_4h + (72 + j) * 14400000, "open": px_d + 4.0, "high": px_d + 5.0, "low": px_d - 4.0, "close": px_d, "EMA50": 145.0})
+    post_flip_df = pd.concat([pb_4h_df, pd.DataFrame(rally_then_flip)], ignore_index=True)
+    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda p, iv, lim: up_1d_df if iv == "1d" else post_flip_df), \
+         st_mod.strategy_tuning_override({"mtf_scale_out_mode": "supertrend_4h", "mtf_exit_mode": "split_4h_1d_be", "mtf_scale_out_profit_only": False}):
+        ex_true_flip = st_mod.live_mtf_ema50_exit_check(
+            "B-ETH_USDT", is_long=True, entry_px=125.0, opened_ts=entry_during_pb_s, already_scaled_out=False
+        )
+    assert ex_true_flip["scale_out_50"] is True, f"True post-entry 4H ST flip MUST trigger 50% scale-out! {ex_true_flip}"
+
+    # 2. Point #4: MTF 1D EMA50 vs EMA200 Macro Alignment Filter + Bug #7 Dynamic Reason Label
+    # Build 260 daily bars: long bear from 3000 -> 1000 (EMA50 < EMA200), then sharp 15-bar bounce above EMA50 while EMA50 is STILL < EMA200!
+    c_bear_bounce = [3000.0 - i * 9.0 for i in range(230)] + [950.0 + j * 18.0 for j in range(30)]
+    df_macro = pd.DataFrame({
+        "timestamp": [1780000000000 + i * 86400000 for i in range(260)],
+        "open": [x - 5.0 for x in c_bear_bounce],
+        "high": [x + 15.0 for x in c_bear_bounce],
+        "low": [x - 15.0 for x in c_bear_bounce],
+        "close": c_bear_bounce,
+        "volume": [1000.0] * 260,
+    })
+    e50_m = df_macro["close"].ewm(span=50, adjust=False).mean().iloc[-1]
+    e200_m = df_macro["close"].ewm(span=200, adjust=False).mean().iloc[-1]
+    assert df_macro["close"].iloc[-1] > e50_m and e50_m < e200_m, (df_macro["close"].iloc[-1], e50_m, e200_m)
+    b_unfiltered, _, _, _ = st_mod.mtf_daily_bias_series(df_macro, adx_min=0.0, require_ema200=False)
+    b_filtered, _, _, _ = st_mod.mtf_daily_bias_series(df_macro, adx_min=0.0, require_ema200=True)
+    assert int(b_unfiltered[-1]) == 1 and int(b_filtered[-1]) == 0, (b_unfiltered[-1], b_filtered[-1])
+
+    # 3. Box Sweep v46 Upgrades (Wyckoff 15m Vol, 1-Bar SFP Pin-Bar, 1D ADX<=22 Gate, Funding Skew, Smart 1.2R TP1 Promotion & 30m Backtest Parity)
+    # 3a. Smart 1.2R TP1 Promotion: promotes 0.7R TP1 up to 1.2R when TP2 >= 1.2R; rejects cramped box when TP2 < 1.2R
+    raw_plan = {"entry": 100.0, "entry2_sweep": 0.0, "avg_entry_2x": 100.0, "stop": 98.0, "tp1": 101.4, "tp2": 104.2, "tp1_label": "MID", "tp2_label": "RH"}
+    prom_plan = st_mod._apply_box_tuning("LONG", 100.0, raw_plan, 98.5, 99.0, 0.5, {"box_min_tp1_r": 1.2})
+    assert prom_plan is not None and abs(prom_plan["tp1"] - 102.4) < 1e-6 and prom_plan.get("tp1_promoted_min_r") is True, prom_plan
+    cramped_plan = {**raw_plan, "tp2": 101.8}  # TP2 = 0.9R < 1.2R -> MUST reject
+    assert st_mod._apply_box_tuning("LONG", 100.0, cramped_plan, 98.5, 99.0, 0.5, {"box_min_tp1_r": 1.2}) is None
+
+    # 3b. Wyckoff 15m sweep volume + 1-bar SFP + ADX<=22 + Funding Skew
+    base_15m = [
+        {"open": 100.0, "high": 100.5, "low": 99.5, "close": 100.1, "volume": 1000.0 + (i % 4) * 50.0, "timestamp": 1795600000000 + i * 900000}
+        for i in range(18)
+    ]
+    # Low-vol 2-bar RL=99.0 sweep (vol=600 < 1.35 * ~1075) -> BLOCKED
+    low_vol_2b = base_15m + [
+        {"open": 99.8, "high": 99.9, "low": 98.7, "close": 99.1, "volume": 600.0, "timestamp": 1795600000000 + 18 * 900000},
+        {"open": 99.1, "high": 99.7, "low": 99.05, "close": 99.5, "volume": 650.0, "timestamp": 1795600000000 + 19 * 900000},
+    ]
+    ok_lv, why_lv = st_mod._check_intact_box_sweep_filters(
+        "LONG", low_vol_2b, 19, swept_prev=True, swept_cur=False, has_two_bar_confirm=True,
+        allow_one_bar_manual=False, levels={"ADX14_1D": 18.0, "funding_rate_8h": 0.0001},
+        rule_a_override=False, tuning=st_mod.STRATEGY_TUNING_DEFAULTS,
+    )
+    assert not ok_lv and "low_sweep_vol" in why_lv, (ok_lv, why_lv)
+
+    # High-vol 1-bar SFP pin-bar (>=35% lower wick + 2.0x vol) -> ACCEPTED!
+    sfp_1b = base_15m + [
+        {"open": 99.6, "high": 99.8, "low": 99.3, "close": 99.5, "volume": 1000.0, "timestamp": 1795600000000 + 18 * 900000},
+        {"open": 99.4, "high": 99.8, "low": 98.4, "close": 99.6, "volume": 2400.0, "timestamp": 1795600000000 + 19 * 900000},
+    ]
+    ok_sfp, why_sfp = st_mod._check_intact_box_sweep_filters(
+        "LONG", sfp_1b, 19, swept_prev=False, swept_cur=True, has_two_bar_confirm=True,
+        allow_one_bar_manual=False, levels={"ADX14_1D": 18.0, "funding_rate_8h": 0.0001},
+        rule_a_override=False, tuning=st_mod.STRATEGY_TUNING_DEFAULTS,
+    )
+    assert ok_sfp and "1-bar SFP" in why_sfp, (ok_sfp, why_sfp)
+
+    # High 1D ADX (29.0 > 22.0) blocks intact fade unless Rule A exhaustion override is active!
+    ok_adx_blk, _ = st_mod._check_intact_box_sweep_filters(
+        "LONG", sfp_1b, 19, swept_prev=False, swept_cur=True, has_two_bar_confirm=True,
+        allow_one_bar_manual=False, levels={"ADX14_1D": 29.0, "funding_rate_8h": 0.0001},
+        rule_a_override=False, tuning=st_mod.STRATEGY_TUNING_DEFAULTS,
+    )
+    ok_adx_ra, _ = st_mod._check_intact_box_sweep_filters(
+        "LONG", sfp_1b, 19, swept_prev=False, swept_cur=True, has_two_bar_confirm=True,
+        allow_one_bar_manual=False, levels={"ADX14_1D": 29.0, "funding_rate_8h": 0.0001},
+        rule_a_override=True, tuning=st_mod.STRATEGY_TUNING_DEFAULTS,
+    )
+    assert (not ok_adx_blk) and ok_adx_ra
+
+    # Crowded +0.045%/8h funding blocks intact LONG fade
+    ok_fund_blk, why_fund = st_mod._check_intact_box_sweep_filters(
+        "LONG", sfp_1b, 19, swept_prev=False, swept_cur=True, has_two_bar_confirm=True,
+        allow_one_bar_manual=False, levels={"ADX14_1D": 18.0, "funding_rate_8h": 0.00045},
+        rule_a_override=False, tuning=st_mod.STRATEGY_TUNING_DEFAULTS,
+    )
+    assert (not ok_fund_blk) and "crowded_long_funding" in why_fund, (ok_fund_blk, why_fund)
+
+    # 3c. Bug #4 Fix: BoxTheorySweep.prepare_backtest + backtest_entry executes 30m BROKEN_BOX_RETEST!
+    box_s = st_mod.BoxTheorySweep()
+    d_bt = pd.DataFrame([
+        {"timestamp": 1795400000000 + i * 86400000, "date_str": f"2026-11-{10 + i:02d}", "open": 95.0, "high": 100.0, "low": 90.0, "close": 98.0, "volume": 5000.0}
+        for i in range(16)
+    ])
+    d_bt.loc[14, "high"] = 100.0
+    d_bt.loc[14, "low"] = 90.0
+    d_bt.loc[14, "close"] = 99.0
+    t0_15 = 1795400000000 + 15 * 86400000
+    bt_15m_rows = []
+    for k in range(12):
+        # First 8 x 15m bars (= 4 x 30m bars) close above SH (101.5 * 1.003 = 101.805) with breakout volume spike
+        if k < 8:
+            bt_15m_rows.append({"timestamp": t0_15 + k * 900000, "date_str": "2026-11-25", "open": 102.0, "high": 102.8, "low": 101.9, "close": 102.4, "volume": 2200.0})
+        elif k < 10:
+            bt_15m_rows.append({"timestamp": t0_15 + k * 900000, "date_str": "2026-11-25", "open": 102.3, "high": 102.5, "low": 101.7, "close": 101.9, "volume": 1000.0})
+        elif k == 10:
+            bt_15m_rows.append({"timestamp": t0_15 + k * 900000, "date_str": "2026-11-25", "open": 101.9, "high": 102.0, "low": 100.8, "close": 101.4, "volume": 1000.0})
+        else:
+            bt_15m_rows.append({"timestamp": t0_15 + k * 900000, "date_str": "2026-11-25", "open": 101.3, "high": 102.2, "low": 101.1, "close": 101.9, "volume": 1500.0})
+    df_bt_15m = pd.DataFrame(bt_15m_rows)
+    ctx_30m = box_s.prepare_backtest(df_bt_15m, d_bt)
+    assert "recs_30m" in ctx_30m and "ptr_30m" in ctx_30m
+    with st_mod.strategy_tuning_override({"box_broken_vol_mult": 0.0, "box_broken_respect_daily_bias": False}):
+        brk_bt_sig = box_s.backtest_entry(11, bt_15m_rows[11], ctx_30m, bt_15m_rows)
+    assert brk_bt_sig is not None and brk_bt_sig["direction"] == "LONG" and brk_bt_sig.get("single_tp_only") is True, brk_bt_sig
+
+    # 4. Bug #2, Bug #5, Bug #6, Point #2 (Main/Staging Parity) & Point #3 (MTF Live Taker Market Execution)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        t_state = os.path.join(tmpdir, "alert_state.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.object(sm, "STATE_FILE", t_state), \
+             patch.object(eng, "is_experiment_environment", return_value=False), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_to_google_sheet", return_value=True):
+            # 4a. Point #2: migrate_v46_parity_and_upgrades_if_needed sets box_autotrade_enabled=False on BOTH Staging & Main
+            for is_stg in (True, False):
+                with patch.object(eng, "is_staging_environment", return_value=is_stg):
+                    eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+                    eng.save_autotrade_config({"box_autotrade_enabled": True, "v46_parity_and_upgrades_migrated": False})
+                    ran46, cfg46 = eng.migrate_v46_parity_and_upgrades_if_needed()
+                    assert ran46 is True and cfg46["box_autotrade_enabled"] is False, (is_stg, cfg46)
+                    assert cfg46["strategy_tuning"]["mtf_ema200_filter"] is True
+                    assert cfg46["strategy_tuning"]["box_min_tp1_r"] == 1.2
+                    assert eng.migrate_v46_parity_and_upgrades_if_needed()[0] is False
+            with patch.object(eng, "is_staging_environment", return_value=True):
+                rst_cfg = eng.reset_staging_paper_wallet_fresh(300000.0, sync_sheet=False)
+                assert rst_cfg["box_autotrade_enabled"] is False, rst_cfg
+
+            # 4b. Bug #5: save_autotrade_config({"active_trade_lock": ...}) preserves composite lock_key without clobbering base pair
+            with patch.object(eng, "is_staging_environment", return_value=True):
+                eng.save_autotrade_config({"active_trade_locks": {}, "active_trade_lock": None})
+                lk1 = eng.register_app_trade_lock(
+                    pair="B-SOL_USDT", direction="LONG", entry=60.0, stop_loss=57.0, tp1=64.0, tp2=70.0,
+                    margin_inr=5000.0, leverage=5, qty1=1.0, mode="Paper", is_live_exchange=False, strategy_id="mtf_ema50_1d_4h_1h",
+                )
+                lk2 = eng.register_app_trade_lock(
+                    pair="B-SOL_USDT", direction="LONG", entry=60.0, stop_loss=58.0, tp1=62.5, tp2=65.0,
+                    margin_inr=5000.0, leverage=5, qty1=1.0, mode="Paper", is_live_exchange=False, strategy_id="box_theory",
+                )
+                assert lk2["lock_key"] == "B-SOL_USDT::box_theory"
+                lk2_upd = {**lk2, "tp1_hit": True}
+                eng.save_autotrade_config({"active_trade_lock": lk2_upd})
+                lmap = eng._get_active_locks_map()
+                assert lmap["B-SOL_USDT"]["strategy_id"] == "mtf_ema50_1d_4h_1h"
+                assert lmap["B-SOL_USDT::box_theory"]["tp1_hit"] is True
+                eng.clear_autotrade_active_lock("B-SOL_USDT::box_theory")
+                lmap2 = eng._get_active_locks_map()
+                assert "B-SOL_USDT" in lmap2 and "B-SOL_USDT::box_theory" not in lmap2
+
+            # 4c. Bug #6: signal_monitor checks Daily Loss Stop when MTF autotrade=False & box_autotrade_enabled=True (any_autotrade_on)
+            with patch.object(eng, "is_staging_environment", return_value=False):
+                eng.save_autotrade_config({"enabled": False, "box_autotrade_enabled": True, "active_trade_locks": {}, "active_trade_lock": None})
+                sm._LAST_SCAN_CACHE["ts"] = 0.0
+                with patch.object(eng, "get_active_portfolio_trade_status", return_value={"is_occupied": False, "active_pairs": [], "count": 0}), \
+                     patch.object(eng, "fetch_coindcx_active_positions", return_value=[]), \
+                     patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": True, "total_inr": 15000.0, "available_inr": 15000.0}), \
+                     patch.object(eng, "get_open_entry_limit_orders", return_value=[]) as mock_eo, \
+                     patch.object(eng, "check_live_daily_loss_stop", return_value=(True, "5% stop hit", {})) as mock_dl, \
+                     patch.object(eng, "fetch_top_volatility_movers", return_value=[{"pair": "B-ETH_USDT"}]), \
+                     patch.object(sm, "scan_pair", return_value={"signal": "NEUTRAL"}):
+                    sm.scan_and_alert(pairs=["B-ETH_USDT"], margin_inr=3000.0, leverage=5, usd_inr=100.0, send=False, autotrade=False)
+                    assert mock_eo.called and mock_dl.called, "Bug #6: any_autotrade_on must check resting orders & 5% daily loss stop!"
+
+            # 4d. Point #3: MTF V1a Live Execution uses Taker `market_order` + 1.2% Slippage Guard + Pending-Retry Fallback Lock
+            placed_live = []
+            with patch.object(eng, "is_staging_environment", return_value=False), \
+                 patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_active_positions", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+                 patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": True, "total_inr": 30000.0, "available_inr": 30000.0}), \
+                 patch.object(eng, "_get_coindcx_credentials", return_value=("k1", "s1")), \
+                 patch.object(eng, "check_live_daily_loss_stop", return_value=(False, "", {})), \
+                 patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=100.0), \
+                 patch.object(eng.time, "sleep", return_value=None):
+                eng.save_autotrade_config({"enabled": True, "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h", "active_trade_locks": {}, "active_trade_lock": None})
+                mtf_sig = {
+                    "strategy_id": "mtf_ema50_1d_4h_1h", "signal": "LONG",
+                    "entry": 1600.0, "stop_loss": 1536.0, "tp1": 1728.0, "tp2": 2160.0, "mtf_split_exit": True,
+                }
+                # Adverse chase > 1.2% ($1625 vs $1600 = +1.56%) -> BLOCKED by MTF Slippage Guard
+                with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1625.0, "bid": 1624.8, "ask": 1625.2}):
+                    ok_slp, msg_slp, _ = eng.execute_autotrade_two_entry_signal(
+                        pair="B-ETH_USDT", sig=mtf_sig, single_trade_margin_inr=10000.0, leverage=5, usd_inr=100.0,
+                    )
+                    assert (not ok_slp) and ("MTF Slippage Guard" in msg_slp), (ok_slp, msg_slp)
+
+                # Normal live price ($1602 = +0.125%) -> places Taker `market_order` (price=None) & registers retry-safe lock if sync lags!
+                with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1602.0, "bid": 1601.9, "ask": 1602.1}), \
+                     patch.object(eng, "place_coindcx_futures_order", side_effect=lambda **kw: placed_live.append(kw) or (True, "ok", {"order_id": "mkt_1"})), \
+                     patch.object(eng, "sync_full_2entry_runner_to_position", return_value=(False, "lag", {})):
+                    ok_mkt, msg_mkt, meta_mkt = eng.execute_autotrade_two_entry_signal(
+                        pair="B-ETH_USDT", sig=mtf_sig, single_trade_margin_inr=10000.0, leverage=5, usd_inr=100.0,
+                    )
+                assert ok_mkt and meta_mkt.get("mtf_taker_market") is True, (ok_mkt, msg_mkt, meta_mkt)
+                assert len(placed_live) == 1 and placed_live[0]["order_type"] == "market_order" and placed_live[0]["price"] is None, placed_live
+                lk_mkt = meta_mkt["lock"]
+                assert lk_mkt["entry1_pending"] is False and lk_mkt["initial_sl_set"] is False and lk_mkt["initial_tp_set"] is False, lk_mkt
+
+            # 4e. Bug #2: Small-Wallet (< Rs.2,448 half-lot) Scale-Out holds Full Runner + BE SL without sending rejected order;
+            #             Failed (>= Rs.2,448 half-lot) Scale-Out keeps scaled_out=False for next-tick retry!
+            tpsl_calls = []
+            sc_orders = []
+            now_s = time.time()
+            with patch.object(eng, "is_staging_environment", return_value=False), \
+                 patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=100.0), \
+                 patch.object(st_mod, "live_mtf_ema50_exit_check", return_value={"scale_out_50": True, "full_exit_1d": False, "be_sl": 1505.0, "reason": "4H ST flip"}), \
+                 patch.object(eng, "fetch_live_ticker", return_value={"last_price": 1550.0}), \
+                 patch.object(eng, "fetch_coindcx_open_orders", return_value=[]), \
+                 patch.object(eng, "update_coindcx_position_tpsl", side_effect=lambda pid, tp_price, sl_price, pair=None: tpsl_calls.append((pid, tp_price, sl_price)) or (True, "ok")):
+                # Small lot: 0.028 ETH @ $1550 * 100 = Rs.4,340 total (< Rs.4,950; 50% = Rs.2,170 < Rs.2,448)
+                small_pos = [{"id": "pos_sm", "pair": "B-ETH_USDT", "direction": "LONG", "quantity": 0.028, "entry_price": 1500.0, "mark_price": 1550.0, "leverage": 5, "stop_loss_trigger": 1440.0, "take_profit_trigger": 2025.0}]
+                eng.save_autotrade_config({
+                    "active_trade_locks": {
+                        "B-ETH_USDT": {
+                            "pair": "B-ETH_USDT", "direction": "LONG", "strategy_id": "mtf_ema50_1d_4h_1h",
+                            "entry": 1500.0, "stop_loss": 1440.0, "tp1": 1620.0, "tp2": 2025.0,
+                            "qty1": 0.028, "leverage": 5, "is_live_exchange": True, "is_manual": False,
+                            "entry1_pending": False, "initial_sl_set": True, "initial_tp_set": True,
+                            "scaled_out": False, "tp1_hit": False, "opened_ts": now_s - 7200,
+                            "tp1_order_id": "MTF_SPLIT_4H_1D",
+                        }
+                    }
+                })
+                sm.clear_mtf_position_state("B-ETH_USDT")
+                with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=small_pos), \
+                     patch.object(eng, "place_coindcx_futures_order", side_effect=lambda **kw: sc_orders.append(kw) or (True, "ok", {})):
+                    eng.get_active_portfolio_trade_status(manage_exchange=True)
+                assert len(sc_orders) == 0, f"Small-lot <Rs.2,448 half-order must NOT be sent to CoinDCX! {sc_orders}"
+                lk_after_sm = eng._get_active_locks_map()["B-ETH_USDT"]
+                assert lk_after_sm["scaled_out"] is True and lk_after_sm["stop_loss"] == 1505.0 and "Small-Lot" in lk_after_sm["mode"], lk_after_sm
+                assert any(c[0] == "pos_sm" and abs(c[2] - 1505.0) < 1e-4 for c in tpsl_calls), tpsl_calls
+
+                # Large lot: 0.10 ETH @ $1550 * 100 = Rs.15,500 (50% = Rs.7,750 >= Rs.2,448), but market order fails -> scaled_out MUST remain False!
+                sm.clear_mtf_position_state("B-ETH_USDT")
+                big_pos = [{"id": "pos_bg", "pair": "B-ETH_USDT", "direction": "LONG", "quantity": 0.10, "entry_price": 1500.0, "mark_price": 1550.0, "leverage": 5, "stop_loss_trigger": 1440.0, "take_profit_trigger": 2025.0}]
+                eng.save_autotrade_config({
+                    "active_trade_locks": {
+                        "B-ETH_USDT": {
+                            "pair": "B-ETH_USDT", "direction": "LONG", "strategy_id": "mtf_ema50_1d_4h_1h",
+                            "entry": 1500.0, "stop_loss": 1440.0, "tp1": 1620.0, "tp2": 2025.0,
+                            "qty1": 0.10, "leverage": 5, "is_live_exchange": True, "is_manual": False,
+                            "entry1_pending": False, "initial_sl_set": True, "initial_tp_set": True,
+                            "scaled_out": False, "tp1_hit": False, "opened_ts": now_s - 7200,
+                            "tp1_order_id": "MTF_SPLIT_4H_1D",
+                        }
+                    }
+                })
+                with patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=big_pos), \
+                     patch.object(eng, "place_coindcx_futures_order", return_value=(False, "HTTP 502 Proxy Timeout", {})):
+                    eng.get_active_portfolio_trade_status(manage_exchange=True)
+                lk_after_fail = eng._get_active_locks_map()["B-ETH_USDT"]
+                assert lk_after_fail["scaled_out"] is False and lk_after_fail["tp1_hit"] is False, f"Failed scale-out MUST stay unscaled for retry! {lk_after_fail}"
+
+    print("  -> PASS: All v46 7 Bug Fixes, Main/Staging Parity, MTF EMA200 + Taker Execution & Box Sweep Upgrades verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -5838,6 +6163,7 @@ if __name__ == "__main__":
     test_40_staging_3lakh_3slot_10x_cleanup_and_journal_link()
     test_41_signals_v40_table_journal_clean_solid_chart_backtest()
     test_42_v45_live_tpsl_split_brain_cancel_and_ast_signature_guard()
+    test_43_v46_seven_bugfixes_mtf_ema200_taker_and_box_upgrades()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

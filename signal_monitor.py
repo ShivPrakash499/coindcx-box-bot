@@ -377,7 +377,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                             active_Slot_pair = p_raw
 
                 # Also count unfilled resting Entry Limit Orders on CoinDCX toward the slot cap (prevents extra concurrent trade race)
-                if (is_daemon_thread or autotrade) and hasattr(eng, "get_open_entry_limit_orders"):
+                if (is_daemon_thread or any_autotrade_on) and hasattr(eng, "get_open_entry_limit_orders"):
                     _w_chk = eng.fetch_coindcx_futures_balance(force_refresh=False) or {}
                     if _w_chk.get("is_live_api"):
                         for _eo in (eng.get_open_entry_limit_orders(live_positions=live_pos_list, cfg=auto_cfg) or []):
@@ -393,7 +393,7 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
 
         # Live & Staging-Paper 5% Daily Loss Stop (SL Threshold): if hit, keep scanning/alerting but lock new AutoTrades until 05:30 AM IST Box refresh (00:00 UTC)!
         daily_stop_hit, daily_stop_msg = False, ""
-        if autotrade and not eng.is_experiment_environment():
+        if any_autotrade_on and not eng.is_experiment_environment():
             try:
                 _dl_w = eng.get_paper_wallet_snapshot(auto_cfg) if eng.is_staging_environment() else None
                 daily_stop_hit, daily_stop_msg, _ = eng.check_live_daily_loss_stop(_dl_w)
@@ -450,25 +450,8 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
                     results.append({**row, "message": f"skipped: TP ROE ({sig.get('roe_tp1')}%) < 3% minimum"})
                     continue
 
-                # Skip duplicate same-strategy / opposite-direction trades on assets already active.
-                # Same-direction cross-strategy entries (e.g. MTF + Box) pass through on Staging Paper only.
-                _sig_dir_n = "LONG" if str(sig.get("signal", "")).upper() in ("LONG", "BUY") else "SHORT"
-                _cur_locks_scan = eng._get_active_locks_map(auto_cfg) if hasattr(eng, "_get_active_locks_map") else {}
-                _same_pair_blk = False
-                if pair in open_live_pairs or (pair_base and pair_base in open_live_bases):
-                    _matching_lks = [
-                        v for k, v in _cur_locks_scan.items()
-                        if _canon_pair(str(v.get("pair") or str(k).split("::")[0])) == pair_base
-                        and bool(v.get("is_live_exchange")) == (not _is_stg_scan)
-                    ]
-                    if _is_stg_scan and _matching_lks:
-                        _same_pair_blk = any(
-                            str(v.get("strategy_id") or "box_theory") == sid
-                            or (("LONG" if str(v.get("direction", "")).upper() in ("LONG", "BUY") else "SHORT") != _sig_dir_n)
-                            for v in _matching_lks
-                        )
-                    else:
-                        _same_pair_blk = True
+                # Enforce 1-position-per-coin One-Way Netting parity across BOTH Main Live and Staging Paper
+                _same_pair_blk = bool(pair in open_live_pairs or (pair_base and pair_base in open_live_bases))
                 if _same_pair_blk:
                     results.append({
                         **row,

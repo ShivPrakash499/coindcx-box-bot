@@ -222,7 +222,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 45
+_DAEMON_VERSION = 46
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -277,6 +277,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     coindcx_engine.migrate_v41_mtf_auto_v40_manual_if_needed()
                     coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
                     coindcx_engine.migrate_v43_dual_autotrade_if_needed()
+                    coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -1017,11 +1018,16 @@ if _is_staging_env:
     _stg_v41_migrated, _ = coindcx_engine.migrate_v41_mtf_auto_v40_manual_if_needed()
     _stg_v42_migrated, _ = coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
     _stg_v43_migrated, _ = coindcx_engine.migrate_v43_dual_autotrade_if_needed()
-    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated:
+    _stg_v46_migrated, _ = coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated:
         st.session_state.pop("bt_multi_strat_mode", None)
-    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated:
+    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated:
         st.session_state.pop("sidebar_box_risk_pct", None)
         st.session_state.pop("sidebar_box_breakout_buf_pct", None)
+        st.session_state.pop("sidebar_box_sweep_vol_mult", None)
+        st.session_state.pop("sidebar_box_max_adx_for_fade", None)
+        st.session_state.pop("sidebar_box_min_tp1_r", None)
+        st.session_state.pop("sidebar_box_funding_filter", None)
         st.session_state.pop("sidebar_mtf_universe", None)
         st.session_state.pop("sidebar_max_concurrent_trades", None)
         st.session_state.pop("sidebar_box_autotrade_toggle", None)
@@ -1041,13 +1047,18 @@ elif not _is_experiment_env:
     _v41_migrated, _ = coindcx_engine.migrate_v41_mtf_auto_v40_manual_if_needed()
     _v42_migrated, _ = coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
     _v43_migrated, _ = coindcx_engine.migrate_v43_dual_autotrade_if_needed()
-    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated:
+    _v46_migrated, _ = coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
-        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated:
+        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated:
             st.session_state.pop("sidebar_box_risk_pct", None)
             st.session_state.pop("sidebar_box_breakout_buf_pct", None)
+            st.session_state.pop("sidebar_box_sweep_vol_mult", None)
+            st.session_state.pop("sidebar_box_max_adx_for_fade", None)
+            st.session_state.pop("sidebar_box_min_tp1_r", None)
+            st.session_state.pop("sidebar_box_funding_filter", None)
             st.session_state.pop("sidebar_mtf_universe", None)
             st.session_state.pop("sidebar_max_concurrent_trades", None)
             st.session_state.pop("sidebar_box_autotrade_toggle", None)
@@ -1409,15 +1420,16 @@ else:
         key="sidebar_box_autotrade_toggle",
         on_change=_on_sidebar_box_autotrade_toggle_change,
         help=(
-            f"Runs {strategy_registry.active_manual_label()} alongside {strategy_registry.active_autotrade_label()} "
-            f"in the shared {_sb_auto_slots}-slot pool (first-come first-served) across all 12 high-vol coins @ {_sb_box_risk_disp:.1f}% risk. "
-            "Same-direction stacking is enabled on Staging Paper only (blocked on Main Live due to CoinDCX one-way netting); opposite hedges are always blocked."
+            f"Optional secondary strategy (OFF by default on both Main & Staging). Runs upgraded {strategy_registry.active_manual_label()} "
+            f"(15m Wyckoff Vol + SFP + ADX<=22 + Funding Filter + >=1.2R TP1) alongside {strategy_registry.active_autotrade_label()} "
+            f"in the shared {_sb_auto_slots}-slot pool across all 12 high-vol coins @ {_sb_box_risk_disp:.1f}% risk. "
+            "Enforces 100% Main/Staging One-Way Netting parity (max 1 position per coin; no same-pair stacking or opposite hedge)."
         ),
     )
     if box_autotrade_on:
         st.sidebar.caption(
             f"**{strategy_registry.active_manual_label()} AutoTrade ON:** All-12 coins • `{_sb_box_risk_disp:.1f}% risk` • Shared `{_sb_auto_slots}-Slot` pool • "
-            + ("Same-dir stacking allowed (Paper) • No opposite hedge." if _is_staging_env else "No opposite hedge • 1 live strategy/pair (CoinDCX netting).")
+            "1 position/coin (Main/Staging parity • no same-pair stacking or opposite hedge)."
         )
 
 # Active AutoTrade strategy identity resolved from single source of truth
@@ -1435,6 +1447,10 @@ _raw_risk_sb = _auto_tuning_sb.get("box_risk_pct")
 _saved_box_risk_pct = float(coindcx_engine.DEFAULT_BOX_RISK_PCT if _raw_risk_sb is None else _raw_risk_sb)
 _raw_buf_sb = _auto_tuning_sb.get("box_breakout_buf_pct")
 _saved_box_buf_pct = float(coindcx_engine.DEFAULT_BOX_BREAKOUT_BUF_PCT if _raw_buf_sb is None else _raw_buf_sb)
+_saved_box_sw_vol = float(1.35 if _auto_tuning_sb.get("box_sweep_vol_mult") is None else _auto_tuning_sb.get("box_sweep_vol_mult"))
+_saved_box_max_adx = float(22.0 if _auto_tuning_sb.get("box_max_adx_for_fade") is None else _auto_tuning_sb.get("box_max_adx_for_fade"))
+_saved_box_min_tp1_r = float(1.20 if _auto_tuning_sb.get("box_min_tp1_r") is None else _auto_tuning_sb.get("box_min_tp1_r"))
+_saved_box_fund_flt = bool(True if _auto_tuning_sb.get("box_funding_filter_enabled") is None else _auto_tuning_sb.get("box_funding_filter_enabled"))
 
 
 def _on_sidebar_max_trades_change():
@@ -1475,6 +1491,16 @@ def _on_sidebar_box_breakout_buf_pct_change():
     get_cached_signals_scan.clear()
 
 
+def _on_sidebar_box_v46_filters_change():
+    _t = dict((coindcx_engine.get_autotrade_config() or {}).get("strategy_tuning") or {})
+    _t["box_sweep_vol_mult"] = max(0.0, min(5.0, round(float(st.session_state.get("sidebar_box_sweep_vol_mult", 1.35) or 0.0), 2)))
+    _t["box_max_adx_for_fade"] = max(0.0, min(60.0, round(float(st.session_state.get("sidebar_box_max_adx_for_fade", 22.0) or 0.0), 1)))
+    _t["box_min_tp1_r"] = max(0.0, min(5.0, round(float(st.session_state.get("sidebar_box_min_tp1_r", 1.20) or 0.0), 2)))
+    _t["box_funding_filter_enabled"] = bool(st.session_state.get("sidebar_box_funding_filter", True))
+    coindcx_engine.save_autotrade_config({"strategy_tuning": _t}, sync_sheet=True)
+    get_cached_signals_scan.clear()
+
+
 def _on_sidebar_leverage_change():
     _nl = max(1, min(20, int(st.session_state.get("sidebar_leverage_slider", default_lev) or default_lev)))
     coindcx_engine.save_autotrade_config({"leverage": _nl}, sync_sheet=True)
@@ -1491,6 +1517,14 @@ if "sidebar_box_risk_pct" not in st.session_state:
     st.session_state["sidebar_box_risk_pct"] = _saved_box_risk_pct
 if "sidebar_box_breakout_buf_pct" not in st.session_state:
     st.session_state["sidebar_box_breakout_buf_pct"] = _saved_box_buf_pct
+if "sidebar_box_sweep_vol_mult" not in st.session_state:
+    st.session_state["sidebar_box_sweep_vol_mult"] = _saved_box_sw_vol
+if "sidebar_box_max_adx_for_fade" not in st.session_state:
+    st.session_state["sidebar_box_max_adx_for_fade"] = _saved_box_max_adx
+if "sidebar_box_min_tp1_r" not in st.session_state:
+    st.session_state["sidebar_box_min_tp1_r"] = _saved_box_min_tp1_r
+if "sidebar_box_funding_filter" not in st.session_state:
+    st.session_state["sidebar_box_funding_filter"] = _saved_box_fund_flt
 
 _sb_tuning_saved = strategy_registry.get_strategy_tuning()
 _ui_univ_choices = strategy_registry.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES
@@ -1586,6 +1620,44 @@ with _sb_strategy_slot:
             on_change=_on_sidebar_box_breakout_buf_pct_change,
             help="Minimum % displacement past SH/SL required on both closed 30m candles for a broken box.",
         ))
+        _sb_rk3, _sb_rk4 = st.columns(2)
+        _sb_rk3.number_input(
+            "15m Sweep Vol x",
+            min_value=0.0,
+            max_value=5.0,
+            step=0.05,
+            format="%.2f",
+            key="sidebar_box_sweep_vol_mult",
+            on_change=_on_sidebar_box_v46_filters_change,
+            help="Wyckoff capitulation volume multiplier on 15m sweeps vs 20-bar Vol SMA (1.35 = default, 0 = off).",
+        )
+        _sb_rk4.number_input(
+            "Max 1D ADX (Fade)",
+            min_value=0.0,
+            max_value=60.0,
+            step=1.0,
+            format="%.1f",
+            key="sidebar_box_max_adx_for_fade",
+            on_change=_on_sidebar_box_v46_filters_change,
+            help="Blocks intact-box mean-reversion fades when 1D ADX(14) > X unless Rule A exhaustion is active (22.0 = default, 0 = off).",
+        )
+        _sb_rk5, _sb_rk6 = st.columns(2)
+        _sb_rk5.number_input(
+            "Min TP1 R Floor",
+            min_value=0.0,
+            max_value=5.0,
+            step=0.1,
+            format="%.2f",
+            key="sidebar_box_min_tp1_r",
+            on_change=_on_sidebar_box_v46_filters_change,
+            help="Promotes TP1 up to >= X * SL distance when TP2 >= X * SL; rejects cramped boxes where TP2 < X * SL (1.20 = default, 0 = off).",
+        )
+        _sb_rk6.checkbox(
+            "Funding Skew Filter",
+            key="sidebar_box_funding_filter",
+            on_change=_on_sidebar_box_v46_filters_change,
+            help="Blocks intact-box fades into crowded > ±0.03%/8h perpetual funding skew.",
+        )
         daily_loss_pct_cfg = float(st.number_input(
             "Daily Loss %",
             min_value=0.0,
@@ -1607,9 +1679,10 @@ _sb_atr_v37 = float(_sb_tuning_saved.get("mtf_sl_atr_buf", 0.50) or 0.50)
 _sb_ext_v42 = float(_sb_tuning_saved.get("mtf_ext_atr_cap", 2.5) if _sb_tuning_saved.get("mtf_ext_atr_cap") is not None else 2.5)
 _sb_cd_v42 = float(_sb_tuning_saved.get("mtf_sl_cooldown_days", 5.0) if _sb_tuning_saved.get("mtf_sl_cooldown_days") is not None else 5.0)
 _sb_sc_v42 = "4H ST(10,3)" if str(_sb_tuning_saved.get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x4H EMA50"
+_sb_e200_v46 = "1D EMA50/200" if bool(_sb_tuning_saved.get("mtf_ema200_filter", True)) else "1D EMA50"
 _sb_strategy_slot.html(
     f'<div style="font-size:0.77rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
-    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>{strategy_registry.active_autotrade_label()}</code> ({_sb_sc_v42} + 1D EMA50 • ADX&ge;{float(_sb_tuning_saved.get("mtf_adx_min", 20.0)):g})</div>'
+    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>{strategy_registry.active_autotrade_label()}</code> ({_sb_sc_v42} + {_sb_e200_v46} • ADX&ge;{float(_sb_tuning_saved.get("mtf_adx_min", 20.0)):g} • Taker)</div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> <code>{_sb_risk_v37:.1f}% risk</code> • <code>Rule A &le;{_sb_ext_v42:g}x ATR</code> • <code>Rule B {_sb_cd_v42:g}d CD</code></div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">{strategy_registry.active_manual_label()}:</b> <code>{"AutoTrade ON (All-12)" if box_autotrade_on else "Manual Only"}</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>) • Shared <code>{max_trades_cfg}-Slot</code></div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
@@ -5946,6 +6019,12 @@ elif active_section == "🧪 Backtest":
             _btx1, _btx2 = st.columns(2)
             _bt_bx_risk = float(_btx1.number_input("Risk % / Trade", min_value=0.0, max_value=5.0, value=float(_live_tuning.get("box_risk_pct", coindcx_engine.DEFAULT_BOX_RISK_PCT)), step=0.5, format="%.2f", key="bt_box_risk_pct"))
             _bt_bx_buf = float(_btx2.number_input("Breakout Buf %", min_value=0.0, max_value=5.0, value=float(_live_tuning.get("box_breakout_buf_pct", coindcx_engine.DEFAULT_BOX_BREAKOUT_BUF_PCT)), step=0.05, format="%.2f", key="bt_box_breakout_buf_pct"))
+            _btx3, _btx4 = st.columns(2)
+            _bt_bx_sw_vol = float(_btx3.number_input("15m Sweep Vol x", min_value=0.0, max_value=5.0, value=float(_live_tuning.get("box_sweep_vol_mult", 1.35)), step=0.05, format="%.2f", key="bt_box_sweep_vol_mult"))
+            _bt_bx_adx = float(_btx4.number_input("Max 1D ADX (Fade)", min_value=0.0, max_value=60.0, value=float(_live_tuning.get("box_max_adx_for_fade", 22.0)), step=1.0, format="%.1f", key="bt_box_max_adx_for_fade"))
+            _btx5, _btx6 = st.columns(2)
+            _bt_bx_min_r = float(_btx5.number_input("Min TP1 R Floor", min_value=0.0, max_value=5.0, value=float(_live_tuning.get("box_min_tp1_r", 1.20)), step=0.1, format="%.2f", key="bt_box_min_tp1_r"))
+            _bt_bx_fund = bool(_btx6.checkbox("Funding Skew Filter", value=bool(_live_tuning.get("box_funding_filter_enabled", True)), key="bt_box_funding_filter"))
         bt_strategy_tuning = {
             "box_v23_manual_mode": False,
             "box_disable_daily_ema50_touch": True,
@@ -5955,6 +6034,10 @@ elif active_section == "🧪 Backtest":
             "box_risk_pct": _bt_bx_risk,
             "box_ext_atr_override": float(_live_tuning.get("box_ext_atr_override", 2.5)),
             "box_broken_vol_mult": float(_live_tuning.get("box_broken_vol_mult", 1.25)),
+            "box_sweep_vol_mult": _bt_bx_sw_vol,
+            "box_max_adx_for_fade": _bt_bx_adx,
+            "box_min_tp1_r": _bt_bx_min_r,
+            "box_funding_filter_enabled": _bt_bx_fund,
         }
 
     _sc1, _sc2 = st.columns([1.6, 1.2])

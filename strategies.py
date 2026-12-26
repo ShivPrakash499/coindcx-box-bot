@@ -245,14 +245,18 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "box_risk_pct": 2.0,                     # v40: fee-inclusive risk sizing % of wallet for Box AutoTrade w/ dynamic 5x/3x/2x lev (0 = fixed margin)
     "box_ext_atr_override": 2.5,             # v42 Rule A: |1D Close - 1D EMA50| / 1D ATR14 > X overrides extreme bias -> NEUTRAL (0 = off)
     "box_broken_vol_mult": 1.25,             # v42 Wyckoff vol filter: 30m break bar vol >= X * SMA20(vol) (0 = off)
+    "box_sweep_vol_mult": 1.35,              # v46 Wyckoff 15m sweep vol filter: sweep/confirm bar vol >= X * SMA20(15m vol) (0 = off)
+    "box_max_adx_for_fade": 22.0,            # v46 Ranging-Regime Gate: block intact-box fades when 1D ADX14 > X unless Rule A active (0 = off)
+    "box_funding_filter_enabled": True,      # v46 Perpetual Funding Skew Filter: block intact-box fades into crowded > +/-0.03%/8h funding
     "box_sweep_candle_sl": False,            # True: SL just beyond the sweep candles' extreme instead of beyond SH/SL
-    "box_min_tp1_r": 0.0,                    # >0: skip Box setups whose TP1 distance < X x SL distance
+    "box_min_tp1_r": 1.2,                    # v46 Asymmetric Payoff Floor: promote TP1 to >= 1.2R when TP2 >= 1.2R; reject if TP2 < 1.2R (0 = off)
     "box_v23_manual_mode": False,            # True: exact v23 Manual Box Sweep rules (Setup 0 + 15m wick confirm, Single-Slot)
     "btc_1h_trend_gate": False,              # True: block trades against BTC 1H close/EMA50/EMA200 trend
     "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
     "trade_window_utc": "",                  # "" = 24h; "0-7" = only enter when the 15m signal candle opens 00:00-06:59 UTC
     "mtf_adx_min": 20.0,                     # v42 V1a default: minimum 1D ADX(14) chop filter (0 = slope + whipsaw only)
+    "mtf_ema200_filter": True,               # v46 Macro Alignment Filter: require 1D EMA50 > 1D EMA200 (LONG) / < (SHORT)
     "mtf_exit_mode": "split_4h_1d_be",       # MTF exit: "split_4h_1d_be" (50% 4H+BE / 50% 1D), "pure_1d", "split_4h_1d", "pure_4h"
     "mtf_scale_out_mode": "supertrend_4h",   # v42 V1a: "supertrend_4h" (4H ST(10,3.0) flip) or "ema50_4h" (2x 4H close across EMA50)
     "mtf_scale_out_profit_only": False,      # MTF v2 default: Exact Spec (Any 4H scale-out); toggle True for profit-only
@@ -287,10 +291,12 @@ def active_manual_label() -> str:
 def active_autotrade_summary(tuning: dict | None = None) -> str:
     t = tuning if isinstance(tuning, dict) else get_strategy_tuning()
     adx = float(t.get("mtf_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_adx_min"]) or 0.0)
+    use_e200 = bool(t.get("mtf_ema200_filter", STRATEGY_TUNING_DEFAULTS["mtf_ema200_filter"]))
     sc = "4H ST(10,3.0)" if str(t.get("mtf_scale_out_mode", STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"])) == "supertrend_4h" else "2x 4H 50 EMA"
     ext = float(t.get("mtf_ext_atr_cap", STRATEGY_TUNING_DEFAULTS["mtf_ext_atr_cap"]) if t.get("mtf_ext_atr_cap") is not None else 0.0)
     cd = float(t.get("mtf_sl_cooldown_days", STRATEGY_TUNING_DEFAULTS["mtf_sl_cooldown_days"]) if t.get("mtf_sl_cooldown_days") is not None else 0.0)
-    parts = [f"1D Bias (ADX≥{adx:g})" if adx > 0 else "1D Bias", f"{sc} Scale-Out", "1D EMA50 Runner"]
+    bias_lbl = "1D EMA50/200" if use_e200 else "1D Bias"
+    parts = [f"{bias_lbl} (ADX≥{adx:g})" if adx > 0 else bias_lbl, f"{sc} Scale-Out", "1D EMA50 Runner"]
     if ext > 0:
         parts.append(f"Rule A ≤{ext:g}x ATR")
     if cd > 0:
@@ -302,11 +308,20 @@ def active_manual_summary(tuning: dict | None = None) -> str:
     t = tuning if isinstance(tuning, dict) else get_strategy_tuning()
     ext = float(t.get("box_ext_atr_override", STRATEGY_TUNING_DEFAULTS["box_ext_atr_override"]) if t.get("box_ext_atr_override") is not None else 0.0)
     vol = float(t.get("box_broken_vol_mult", STRATEGY_TUNING_DEFAULTS["box_broken_vol_mult"]) if t.get("box_broken_vol_mult") is not None else 0.0)
+    sw_vol = float(t.get("box_sweep_vol_mult", STRATEGY_TUNING_DEFAULTS["box_sweep_vol_mult"]) if t.get("box_sweep_vol_mult") is not None else 0.0)
+    max_adx = float(t.get("box_max_adx_for_fade", STRATEGY_TUNING_DEFAULTS["box_max_adx_for_fade"]) if t.get("box_max_adx_for_fade") is not None else 0.0)
+    min_r = float(t.get("box_min_tp1_r", STRATEGY_TUNING_DEFAULTS["box_min_tp1_r"]) if t.get("box_min_tp1_r") is not None else 0.0)
     parts = ["Daily 50/200 EMA Bias"]
     if ext > 0:
         parts.append(f"Rule A ±{ext:g}x ATR")
     if vol > 0:
         parts.append(f"Wyckoff Vol {vol:g}x")
+    if sw_vol > 0:
+        parts.append(f"15m Sweep Vol {sw_vol:g}x")
+    if max_adx > 0:
+        parts.append(f"Fade ADX≤{max_adx:g}")
+    if min_r > 0:
+        parts.append(f"TP1≥{min_r:g}R")
     parts.append("Manual Only")
     return " • ".join(parts)
 
@@ -324,6 +339,7 @@ UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_max_same_dir_slots",
     "mtf_scale_out_mode",
     "mtf_exit_mode",
+    "mtf_ema200_filter",
     "mtf_scale_out_profit_only",
     "mtf_cost_mode",
 )
@@ -367,13 +383,17 @@ STRATEGY_TUNING_LABELS: dict = {
     "box_risk_pct": "Box: risk per trade (% of wallet, 0 = fixed margin)",
     "box_ext_atr_override": "Box: Rule A 1D ATR overextension -> NEUTRAL (0 = off)",
     "box_broken_vol_mult": "Box: Wyckoff volume multiplier on 2x30m break (0 = off)",
+    "box_sweep_vol_mult": "Box: Wyckoff 15m sweep volume multiplier (0 = off)",
+    "box_max_adx_for_fade": "Box: max 1D ADX(14) for intact-box fades (0 = off)",
+    "box_funding_filter_enabled": "Box: block intact-box fades into crowded >±0.03%/8h funding",
     "box_sweep_candle_sl": "Box: SL beyond sweep candle (not SH/SL)",
-    "box_min_tp1_r": "Box: min TP1 reward:risk (0 = off)",
+    "box_min_tp1_r": "Box: min TP1 reward:risk floor (Smart TP1 Promotion, 0 = off)",
     "btc_1h_trend_gate": "BTC 1H EMA50/200 trend gate",
     "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
     "ema9_vwap_anchor": "21 EMA + VWAP anchor",
     "trade_window_utc": "AutoTrade entry window (UTC)",
     "mtf_adx_min": "MTF: min 1D ADX(14) chop filter (0 = off)",
+    "mtf_ema200_filter": "MTF: require 1D EMA50 > EMA200 (LONG) / < EMA200 (SHORT)",
     "mtf_exit_mode": "MTF: Trailing Exit Mode",
     "mtf_scale_out_mode": "MTF: 4H 50% Scale-Out Trigger",
     "mtf_scale_out_profit_only": "MTF: 4H 50% scale-out in profit only",
@@ -411,8 +431,10 @@ def _clean_tuning(raw: dict | None) -> dict:
                     val = min(5.0, max(0.0, val))
                 elif k in ("box_ext_atr_override", "mtf_ext_atr_cap"):
                     val = min(10.0, max(0.0, val))
-                elif k == "box_broken_vol_mult":
+                elif k in ("box_broken_vol_mult", "box_sweep_vol_mult", "box_min_tp1_r"):
                     val = min(5.0, max(0.0, val))
+                elif k == "box_max_adx_for_fade":
+                    val = min(60.0, max(0.0, val))
                 elif k == "mtf_sl_cooldown_days":
                     val = min(30.0, max(0.0, val))
                 elif k == "mtf_max_same_dir_slots":
@@ -502,9 +524,100 @@ def _apply_box_tuning(
     if min_r > 0:
         sl_d = abs(float(out["stop"]) - entry)
         tp1_d = abs(float(out["tp1"]) - entry)
-        if sl_d <= 0 or tp1_d < min_r * sl_d:
+        tp2_d = abs(float(out.get("tp2", out["tp1"])) - entry)
+        req_d = min_r * sl_d
+        if sl_d <= 0 or tp2_d < req_d * 0.999:
             return None
+        if tp1_d < req_d:
+            prom_tp1 = (entry + req_d) if is_long else max(1e-8, entry - req_d)
+            out["tp1"] = min(prom_tp1, float(out["tp2"])) if is_long else max(prom_tp1, float(out["tp2"]))
+            out["tp1_promoted_min_r"] = True
+            out["tp1_label"] = f"50% Book >= {min_r:g}R Floor (-> Profit-Lock SL)"
     return out
+
+
+def _check_intact_box_sweep_filters(
+    direction: str,
+    recs_15m: list,
+    idx: int,
+    swept_prev: bool,
+    swept_cur: bool,
+    has_two_bar_confirm: bool,
+    allow_one_bar_manual: bool,
+    levels: dict | None,
+    rule_a_override: bool,
+    tuning: dict,
+    pair: str | None = None,
+) -> tuple[bool, str]:
+    """
+    v46 Institutional Intact-Box Sweep Filter Suite (shared by live evaluate_signal & backtest_entry):
+      1. 2-Bar Sweep Confirmation OR High-Conviction 1-Bar SFP Pin-Bar (>=35% rejection wick + verified Wyckoff vol spike).
+      2. Wyckoff Capitulation Volume Filter on 15m sweeps (`box_sweep_vol_mult`, default 1.35x 20-bar 15m Vol SMA).
+      3. Ranging-Regime Gate (`box_max_adx_for_fade`, default 1D ADX14 <= 22.0 unless Rule A exhaustion override active).
+      4. Perpetual Funding-Rate Skew Filter (`box_funding_filter_enabled`, blocks intact fades into crowded > +/-0.03%/8h).
+    """
+    if idx < 1 or idx >= len(recs_15m):
+        return False, "insufficient_bars"
+    is_long = str(direction).upper() in ("LONG", "BUY")
+    cur = recs_15m[idx]
+    prev = recs_15m[idx - 1]
+    c_close = float(cur["close"])
+    c_open = float(cur.get("open", c_close))
+    c_high = float(cur["high"])
+    c_low = float(cur["low"])
+    c_rng = max(0.0, c_high - c_low)
+    rej_wick_frac = (
+        ((min(c_open, c_close) - c_low) / c_rng) if is_long else ((c_high - max(c_open, c_close)) / c_rng)
+    ) if c_rng > 0 else 0.0
+    dir_candle_ok = (c_close > c_open) if is_long else (c_close < c_open)
+
+    win = recs_15m[max(0, idx - 20):idx + 1]
+    vols = [float(x.get("volume", 0.0) or 0.0) for x in win if isinstance(x, dict) and "volume" in x]
+    has_real_vol = len(vols) >= 5 and max(vols) > 0.0 and float(np.std(vols)) > 1e-9
+    prior_vols = vols[:-1] if len(vols) >= 2 else vols
+    vol_sma = float(np.mean(prior_vols[-20:])) if prior_vols else 0.0
+    cur_vol = float(cur.get("volume", 0.0) or 0.0)
+    prev_vol = float(prev.get("volume", 0.0) or 0.0)
+    sweep_vm = max(0.0, float(tuning.get("box_sweep_vol_mult", 1.35) or 0.0))
+
+    mode_tag = "2-bar"
+    if allow_one_bar_manual:
+        if not ((swept_prev or swept_cur) and (has_two_bar_confirm or (dir_candle_ok and rej_wick_frac >= 0.30))):
+            return False, "no_manual_sweep_confirm"
+        mode_tag = "manual-sfp" if (not swept_prev and swept_cur) else "2-bar"
+    else:
+        if swept_prev and has_two_bar_confirm:
+            if sweep_vm > 0 and has_real_vol and vol_sma > 0:
+                if max(cur_vol, prev_vol) < sweep_vm * vol_sma:
+                    return False, f"low_sweep_vol ({max(cur_vol, prev_vol):.0f} < {sweep_vm:g}x SMA20 {vol_sma:.0f})"
+            mode_tag = "2-bar"
+        elif (not swept_prev) and swept_cur and dir_candle_ok and rej_wick_frac >= 0.35:
+            sfp_vm = max(1.35, sweep_vm) if sweep_vm > 0 else 1.35
+            if not (has_real_vol and vol_sma > 0 and cur_vol >= sfp_vm * vol_sma):
+                return False, "one_bar_sfp_requires_verified_vol_spike"
+            mode_tag = f"1-bar SFP ({rej_wick_frac * 100:.0f}% wick + {cur_vol / max(vol_sma, 1e-9):.2f}x vol)"
+        else:
+            return False, "no_sweep_confirm"
+
+    max_adx = max(0.0, float(tuning.get("box_max_adx_for_fade", 22.0) or 0.0))
+    adx_1d = float((levels or {}).get("ADX14_1D", 0.0) or 0.0)
+    if max_adx > 0 and adx_1d > 0 and (not rule_a_override) and adx_1d > max_adx:
+        return False, f"1D ADX {adx_1d:.1f} > {max_adx:g} (trending regime; intact-box fade blocked)"
+
+    if bool(tuning.get("box_funding_filter_enabled", True)):
+        fr_val = (levels or {}).get("funding_rate_8h")
+        if fr_val is None and pair and hasattr(eng, "fetch_live_funding_rate"):
+            c_ts = int(cur.get("timestamp", 0) or 0)
+            if c_ts > 0 and abs(int(time.time() * 1000) - c_ts) <= 2 * 3600 * 1000:
+                fr_val = eng.fetch_live_funding_rate(pair)
+        if fr_val is not None:
+            fr_f = float(fr_val)
+            if is_long and fr_f > 0.0003:
+                return False, f"crowded_long_funding ({fr_f * 100:+.4f}%/8h > +0.03%)"
+            if (not is_long) and fr_f < -0.0003:
+                return False, f"crowded_short_funding ({fr_f * 100:+.4f}%/8h < -0.03%)"
+
+    return True, mode_tag
 
 
 def _nearest_box_tp1(
@@ -1433,16 +1546,35 @@ class BoxTheorySweep(Strategy):
         # 1. INTACT-BOX SHORT SETUP (only when Upper Box is NOT broken by 2x 30m closes > SH):
         #    Rule 1 (v39): Daily 50 EMA Pullback Reversal (2.2) is DISABLED.
         # ------------------------------------------------------------------
-        if allow_box_flip:
-            swept_rh_15m = (not upper_box_broken) and (prev_c15_high >= rh or c15_high >= rh) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
-            swept_sh_15m = (not upper_box_broken) and (prev_c15_high >= sh or c15_high >= sh) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
-        else:
-            has_bear_confirm_15m = (c15_close < c15_open) and (c15_close < prev_c15_close)
-            swept_rh_15m = (not upper_box_broken) and (prev_c15_high >= rh) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
-            swept_sh_15m = (not upper_box_broken) and (prev_c15_high >= sh) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
-
-        rejected_rh_15m = (trend_bias in ("BEARISH", "NEUTRAL")) and swept_rh_15m and has_bear_confirm_15m
-        rejected_sh_15m = (trend_bias in ("BEARISH", "NEUTRAL")) and swept_sh_15m and has_bear_confirm_15m
+        _two_bar_bear_15m = (c15_close < c15_open) and (c15_close < prev_c15_close)
+        _rh_cap_ok = (not upper_box_broken) and (c15_close < rh) and (max(prev_c15_high, c15_high) <= sh * 1.005)
+        _sh_cap_ok = (not upper_box_broken) and (c15_close < sh) and (c15_close <= rh * 1.001) and (max(prev_c15_high, c15_high) <= sh * 1.012)
+        _rh_ok, _rh_mode = (
+            _check_intact_box_sweep_filters(
+                "SHORT", recs_15m, len(recs_15m) - 1,
+                swept_prev=bool(_rh_cap_ok and prev_c15_high >= rh),
+                swept_cur=bool(_rh_cap_ok and c15_high >= rh),
+                has_two_bar_confirm=_two_bar_bear_15m,
+                allow_one_bar_manual=bool(allow_box_flip),
+                levels=levels, rule_a_override=_rule_a_box_override, tuning=tuning, pair=pair,
+            )
+            if (trend_bias in ("BEARISH", "NEUTRAL") and _rh_cap_ok)
+            else (False, "")
+        )
+        _sh_ok, _sh_mode = (
+            _check_intact_box_sweep_filters(
+                "SHORT", recs_15m, len(recs_15m) - 1,
+                swept_prev=bool(_sh_cap_ok and prev_c15_high >= sh),
+                swept_cur=bool(_sh_cap_ok and c15_high >= sh),
+                has_two_bar_confirm=_two_bar_bear_15m,
+                allow_one_bar_manual=bool(allow_box_flip),
+                levels=levels, rule_a_override=_rule_a_box_override, tuning=tuning, pair=pair,
+            )
+            if (trend_bias in ("BEARISH", "NEUTRAL") and _sh_cap_ok)
+            else (False, "")
+        )
+        rejected_rh_15m = _rh_ok
+        rejected_sh_15m = _sh_ok
 
         if rejected_rh_15m or rejected_sh_15m:
             entry = eng.round_asset_price(c15_close, rh)
@@ -1460,8 +1592,9 @@ class BoxTheorySweep(Strategy):
                 tp1 = eng.round_asset_price(plan["tp1"], rh)
                 tp2 = eng.round_asset_price(plan["tp2"], rh)
                 lvl_tag = f"SH (${sh:,.2f})" if rejected_sh_15m else f"RH (${rh:,.2f})"
+                _sw_tag = _sh_mode if rejected_sh_15m else _rh_mode
                 reason = (
-                    f"{bias_label} | Swept {lvl_tag} + 15m rejection "
+                    f"{bias_label} | Swept {lvl_tag} + 15m {_sw_tag} rejection "
                     f"(100% Maker Limit @ ${entry:,.2f} | SL ${stop:,.2f} | {plan['tp1_label']} & {plan['tp2_label']})"
                 )
                 out.update({
@@ -1478,16 +1611,35 @@ class BoxTheorySweep(Strategy):
         # ------------------------------------------------------------------
         # 2. INTACT-BOX LONG SETUP (only when Lower Box is NOT broken by 2x 30m closes < SL):
         # ------------------------------------------------------------------
-        if allow_box_flip:
-            swept_rl_15m = (not lower_box_broken) and (prev_c15_low <= rl or c15_low <= rl) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
-            swept_sl_15m = (not lower_box_broken) and (prev_c15_low <= sl or c15_low <= sl) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
-        else:
-            has_bull_confirm_15m = (c15_close > c15_open) and (c15_close > prev_c15_close)
-            swept_rl_15m = (not lower_box_broken) and (prev_c15_low <= rl) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
-            swept_sl_15m = (not lower_box_broken) and (prev_c15_low <= sl) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
-
-        rejected_rl_15m = (trend_bias in ("BULLISH", "NEUTRAL")) and swept_rl_15m and has_bull_confirm_15m
-        rejected_sl_15m = (trend_bias in ("BULLISH", "NEUTRAL")) and swept_sl_15m and has_bull_confirm_15m
+        _two_bar_bull_15m = (c15_close > c15_open) and (c15_close > prev_c15_close)
+        _rl_cap_ok = (not lower_box_broken) and (c15_close > rl) and (min(prev_c15_low, c15_low) >= sl * 0.995)
+        _sl_cap_ok = (not lower_box_broken) and (c15_close > sl) and (c15_close >= rl * 0.999) and (min(prev_c15_low, c15_low) >= sl * 0.988)
+        _rl_ok, _rl_mode = (
+            _check_intact_box_sweep_filters(
+                "LONG", recs_15m, len(recs_15m) - 1,
+                swept_prev=bool(_rl_cap_ok and prev_c15_low <= rl),
+                swept_cur=bool(_rl_cap_ok and c15_low <= rl),
+                has_two_bar_confirm=_two_bar_bull_15m,
+                allow_one_bar_manual=bool(allow_box_flip),
+                levels=levels, rule_a_override=_rule_a_box_override, tuning=tuning, pair=pair,
+            )
+            if (trend_bias in ("BULLISH", "NEUTRAL") and _rl_cap_ok)
+            else (False, "")
+        )
+        _sl_ok, _sl_mode = (
+            _check_intact_box_sweep_filters(
+                "LONG", recs_15m, len(recs_15m) - 1,
+                swept_prev=bool(_sl_cap_ok and prev_c15_low <= sl),
+                swept_cur=bool(_sl_cap_ok and c15_low <= sl),
+                has_two_bar_confirm=_two_bar_bull_15m,
+                allow_one_bar_manual=bool(allow_box_flip),
+                levels=levels, rule_a_override=_rule_a_box_override, tuning=tuning, pair=pair,
+            )
+            if (trend_bias in ("BULLISH", "NEUTRAL") and _sl_cap_ok)
+            else (False, "")
+        )
+        rejected_rl_15m = _rl_ok
+        rejected_sl_15m = _sl_ok
 
         if rejected_rl_15m or rejected_sl_15m:
             entry = eng.round_asset_price(c15_close, rl)
@@ -1505,8 +1657,9 @@ class BoxTheorySweep(Strategy):
                 tp1 = eng.round_asset_price(plan["tp1"], rl)
                 tp2 = eng.round_asset_price(plan["tp2"], rl)
                 lvl_tag = f"SL (${sl:,.2f})" if rejected_sl_15m else f"RL (${rl:,.2f})"
+                _sw_tag_l = _sl_mode if rejected_sl_15m else _rl_mode
                 reason = (
-                    f"{bias_label} | Swept {lvl_tag} + 15m rejection "
+                    f"{bias_label} | Swept {lvl_tag} + 15m {_sw_tag_l} rejection "
                     f"(100% Maker Limit @ ${entry:,.2f} | SL ${stop:,.2f} | {plan['tp1_label']} & {plan['tp2_label']})"
                 )
                 out.update({
@@ -1669,9 +1822,14 @@ class BoxTheorySweep(Strategy):
             lines.append({"label": "Next 30d Low TP (Broken Down)", "price": levels["NEXT_SL_30D"], "color": "#22c55e", "dash": "dot"})
         return lines
 
-    # ---- backtest: Daily 50 & 200 EMA Bias + 15m Box RH/SH/RL/SL or Daily 50 EMA Touch ----
+    # ---- backtest: Daily 50 & 200 EMA Bias + 30m Broken-Box Retest + 15m Intact-Box Sweeps ----
     def prepare_backtest(self, df, df_daily):
         d = daily_sma_atr(df_daily.copy().reset_index(drop=True))
+        adx_1d_arr = (
+            mtf_calc_adx(d, 14)
+            if (len(d) >= 3 and {"high", "low", "close"}.issubset(d.columns))
+            else np.zeros(len(d), dtype=float)
+        )
         daily_records = d.to_dict("records")
 
         ema50_15m_list = df["close"].ewm(span=50, adjust=False).mean().tolist()
@@ -1687,23 +1845,47 @@ class BoxTheorySweep(Strategy):
             ema50 = float(prev_day["EMA50"])
             ema200 = float(prev_day["EMA200"])
             atr_val = float(prev_day["ATR"]) if not pd.isna(prev_day.get("ATR")) else (rh - rl)
+            adx_1d_val = float(adx_1d_arr[i - 1]) if (i - 1) < len(adx_1d_arr) else 0.0
+            ext_1d_atr = ((prev_close - ema50) / atr_val) if atr_val > 0 else 0.0
             mid = (rh + rl) / 2.0
             bias = classify_daily_ema_bias(prev_close, ema50, ema200)
 
-            # Same shared SH/SL formula as live calculate_daily_box_levels (last 30 completed days ending yesterday)
+            # Same shared SH/SL + NEXT_SH_30D / NEXT_SL_30D formula as live calculate_daily_box_levels
             swing = eng.compute_box_swing_levels(d.iloc[max(0, i - 30):i])
             sh, sl = swing["SH"], swing["SL"]
+            next_sh_30d = float(swing.get("NEXT_SH_30D", sh * 1.015) or (sh * 1.015))
+            next_sl_30d = float(swing.get("NEXT_SL_30D", sl * 0.985) or (sl * 0.985))
 
             # Identical rounding to live calculate_daily_box_levels() so sweep checks see the exact same levels
             daily_boxes[curr_day_str] = {
                 "RH": eng.round_asset_price(rh), "RL": eng.round_asset_price(rl),
                 "MID": eng.round_asset_price(mid, rh),
                 "SH": eng.round_asset_price(sh, rh), "SL": eng.round_asset_price(sl, rl),
+                "NEXT_SH_30D": eng.round_asset_price(next_sh_30d, rh),
+                "NEXT_SL_30D": eng.round_asset_price(next_sl_30d, rl),
                 "EMA50": eng.round_asset_price(ema50, rh), "EMA200": eng.round_asset_price(ema200, rh),
-                "ATR": atr_val, "bias": bias
+                "ATR": atr_val, "ATR14_1D": atr_val,
+                "EXT_1D_ATR": round(ext_1d_atr, 4),
+                "ADX14_1D": round(adx_1d_val, 2),
+                "daily_close": prev_close,
+                "bias": bias, "trend_bias": bias,
             }
         atr14_15m_list = _compute_warmed_15m_ribbon_and_atr(df)[2] if {"high", "low"}.issubset(df.columns) else []
-        return {"boxes": daily_boxes, "ema50_15m": ema50_15m_list, "ema9_15m": ema9_15m_list, "atr14_15m": atr14_15m_list}
+        ctx_out = {
+            "boxes": daily_boxes,
+            "ema50_15m": ema50_15m_list,
+            "ema9_15m": ema9_15m_list,
+            "atr14_15m": atr14_15m_list,
+        }
+        if "timestamp" in df.columns and len(df) >= 10 and {"high", "low", "close"}.issubset(df.columns):
+            df_30m = _resample_15m_to_30m(df)
+            if df_30m is not None and not df_30m.empty:
+                close_ts_15m = df["timestamp"].astype("int64").to_numpy() + 900_000
+                close_ts_30m = df_30m["timestamp"].astype("int64").to_numpy() + 1800_000
+                ptr_30m = (np.searchsorted(close_ts_30m, close_ts_15m, side="right") - 1).tolist()
+                ctx_out["recs_30m"] = df_30m.to_dict("records")
+                ctx_out["ptr_30m"] = ptr_30m
+        return ctx_out
 
     def backtest_has_context(self, candle, ctx):
         return bool(ctx["boxes"].get(candle["date_str"]))
@@ -1712,7 +1894,8 @@ class BoxTheorySweep(Strategy):
         if idx < 1:
             return None
         box = ctx["boxes"][candle["date_str"]]
-        bias = box["bias"]
+        raw_bias = box["bias"]
+        bias = raw_bias
 
         rh, rl, mid = box["RH"], box["RL"], box["MID"]
         sh, sl = box["SH"], box["SL"]
@@ -1720,6 +1903,22 @@ class BoxTheorySweep(Strategy):
         ema50_15m = float(ctx["ema50_15m"][idx]) if idx < len(ctx.get("ema50_15m", [])) else mid
         atr15 = float(ctx["atr14_15m"][idx]) if idx < len(ctx.get("atr14_15m") or []) else 0.0
         tuning = get_strategy_tuning()
+        _v23_manual = bool(tuning.get("box_v23_manual_mode", False))
+
+        # v42/v46 Rule A exhaustion override (parity with live evaluate_signal)
+        _ext_1d_bt = float(box.get("EXT_1D_ATR", 0.0) or 0.0)
+        if _ext_1d_bt == 0.0 and "daily_close" in box and float(box.get("ATR", 0.0) or 0.0) > 0:
+            _ext_1d_bt = (float(box["daily_close"]) - float(daily_ema50)) / float(box["ATR"])
+        _box_ext_cap_bt = float(tuning.get("box_ext_atr_override", 2.5) or 0.0)
+        _rule_a_bt = False
+        if _box_ext_cap_bt > 0 and _ext_1d_bt != 0.0 and not _v23_manual:
+            if raw_bias == "BEARISH" and _ext_1d_bt < -_box_ext_cap_bt:
+                bias = "NEUTRAL"
+                _rule_a_bt = True
+            elif raw_bias == "BULLISH" and _ext_1d_bt > _box_ext_cap_bt:
+                bias = "NEUTRAL"
+                _rule_a_bt = True
+
         prev = records[idx - 1]
 
         c_high = float(candle["high"])
@@ -1733,16 +1932,87 @@ class BoxTheorySweep(Strategy):
         p_close = float(prev["close"])
 
         tag = (
-            "Daily <50/200 EMA" if bias == "BEARISH"
-            else ("Daily >50/200 EMA" if bias == "BULLISH" else "Daily Range (Between 50/200 EMA)")
+            f"Daily {raw_bias.title()} Exhausted (Rule A NEUTRAL)" if _rule_a_bt
+            else (
+                "Daily <50/200 EMA" if bias == "BEARISH"
+                else ("Daily >50/200 EMA" if bias == "BULLISH" else "Daily Range (Between 50/200 EMA)")
+            )
         )
 
         if "EMA9" not in candle and idx < len(ctx.get("ema9_15m", [])):
             candle["EMA9"] = float(ctx["ema9_15m"][idx])
-        brk_bt = _check_box_breakout_state(records, idx, rh, rl, sh, sl, ema50_15m)
+        _bt_recs_30m = None
+        if (not _v23_manual) and ("recs_30m" in ctx) and ("ptr_30m" in ctx) and idx < len(ctx["ptr_30m"]):
+            _p30 = int(ctx["ptr_30m"][idx])
+            _bt_recs_30m = ctx["recs_30m"][max(0, _p30 - 23):_p30 + 1] if _p30 >= 0 else []
+        brk_bt = _check_box_breakout_state(
+            records, idx, rh, rl, sh, sl, ema50_15m,
+            recs_30m=_bt_recs_30m,
+            levels=box,
+        )
         upper_box_broken = brk_bt["upper_box_broken"]
         lower_box_broken = brk_bt["lower_box_broken"]
-        _v23_manual = bool(tuning.get("box_v23_manual_mode", False))
+
+        # 0A. v39/v40/v46 BROKEN-BOX RETEST (Rules 2 & 3 — 2x 30m Close > SH / < SL + Wyckoff Vol, Single 30d TP)
+        if (not _v23_manual) and brk_bt.get("strict_30m"):
+            upper_wick_brk = c_high - max(c_open, c_close)
+            lower_wick_brk = min(c_open, c_close) - c_low
+            has_bear_brk = (c_close < c_open and c_close < p_close) or (
+                c_close < c_open and candle_range > 0 and (upper_wick_brk / candle_range) >= 0.30
+            )
+            has_bull_brk = (c_close > c_open and c_close > p_close) or (
+                c_close > c_open and candle_range > 0 and (lower_wick_brk / candle_range) >= 0.30
+            )
+            box_h_brk = max(rh - rl, rh * 0.015)
+            respect_brk_bias = bool(tuning.get("box_broken_respect_daily_bias", True))
+            _brk_long_ok = (not respect_brk_bias) or (bias in ("BULLISH", "NEUTRAL"))
+            _brk_short_ok = (not respect_brk_bias) or (bias in ("BEARISH", "NEUTRAL"))
+            if upper_box_broken and not lower_box_broken and _brk_long_ok:
+                new_rl, new_sl = sh, rh
+                retested_up = (
+                    (p_low <= new_rl or c_low <= new_rl)
+                    and min(p_low, c_low) >= new_sl * 0.995
+                    and c_close > new_rl
+                )
+                if retested_up and has_bull_brk:
+                    entry_b = eng.round_asset_price(c_close, rh)
+                    stop_b = eng.round_asset_price(rh * 0.995, rh)
+                    raw_next_tp = float(box.get("NEXT_SH_30D", 0.0) or 0.0)
+                    if raw_next_tp <= entry_b * 1.006:
+                        raw_next_tp = max(sh + box_h_brk, entry_b * 1.012)
+                    single_tp = eng.round_asset_price(raw_next_tp, rh)
+                    if stop_b < entry_b < single_tp:
+                        return {
+                            "direction": "LONG", "entry": entry_b, "entry2_sweep": 0.0,
+                            "stop": stop_b, "tp1": single_tp, "tp2": single_tp,
+                            "single_tp_only": True,
+                            "tp1_label": "Single 30d Broken-Box TP", "tp2_label": "Single 30d Broken-Box TP",
+                            "reason": f"Broken Box (2x 30m > SH ${sh:,.4f}) + New Buy Zone Retest",
+                            "strategy_tag": "Strategy 1 (Box)",
+                        }
+            if lower_box_broken and not upper_box_broken and _brk_short_ok:
+                new_rh, new_sh = sl, rl
+                retested_dn = (
+                    (p_high >= new_rh or c_high >= new_rh)
+                    and max(p_high, c_high) <= new_sh * 1.005
+                    and c_close < new_rh
+                )
+                if retested_dn and has_bear_brk:
+                    entry_b = eng.round_asset_price(c_close, rl)
+                    stop_b = eng.round_asset_price(rl * 1.005, rl)
+                    raw_next_tp = float(box.get("NEXT_SL_30D", 0.0) or 0.0)
+                    if raw_next_tp <= 0 or raw_next_tp >= entry_b * 0.994:
+                        raw_next_tp = max(sl * 0.50, min(sl - box_h_brk, entry_b * 0.988))
+                    single_tp = eng.round_asset_price(raw_next_tp, rl)
+                    if stop_b > entry_b > single_tp > 0:
+                        return {
+                            "direction": "SHORT", "entry": entry_b, "entry2_sweep": 0.0,
+                            "stop": stop_b, "tp1": single_tp, "tp2": single_tp,
+                            "single_tp_only": True,
+                            "tp1_label": "Single 30d Broken-Box TP", "tp2_label": "Single 30d Broken-Box TP",
+                            "reason": f"Broken Box (2x 30m < SL ${sl:,.4f}) + New Sell Zone Retest",
+                            "strategy_tag": "Strategy 1 (Box)",
+                        }
 
         # 0. EXACT v23 Setup 0 (Breakout/Breakdown-Retest Continuation — Single-Slot, opt-in for v23 Manual Backtest)
         if _v23_manual and brk_bt.get("bull_breakout_retest"):
@@ -1781,21 +2051,34 @@ class BoxTheorySweep(Strategy):
                 }
 
         # 1. SHORT SETUPS (only when Upper Box is NOT already broken):
-        #    A: Outer Box RH or SH Liquidity Sweep + 15m Rejection
-        upper_wick_bt = c_high - max(c_open, c_close)
-        if _v23_manual:
-            has_bear_confirm = (c_close < c_open and c_close < p_close) or (
-                c_close < c_open and candle_range > 0 and (upper_wick_bt / candle_range) >= 0.30
+        #    A: Outer Box RH or SH Liquidity Sweep + 15m Rejection (with v46 Wyckoff Vol, SFP & ADX Filters)
+        _two_bar_bear_bt = (c_close < c_open) and (c_close < p_close)
+        _rh_cap_bt = (not upper_box_broken) and (c_close < rh) and (max(p_high, c_high) <= sh * 1.005)
+        _sh_cap_bt = (not upper_box_broken) and (c_close < sh) and (c_close <= rh * 1.001) and (max(p_high, c_high) <= sh * 1.012)
+        swept_rh_rej, _ = (
+            _check_intact_box_sweep_filters(
+                "SHORT", records, idx,
+                swept_prev=bool(_rh_cap_bt and p_high >= rh),
+                swept_cur=bool(_rh_cap_bt and c_high >= rh),
+                has_two_bar_confirm=_two_bar_bear_bt,
+                allow_one_bar_manual=_v23_manual,
+                levels=box, rule_a_override=_rule_a_bt, tuning=tuning,
             )
-            swept_rh_seq = (not upper_box_broken) and (p_high >= rh or c_high >= rh) and (c_close < rh) and (max(p_high, c_high) <= sh * 1.005)
-            swept_sh_seq = (not upper_box_broken) and (p_high >= sh or c_high >= sh) and (c_close < sh) and (c_close <= rh * 1.001) and (max(p_high, c_high) <= sh * 1.012)
-        else:
-            has_bear_confirm = (c_close < c_open) and (c_close < p_close)
-            swept_rh_seq = (not upper_box_broken) and (p_high >= rh) and (c_close < rh) and (max(p_high, c_high) <= sh * 1.005)
-            swept_sh_seq = (not upper_box_broken) and (p_high >= sh) and (c_close < sh) and (c_close <= rh * 1.001) and (max(p_high, c_high) <= sh * 1.012)
-
-        swept_rh_rej = (bias in ("BEARISH", "NEUTRAL")) and swept_rh_seq and has_bear_confirm
-        swept_sh_rej = (bias in ("BEARISH", "NEUTRAL")) and swept_sh_seq and has_bear_confirm
+            if (bias in ("BEARISH", "NEUTRAL") and _rh_cap_bt)
+            else (False, "")
+        )
+        swept_sh_rej, _ = (
+            _check_intact_box_sweep_filters(
+                "SHORT", records, idx,
+                swept_prev=bool(_sh_cap_bt and p_high >= sh),
+                swept_cur=bool(_sh_cap_bt and c_high >= sh),
+                has_two_bar_confirm=_two_bar_bear_bt,
+                allow_one_bar_manual=_v23_manual,
+                levels=box, rule_a_override=_rule_a_bt, tuning=tuning,
+            )
+            if (bias in ("BEARISH", "NEUTRAL") and _sh_cap_bt)
+            else (False, "")
+        )
 
         if swept_rh_rej or swept_sh_rej:
             scale_in_lvl = max(sh, p_high, c_high)
@@ -1841,21 +2124,34 @@ class BoxTheorySweep(Strategy):
                     }
 
         # 2. LONG SETUPS (only when Lower Box is NOT already broken):
-        #    C: Outer Box RL or SL Liquidity Sweep + 15m Rejection
-        lower_wick_bt = min(c_open, c_close) - c_low
-        if _v23_manual:
-            has_bull_confirm = (c_close > c_open and c_close > p_close) or (
-                c_close > c_open and candle_range > 0 and (lower_wick_bt / candle_range) >= 0.30
+        #    C: Outer Box RL or SL Liquidity Sweep + 15m Rejection (with v46 Wyckoff Vol, SFP & ADX Filters)
+        _two_bar_bull_bt = (c_close > c_open) and (c_close > p_close)
+        _rl_cap_bt = (not lower_box_broken) and (c_close > rl) and (min(p_low, c_low) >= sl * 0.995)
+        _sl_cap_bt = (not lower_box_broken) and (c_close > sl) and (c_close >= rl * 0.999) and (min(p_low, c_low) >= sl * 0.988)
+        swept_rl_rej, _ = (
+            _check_intact_box_sweep_filters(
+                "LONG", records, idx,
+                swept_prev=bool(_rl_cap_bt and p_low <= rl),
+                swept_cur=bool(_rl_cap_bt and c_low <= rl),
+                has_two_bar_confirm=_two_bar_bull_bt,
+                allow_one_bar_manual=_v23_manual,
+                levels=box, rule_a_override=_rule_a_bt, tuning=tuning,
             )
-            swept_rl_seq = (not lower_box_broken) and (p_low <= rl or c_low <= rl) and (c_close > rl) and (min(p_low, c_low) >= sl * 0.995)
-            swept_sl_seq = (not lower_box_broken) and (p_low <= sl or c_low <= sl) and (c_close > sl) and (c_close >= rl * 0.999) and (min(p_low, c_low) >= sl * 0.988)
-        else:
-            has_bull_confirm = (c_close > c_open) and (c_close > p_close)
-            swept_rl_seq = (not lower_box_broken) and (p_low <= rl) and (c_close > rl) and (min(p_low, c_low) >= sl * 0.995)
-            swept_sl_seq = (not lower_box_broken) and (p_low <= sl) and (c_close > sl) and (c_close >= rl * 0.999) and (min(p_low, c_low) >= sl * 0.988)
-
-        swept_rl_rej = (bias in ("BULLISH", "NEUTRAL")) and swept_rl_seq and has_bull_confirm
-        swept_sl_rej = (bias in ("BULLISH", "NEUTRAL")) and swept_sl_seq and has_bull_confirm
+            if (bias in ("BULLISH", "NEUTRAL") and _rl_cap_bt)
+            else (False, "")
+        )
+        swept_sl_rej, _ = (
+            _check_intact_box_sweep_filters(
+                "LONG", records, idx,
+                swept_prev=bool(_sl_cap_bt and p_low <= sl),
+                swept_cur=bool(_sl_cap_bt and c_low <= sl),
+                has_two_bar_confirm=_two_bar_bull_bt,
+                allow_one_bar_manual=_v23_manual,
+                levels=box, rule_a_override=_rule_a_bt, tuning=tuning,
+            )
+            if (bias in ("BULLISH", "NEUTRAL") and _sl_cap_bt)
+            else (False, "")
+        )
 
         if swept_rl_rej or swept_sl_rej:
             scale_in_lvl = min(sl, p_low, c_low)
@@ -4913,13 +5209,23 @@ def mtf_daily_bias_series(
     slope_min_pct: float = MTF_SLOPE_MIN_PCT,
     max_whipsaws: int = MTF_MAX_WHIPSAWS,
     whipsaw_lookback: int = MTF_WHIPSAW_LOOKBACK,
+    require_ema200: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Causal Step 1 Daily Bias & Chop Filter on completed 1D candles:
+      - 2 consecutive 1D closes above rising / below falling 1D 50 EMA + ADX + whipsaw filter.
+      - v46 Macro Alignment Filter (`require_ema200` / `mtf_ema200_filter`, default True):
+        requires `1D EMA50 > 1D EMA200` for LONG (+1) and `1D EMA50 < 1D EMA200` for SHORT (-1).
       returns (bias_arr [+1/-1/0], ema50_arr, adx_arr, slope_pct_arr).
     """
+    use_ema200 = (
+        bool(get_strategy_tuning().get("mtf_ema200_filter", True))
+        if require_ema200 is None
+        else bool(require_ema200)
+    )
     c = df1d["close"].to_numpy(float)
     e50 = df1d["close"].astype(float).ewm(span=50, adjust=False).mean().to_numpy(float)
+    e200 = df1d["close"].astype(float).ewm(span=200, adjust=False).mean().to_numpy(float)
     adx = mtf_calc_adx(df1d, 14)
     n = len(c)
     bias = np.zeros(n, dtype=int)
@@ -4933,6 +5239,11 @@ def mtf_daily_bias_series(
         bear_2 = (c[i] < e50[i]) and (c[i - 1] < e50[i - 1])
         if not (bull_2 or bear_2):
             continue
+        if use_ema200:
+            if bull_2 and not (e50[i] > e200[i]):
+                continue
+            if bear_2 and not (e50[i] < e200[i]):
+                continue
         if bull_2 and slope_pct < slope_min_pct:
             continue
         if bear_2 and slope_pct > -slope_min_pct:
@@ -5011,13 +5322,29 @@ def live_mtf_ema50_exit_check(
                 if int(c_prev["timestamp"]) >= opened_ms - 14400_000:
                     if scale_mode == "supertrend_4h":
                         st_dir_4, st_line_4 = mtf_calc_supertrend(df4h, 10, 3.0)
-                        scale_trig = (int(st_dir_4[-1]) == -1) if is_long else (int(st_dir_4[-1]) == 1)
+                        ts_4h = df4h["timestamp"].astype("int64").to_numpy()
+                        close_4h = ts_4h + 14400_000
+                        if int(close_4h[-1]) <= opened_ms:
+                            scale_trig = False
+                        else:
+                            entry_4h_idx = int(np.searchsorted(close_4h, opened_ms, side="right")) - 1
+                            if entry_4h_idx >= len(df4h) - 1:
+                                scale_trig = False
+                            else:
+                                start_k = max(0, entry_4h_idx)
+                                st_aligned_since_entry = any(
+                                    int(st_dir_4[k]) == side for k in range(start_k, len(df4h) - 1)
+                                )
+                                scale_trig = bool(st_aligned_since_entry and int(st_dir_4[-1]) == -side)
                         scale_reason = f"4H Supertrend(10,3.0) flipped against trade (${float(st_line_4[-1]):,.4f})"
                     else:
                         scale_trig = (
-                            (float(c_last["close"]) < float(c_last["EMA50"]) and float(c_prev["close"]) < float(c_prev["EMA50"]))
-                            if is_long
-                            else (float(c_last["close"]) > float(c_last["EMA50"]) and float(c_prev["close"]) > float(c_prev["EMA50"]))
+                            (int(c_last["timestamp"]) + 14400_000 > opened_ms)
+                            and (
+                                (float(c_last["close"]) < float(c_last["EMA50"]) and float(c_prev["close"]) < float(c_prev["EMA50"]))
+                                if is_long
+                                else (float(c_last["close"]) > float(c_last["EMA50"]) and float(c_prev["close"]) > float(c_prev["EMA50"]))
+                            )
                         )
                         scale_reason = f"2 consecutive 4H closes crossed 4H 50 EMA (${float(c_last['EMA50']):,.4f})"
                     cur_px = float(c_last["close"])
@@ -5091,6 +5418,7 @@ class MtfEma50TrendStrategy(Strategy):
         ref = last_1h_c or ema50_1d_v
         return {
             "EMA50_1D": eng.round_asset_price(ema50_1d_v, ref),
+            "EMA200_1D": eng.round_asset_price(ema200_1d_v, ref),
             "ATR14_1D": eng.round_asset_price(atr_1d_v, ref),
             "EXT_1D_ATR": round(ext_1d_atr_v, 2),
             "ST4H_DIR": st4_dir_v,
@@ -5244,11 +5572,25 @@ class MtfEma50TrendStrategy(Strategy):
         tp1_ref = eng.round_asset_price(entry + b_side * 2.0 * abs(entry - stop), entry)
         tp2_far = eng.round_asset_price(max(1e-8, entry * (1.0 + b_side * MTF_FAR_TP_PCT / 100.0)), entry)
         d = "LONG" if b_side == 1 else "SHORT"
+        _sc_mode_lbl = (
+            "4H ST(10,3) Flip"
+            if str(_mtf_tuning.get("mtf_scale_out_mode", "supertrend_4h")).strip().lower() == "supertrend_4h"
+            else "2x4H Cross"
+        )
+        _ex_mode_now = str(_mtf_tuning.get("mtf_exit_mode", "split_4h_1d_be")).strip().lower()
+        if _ex_mode_now == "pure_1d":
+            _split_desc = "Exit: 100% Runner on 1D 50 EMA"
+        elif _ex_mode_now == "pure_4h":
+            _split_desc = f"Exit: 100% on {_sc_mode_lbl}"
+        elif _ex_mode_now == "split_4h_1d":
+            _split_desc = f"Split Exit: 50% on {_sc_mode_lbl} -> 50% on 1D 50 EMA"
+        else:
+            _split_desc = f"Split Exit: 50% on {_sc_mode_lbl} + BE -> 50% on 1D 50 EMA"
         reason = (
             f"1D {bias_str} (50 EMA ${e50_1d:,.2f}, ADX {lv['ADX14_1D']}) | "
             f"4H Pullback @ 4H 50 EMA (${e50_4h:,.2f}) | 1H Sniper Close {'above' if b_side == 1 else 'below'} 1H 50 EMA (${e50_1h:,.2f}) | "
             f"4H Swing SL ${stop:,.4f} ({sl_dist_pct:.2f}% @ {dyn_lev}x dyn lev, est liq {est_liq_dist_pct:.1f}%) | "
-            f"Split Exit: 50% on 2x4H Cross + BE -> 50% on 1D 50 EMA"
+            f"{_split_desc}"
         )
         out.update({
             "signal": d, "signal_kind": "MTF_EMA50_SNIPER",
