@@ -491,7 +491,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 46
+_REQUIRED_DAEMON_VERSION = 47
 _AUTOTRADE_SHORT_NAME = "MTF V1a"
 _MANUAL_BOX_VERSION = 40
 _MANUAL_SHORT_NAME = "Box Sweep"
@@ -5225,6 +5225,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "v42_v1a_rule_ab_migrated",
     "v43_dual_autotrade_migrated",
     "v46_parity_and_upgrades_migrated",
+    "v47_active_manager_opt2_migrated",
     "mtf_sl_streak_state",
     "max_concurrent_trades",
     "daily_profit_target_pct",
@@ -6046,6 +6047,38 @@ def migrate_v46_parity_and_upgrades_if_needed() -> tuple[bool, dict]:
         "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
         "strategy_tuning": cur_tuning,
         "v46_parity_and_upgrades_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
+def migrate_v47_active_manager_and_capital_opt2_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent v47 migration activating:
+      1. Active Structure & Reversal Manager (`sr_break_or_bail_enabled=True`,
+         `pre_tp1_reversal_guard_enabled=True`, `mtf_max_sl_cap_pct=3.5`, `box_max_sl_cap_pct=3.5`).
+      2. Option 2 Dedicated-Wallet Capital Utilization (`mtf_risk_pct=3.0`, `mtf_slot_margin_pct=45.0`
+         via auto-stepped 2x-4x leverage) + Post-Scale-Out Structural Reload (`mtf_structural_reload_enabled=True`).
+      Strictly preserves `enabled`, `box_autotrade_enabled`, `paper_autotrade_enabled`, `manual_trade_enabled`,
+      custom margin, leverage, and all open live/paper `active_trade_locks`.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v47_active_manager_opt2_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning.update({
+        "mtf_risk_pct": 3.0,
+        "mtf_slot_margin_pct": 45.0,
+        "mtf_max_sl_cap_pct": 3.5,
+        "box_max_sl_cap_pct": 3.5,
+        "sr_break_or_bail_enabled": True,
+        "pre_tp1_reversal_guard_enabled": True,
+        "mtf_structural_reload_enabled": True,
+    })
+    updates = {
+        "strategy_tuning": cur_tuning,
+        "v47_active_manager_opt2_migrated": True,
     }
     return True, save_autotrade_config(updates, sync_sheet=True)
 
@@ -7192,6 +7225,7 @@ def register_app_trade_lock(
     initial_tp_set: bool | None = None,
     last_tpsl_error: str = "",
     is_manual: bool = False,
+    near_sr_level: float = 0.0,
 ) -> dict:
     """
     Registers an active 1-Crypto-at-a-Time lock strictly for trades executed via our App/API.
@@ -7208,6 +7242,11 @@ def register_app_trade_lock(
         "strategy_id": str(strategy_id or "box_theory"),
         "is_manual": _is_manual_flag,
         "entry": float(entry or 0.0),
+        "orig_entry": float(entry or 0.0),
+        "near_sr_level": float(near_sr_level or 0.0),
+        "sr_checked": False,
+        "be_locked": False,
+        "mtf_reloaded": False,
         "entry1_order_id": str(entry1_order_id or ""),
         "entry1_pending": bool(entry1_pending),
         "initial_sl_set": _init_sl_flag,
@@ -8678,6 +8717,62 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     opened_ts=_entry_ts_val,
                                     already_scaled_out=_eff_scaled_out,
                                 )
+
+                                # v47 Active Structure & Reversal Manager (45m-1h PDH/PDL Break-or-Bail + Pre-Scale +0.85R/+1.4R Guard)
+                                if (not _eff_scaled_out) and (not _mtf_chk.get("full_exit_1d")):
+                                    _act_mtf = _strat_mtf.evaluate_active_structure_and_reversal_guard(
+                                        pair=l_pair,
+                                        is_long=is_long,
+                                        entry_px=float(lock.get("orig_entry") or l_entry),
+                                        avg_entry_px=l_entry,
+                                        init_sl_px=_init_sl_val,
+                                        cur_sl_px=l_sl,
+                                        opened_ts=_entry_ts_val,
+                                        near_sr_level=float(lock.get("near_sr_level", 0.0) or 0.0),
+                                        sr_checked=bool(lock.get("sr_checked", False)),
+                                        already_scaled_out=False,
+                                        strategy_id="mtf_ema50_1d_4h_1h",
+                                        live_px=px,
+                                    )
+                                    _meta_dirty = False
+                                    if float(_act_mtf.get("near_sr_level", 0.0) or 0.0) > 0 and not float(lock.get("near_sr_level", 0.0) or 0.0):
+                                        lock["near_sr_level"] = float(_act_mtf["near_sr_level"])
+                                        _meta_dirty = True
+                                    if _act_mtf.get("sr_checked") and not lock.get("sr_checked"):
+                                        lock["sr_checked"] = True
+                                        _meta_dirty = True
+                                    if _act_mtf.get("early_exit") and not _mtf_chk.get("scale_out_50"):
+                                        if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                            exit_coindcx_position(matched_live_pos["id"], pair=l_pair)
+                                        elif not is_live_ex:
+                                            _log_paper_close(px, f"MTF Active Guard Exit ({_act_mtf.get('reason', '')})")
+                                        if _sm_mtf is not None:
+                                            try:
+                                                _sm_mtf.clear_mtf_position_state(l_pair)
+                                            except Exception:
+                                                pass
+                                        clear_autotrade_active_lock(l_key, sync_sheet=True)
+                                        closed_notes.append(f"{l_pair} MTF active S/R reversal exited")
+                                        continue
+                                    _new_act_sl = float(_act_mtf.get("new_sl", 0.0) or 0.0)
+                                    _is_act_be = bool(_act_mtf.get("be_locked"))
+                                    _allow_act_ratchet = (
+                                        (not _mtf_chk.get("scale_out_50"))
+                                        and _new_act_sl > 0
+                                        and ((_is_act_be and not lock.get("be_locked")) or ((not _is_act_be) and not lock.get("pre_tp1_085r_ratcheted") and not lock.get("be_locked")))
+                                    )
+                                    if _allow_act_ratchet:
+                                        lock["stop_loss"] = _new_act_sl
+                                        l_sl = _new_act_sl
+                                        lock["pre_tp1_085r_ratcheted"] = True
+                                        if _is_act_be:
+                                            lock["be_locked"] = True
+                                            lock["runner_be_price"] = _new_act_sl
+                                        save_autotrade_config({"active_trade_lock": lock}, sync_sheet=True)
+                                        if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                            update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=_new_act_sl, pair=l_pair)
+                                    elif _meta_dirty:
+                                        save_autotrade_config({"active_trade_lock": lock}, sync_sheet=False)
                                 if _mtf_chk.get("full_exit_1d"):
                                     if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
                                         exit_coindcx_position(matched_live_pos["id"], pair=l_pair)
@@ -8767,6 +8862,72 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                             )
                                         if _be_ok and is_live_ex and matched_live_pos and matched_live_pos.get("id"):
                                             update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=_be_sl, pair=l_pair)
+                                elif _eff_scaled_out and not bool(lock.get("mtf_reloaded", False)):
+                                    # v47 Post-Scale-Out Structural Reload (Zero-Giveback Pyramid: only when natural 4H Swing SL > new blended entry + fees)
+                                    _u_inr_rl = float(get_coindcx_live_usdt_inr_rate() or 85.0)
+                                    if is_live_ex:
+                                        _w_rl = fetch_coindcx_futures_balance(force_refresh=False) or {}
+                                        _avail_rl = float(_w_rl.get("available_inr", 0.0) or 0.0)
+                                        _open_q_rl = float((matched_live_pos or {}).get("quantity", 0.0) or 0.0)
+                                    else:
+                                        _w_rl = get_paper_wallet_snapshot(cfg)
+                                        _avail_rl = float(_w_rl.get("available_inr", 0.0) or 0.0)
+                                        _open_q_rl = float(lock.get("open_qty_after_scale") or (float(lock.get("qty1", 0.0) or 0.0) * 0.5))
+                                    _rl_chk = _strat_mtf.evaluate_mtf_structural_reload(
+                                        pair=l_pair,
+                                        is_long=is_long,
+                                        orig_entry_px=float(lock.get("orig_entry") or l_entry),
+                                        cur_avg_entry_px=l_entry,
+                                        init_sl_px=_init_sl_val,
+                                        open_qty=_open_q_rl,
+                                        leverage_used=_lev_used_val,
+                                        already_scaled_out=True,
+                                        already_reloaded=False,
+                                        avail_inr=_avail_rl,
+                                        usd_inr=_u_inr_rl,
+                                    )
+                                    if _rl_chk.get("reload"):
+                                        _rl_ok = True
+                                        if is_live_ex:
+                                            _rl_ok, _rl_msg, _ = place_coindcx_futures_order(
+                                                pair=l_pair,
+                                                side="BUY" if is_long else "SELL",
+                                                quantity=float(_rl_chk["add_qty"]),
+                                                leverage=_lev_used_val,
+                                                order_type="market_order",
+                                                margin_currency="INR",
+                                            )
+                                            if not _rl_ok:
+                                                print(f"[MTF Structural Reload Notice] {l_pair}: {_rl_msg}")
+                                        if _rl_ok:
+                                            lock["orig_entry"] = float(lock.get("orig_entry") or l_entry)
+                                            lock["entry"] = float(_rl_chk["new_avg_entry"])
+                                            lock["qty1"] = format_order_quantity(l_pair, _open_q_rl + float(_rl_chk["add_qty"]))
+                                            lock["margin_inr"] = round(float(lock.get("margin_inr", 0.0) or 0.0) + float(_rl_chk["add_margin_inr"]), 2)
+                                            lock["stop_loss"] = float(_rl_chk["new_sl"])
+                                            lock["runner_be_price"] = float(_rl_chk["new_sl"])
+                                            lock["mtf_reloaded"] = True
+                                            l_entry = float(_rl_chk["new_avg_entry"])
+                                            l_sl = float(_rl_chk["new_sl"])
+                                            lock["mode"] = (
+                                                f"{lock.get('mode', 'MTF Trade')} "
+                                                f"[50% Reloaded @ ${_rl_chk['reload_px']:,.4f} -> Blended ${l_entry:,.4f} | 4H SL ${l_sl:,.4f}]"
+                                            )
+                                            save_autotrade_config({"active_trade_lock": lock}, sync_sheet=True)
+                                            if _sm_mtf is not None:
+                                                _sm_mtf.save_mtf_position_state(
+                                                    l_pair,
+                                                    scaled_out=True,
+                                                    runner_be_price=l_sl,
+                                                    initial_sl=_init_sl_val,
+                                                    leverage_used=_lev_used_val,
+                                                    entry_ts=_entry_ts_val,
+                                                    direction=l_dir,
+                                                    entry_price=l_entry,
+                                                    scale_out_px=float(lock.get("mtf_scale_out_px", px) or px),
+                                                )
+                                            if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                                update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=l_sl, pair=l_pair)
                             except Exception as _mtf_e:
                                 print(f"[MTF Split Exit Notice] {l_pair}: {_mtf_e}")
                             managed_locks[l_key] = lock
@@ -8905,8 +9066,47 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
                                     update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=next_runner_sl, pair=l_pair)
 
-                        # Pre-TP1 Stage: Early 80% TP1 Breakeven SL Ratchet OR 6h Stagnant Box Time-Stop
+                        # Pre-TP1 Stage: v47 Active S/R Break-or-Bail & Reversal Guard + Early 80% TP1 Breakeven SL Ratchet + Stagnant Box Time-Stop
                         elif not tp1_already_hit and l_tp1 > 0 and l_entry > 0:
+                            _cand_pre_sls = []  # list of (sl_price, tag) merged into ONE single tightest exchange update per tick
+                            try:
+                                import strategies as _strat_bx_act
+                                _act_bx = _strat_bx_act.evaluate_active_structure_and_reversal_guard(
+                                    pair=l_pair,
+                                    is_long=is_long,
+                                    entry_px=float(lock.get("orig_entry") or l_entry),
+                                    avg_entry_px=l_entry,
+                                    init_sl_px=float(lock.get("initial_sl") or l_sl),
+                                    cur_sl_px=l_sl,
+                                    opened_ts=l_ts,
+                                    near_sr_level=float(lock.get("near_sr_level", 0.0) or 0.0),
+                                    sr_checked=bool(lock.get("sr_checked", False)),
+                                    already_scaled_out=False,
+                                    strategy_id=str(lock.get("strategy_id") or "box_theory"),
+                                    single_tp_only=(str(lock.get("tp1_order_id", "")) == "BOX_SINGLE_TP_ONLY"),
+                                    live_px=px,
+                                )
+                                if _act_bx.get("sr_checked") and not lock.get("sr_checked"):
+                                    lock["sr_checked"] = True
+                                if _act_bx.get("early_exit"):
+                                    if is_live_ex:
+                                        if matched_live_pos and matched_live_pos.get("id"):
+                                            exit_coindcx_position(matched_live_pos["id"], pair=l_pair)
+                                        cancel_coindcx_open_entry_orders(l_pair, lock.get("entry2_order_id", ""))
+                                    else:
+                                        _log_paper_close(px, f"Active S/R Reversal Exit ({_act_bx.get('reason', '')})")
+                                    clear_autotrade_active_lock(l_key, sync_sheet=True)
+                                    closed_notes.append(f"{l_pair} active S/R reversal exited")
+                                    continue
+                                _new_bx_sl = float(_act_bx.get("new_sl", 0.0) or 0.0)
+                                _bx_is_be = bool(_act_bx.get("be_locked"))
+                                if _new_bx_sl > 0:
+                                    if _bx_is_be and not lock.get("be_locked") and not lock.get("tp1_80pct_be_ratcheted"):
+                                        _cand_pre_sls.append((_new_bx_sl, "be"))
+                                    elif (not _bx_is_be) and not lock.get("pre_tp1_085r_ratcheted") and not lock.get("tp1_80pct_be_ratcheted"):
+                                        _cand_pre_sls.append((_new_bx_sl, "085r"))
+                            except Exception:
+                                pass
                             dist80 = 0.80 * abs(l_tp1 - l_entry)
                             hit_80pct = (px >= (l_entry + dist80)) if is_long else (px <= (l_entry - dist80))
                             if hit_80pct and not lock.get("tp1_80pct_be_ratcheted"):
@@ -8914,12 +9114,21 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 be_valid_px = (be_sl < px * 0.999) if is_long else (be_sl > px * 1.001)
                                 be_improved = (l_sl <= 0) or ((be_sl > l_sl) if is_long else (be_sl < l_sl))
                                 if be_valid_px and be_improved and be_sl > 0:
-                                    lock["stop_loss"] = be_sl
+                                    _cand_pre_sls.append((be_sl, "be80"))
+                            if _cand_pre_sls:
+                                _best_sl, _ = max(_cand_pre_sls, key=lambda t: t[0]) if is_long else min(_cand_pre_sls, key=lambda t: t[0])
+                                _tags = {t[1] for t in _cand_pre_sls}
+                                lock["stop_loss"] = _best_sl
+                                l_sl = _best_sl
+                                lock["pre_tp1_085r_ratcheted"] = True
+                                if "be" in _tags:
+                                    lock["be_locked"] = True
                                     lock["tp1_80pct_be_ratcheted"] = True
-                                    l_sl = be_sl
-                                    save_autotrade_config({"active_trade_lock": lock}, sync_sheet=not is_live_ex)
-                                    if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
-                                        update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=be_sl, pair=l_pair)
+                                if "be80" in _tags:
+                                    lock["tp1_80pct_be_ratcheted"] = True
+                                save_autotrade_config({"active_trade_lock": lock}, sync_sheet=(not is_live_ex) or ("be" in _tags))
+                                if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
+                                    update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=_best_sl, pair=l_pair)
                             _ts_hrs_cfg = float(cfg.get("box_time_stop_hours", DEFAULT_BOX_TIME_STOP_HOURS) or 0.0)
                             if (
                                 _ts_hrs_cfg > 0.0
@@ -9999,6 +10208,21 @@ def execute_autotrade_two_entry_signal(
         elif norm_dir == "LONG" and sl_px < entry1_px * (1.0 - _max_ema_sl):
             sl_px = round_asset_price(entry1_px * (1.0 - _max_ema_sl), entry1_px)
 
+    # v47 Far-SL Tightener for MTF V1a (`mtf_max_sl_cap_pct`, default 3.5%) & Box Sweep (`box_max_sl_cap_pct`, default 3.5%)
+    if not bool(sig.get("manual_override")) and entry1_px > 0 and sl_px > 0:
+        _tun_sl_cap = _strat_mod.get_strategy_tuning()
+        _cap_sl_pct_v = (
+            float(_tun_sl_cap.get("mtf_max_sl_cap_pct", 3.5) or 0.0)
+            if _is_mtf_split_sig
+            else (float(_tun_sl_cap.get("box_max_sl_cap_pct", 3.5) or 0.0) if sig_strat_id == "box_theory" else 0.0)
+        )
+        if _cap_sl_pct_v > 0:
+            _cap_frac = _cap_sl_pct_v / 100.0
+            if norm_dir == "SHORT" and sl_px > entry1_px * (1.0 + _cap_frac):
+                sl_px = format_order_price(pair, entry1_px * (1.0 + _cap_frac))
+            elif norm_dir == "LONG" and sl_px < entry1_px * (1.0 - _cap_frac):
+                sl_px = format_order_price(pair, entry1_px * (1.0 - _cap_frac))
+
     # Post-Nudge SL Price-Drift Guard: abort if live market drifted right up against Stop Loss
     if sl_px > 0 and entry1_px > 0:
         _sl_bad_side = (entry1_px <= sl_px) if norm_dir == "LONG" else (entry1_px >= sl_px)
@@ -10032,7 +10256,9 @@ def execute_autotrade_two_entry_signal(
         _cap_note = f"{_cap_note} | {_fx_note}".strip(" |") if _cap_note else _fx_note
 
     if _is_mtf_split_sig and not bool(sig.get("manual_override")) and entry1_px > 0 and sl_px > 0:
-        _mtf_rpct = min(5.0, max(0.5, float(_strat_mod.get_strategy_tuning().get("mtf_risk_pct", 2.0) or 2.0)))
+        _mtf_tun_exec = _strat_mod.get_strategy_tuning()
+        _mtf_rpct = min(5.0, max(0.5, float(_mtf_tun_exec.get("mtf_risk_pct", 3.0) or 3.0)))
+        _mtf_slot_pct = max(0.0, float(_mtf_tun_exec.get("mtf_slot_margin_pct", 45.0) or 0.0))
         _w_ref_mtf = float(
             (_wallet_now or {}).get("total_inr")
             or (cfg.get("paper_wallet_inr") if staging_paper_only else cfg.get("wallet_balance_inr"))
@@ -10040,6 +10266,7 @@ def execute_autotrade_two_entry_signal(
             or margin_inr
             or 30000.0
         )
+        _avail_ref_mtf = float((_wallet_now or {}).get("available_inr") or _w_ref_mtf)
         _sl_dist_m = abs(entry1_px - sl_px) / max(entry1_px, 1e-12)
         _dyn_lev, _est_liq_pct = _strat_mod.mtf_dynamic_leverage(_sl_dist_m * 100.0, max_leverage=min(5, lev))
         if _dyn_lev <= 0:
@@ -10047,19 +10274,42 @@ def execute_autotrade_two_entry_signal(
                 f"MTF Liquidation Protection Guard: SL distance {_sl_dist_m * 100.0:.2f}% exceeds "
                 f"allowed cap (<=12.0% & <=50% est. liq dist {_est_liq_pct:.1f}%); skipping {pair}."
             ), {"sl_dist_pct": round(_sl_dist_m * 100.0, 2), "est_liq_dist_pct": _est_liq_pct}
-        lev = _dyn_lev
         _rt_fee_m = (0.0005 + 0.0005) * 1.18 + 0.0010
         if _sl_dist_m > 0 and _w_ref_mtf > 0:
-            _mtf_notional = (_w_ref_mtf * (_mtf_rpct / 100.0)) / (_sl_dist_m + _rt_fee_m)
-            _mtf_margin = round(min(margin_inr, _mtf_notional / max(1, lev)), 2)
-            if (_mtf_margin * lev) < 2448.0:
-                return False, (
-                    f"MTF Risk Sizing ({_mtf_rpct:.1f}% risk @ {_sl_dist_m * 100.0:.2f}% SL, {lev}x dyn lev): "
-                    f"notional ₹{_mtf_margin * lev:,.2f} < CoinDCX ₹2,448 minimum; skipping {pair}."
-                ), {"mtf_risk_pct": _mtf_rpct, "leverage_used": lev}
-            margin_inr = _mtf_margin
-            _mtf_note = f"MTF {_mtf_rpct:.1f}% risk-sized (₹{margin_inr:,.0f} @ {lev}x dyn lev)"
-            _cap_note = f"{_cap_note} | {_mtf_note}" if _cap_note else _mtf_note
+            if _mtf_slot_pct > 0:
+                _opt2_m, _opt2_notional, _opt2_lev = _strat_mod.compute_reverse_leverage_slot_sizing(
+                    wallet_inr=_w_ref_mtf,
+                    avail_inr=_avail_ref_mtf,
+                    sl_dist_frac=_sl_dist_m,
+                    rt_cost_frac=_rt_fee_m,
+                    risk_pct=_mtf_rpct,
+                    slot_margin_pct=_mtf_slot_pct,
+                    max_lev=min(4, _dyn_lev),
+                )
+                if honor_custom_margin and raw_requested_margin > 0 and _opt2_m > raw_requested_margin:
+                    _opt2_m = round(min(raw_requested_margin, _avail_ref_mtf * 0.96), 2)
+                    _opt2_notional = round(_opt2_m * _opt2_lev, 2)
+                if _opt2_notional < 2448.0:
+                    return False, (
+                        f"MTF Option-2 Sizing ({_mtf_rpct:.1f}% risk, {_mtf_slot_pct:g}% slot @ {_sl_dist_m * 100.0:.2f}% SL, {_opt2_lev}x lev): "
+                        f"notional ₹{_opt2_notional:,.2f} < CoinDCX ₹2,448 minimum; skipping {pair}."
+                    ), {"mtf_risk_pct": _mtf_rpct, "leverage_used": _opt2_lev}
+                lev = _opt2_lev
+                margin_inr = _opt2_m
+                _mtf_note = f"MTF {_mtf_rpct:.1f}% risk / {_mtf_slot_pct:g}% slot (₹{margin_inr:,.0f} @ {lev}x lev)"
+                _cap_note = _mtf_note
+            else:
+                lev = _dyn_lev
+                _mtf_notional = (_w_ref_mtf * (_mtf_rpct / 100.0)) / (_sl_dist_m + _rt_fee_m)
+                _mtf_margin = round(min(margin_inr, _mtf_notional / max(1, lev)), 2)
+                if (_mtf_margin * lev) < 2448.0:
+                    return False, (
+                        f"MTF Risk Sizing ({_mtf_rpct:.1f}% risk @ {_sl_dist_m * 100.0:.2f}% SL, {lev}x dyn lev): "
+                        f"notional ₹{_mtf_margin * lev:,.2f} < CoinDCX ₹2,448 minimum; skipping {pair}."
+                    ), {"mtf_risk_pct": _mtf_rpct, "leverage_used": lev}
+                margin_inr = _mtf_margin
+                _mtf_note = f"MTF {_mtf_rpct:.1f}% risk-sized (₹{margin_inr:,.0f} @ {lev}x dyn lev)"
+                _cap_note = f"{_cap_note} | {_mtf_note}" if _cap_note else _mtf_note
 
     # v40 Hardened Box Sweep Risk Sizing + Dynamic Leverage (5x/3x/2x): caps single-trade SL loss
     # at `box_risk_pct`% of wallet (fee+slippage inclusive) and steps down leverage on wide pre-shift SLs.
@@ -10144,6 +10394,7 @@ def execute_autotrade_two_entry_signal(
         )
     )
 
+    _sig_near_sr = float(sig.get("near_sr_level", 0.0) or 0.0)
     if staging_paper_only:
         # Staging Environment: NEVER place live CoinDCX orders; execute strictly as Live-Market Paper AutoTrade!
         lock_info = register_app_trade_lock(
@@ -10153,6 +10404,7 @@ def execute_autotrade_two_entry_signal(
             mode="Staging Paper AutoTrade (Live Market)", is_live_exchange=False,
             tp1_order_id=_default_tp1_oid,
             strategy_id=sig_strat_id,
+            near_sr_level=_sig_near_sr,
         )
         return True, (
             f"Staging Paper AutoTrade Executed: {norm_dir} {pair} ({sig_strat_id}) | "
@@ -10233,6 +10485,7 @@ def execute_autotrade_two_entry_signal(
                         entry1_pending=False,
                         initial_sl_set=False,
                         initial_tp_set=False,
+                        near_sr_level=_sig_near_sr,
                     )
                     sync_msg = f"MTF Market Order Filled -> Initial SL (${sl_px}) & TP2 (${tp2_px}) Queued for Daemon Retry"
                 return True, (
@@ -10669,6 +10922,8 @@ def _load_mtf_coin_frames(
     return {
         "pair": pair,
         "ts_1d": ts_1d,
+        "hi_1d": df1d["high"].to_numpy(float),
+        "lo_1d": df1d["low"].to_numpy(float),
         "cl_1d": cl_1d_arr,
         "e50_1d": e50_1d,
         "atr_1d": atr_1d,
@@ -10738,6 +10993,11 @@ def _simulate_mtf_sync_portfolio(
     eff_cd_days = float(
         _sim_tuning.get("mtf_sl_cooldown_days", 5.0) if sl_cooldown_days is None else sl_cooldown_days
     )
+    eff_max_sl_cap_pct = float(_sim_tuning.get("mtf_max_sl_cap_pct", 3.5) or 0.0)
+    eff_slot_margin_pct = float(_sim_tuning.get("mtf_slot_margin_pct", 45.0) or 0.0)
+    eff_sr_bail = bool(_sim_tuning.get("sr_break_or_bail_enabled", True))
+    eff_pre_rev_guard = bool(_sim_tuning.get("pre_tp1_reversal_guard_enabled", True))
+    eff_struct_reload = bool(_sim_tuning.get("mtf_structural_reload_enabled", True))
 
     cm_key = str(cost_mode or "realism").strip().lower()
     cost_map = getattr(_strategies, "MTF_COST_MODE_PARAMS", {})
@@ -10966,8 +11226,54 @@ def _simulate_mtf_sync_portfolio(
                     pos["exit_idx"] = i
                     pos["rem_frac"] = 0.0
             else:
+                cl_1h_now = float(f["cl_1h"][i])
+                # 1C-2 (v47): 45m-1h S/R Break-or-Bail Watchdog on 1st 1H bar when entered near PDH/PDL
+                if eff_sr_bail and (not pos.get("sr_checked", False)) and (ct - pos["entry_ts"]) <= 3600_000 and float(pos.get("near_sr_lvl", 0.0) or 0.0) > 0:
+                    pos["sr_checked"] = True
+                    _sr_l = float(pos["near_sr_lvl"])
+                    _broke_sr = (cl_1h_now > _sr_l * 1.0015) if side == 1 else (cl_1h_now < _sr_l * 0.9985)
+                    _rej_sr = (not _broke_sr) and (
+                        (cl_1h_now < op_px and cl_1h_now < pos["entry"] * 0.998)
+                        if side == 1
+                        else (cl_1h_now > op_px and cl_1h_now > pos["entry"] * 1.002)
+                    )
+                    if _rej_sr:
+                        leg_gross = side * (cl_1h_now - pos["entry"]) / pos["entry"]
+                        pos["gross_ret"] += rem_frac * leg_gross
+                        pos["realized_ret"] += rem_frac * (leg_gross - rt_exec_cost)
+                        pos["exit_px_w"] += rem_frac * cl_1h_now
+                        pos["rem_frac"] = 0.0
+                        pos["exit_reason"] = "45m-1h Major S/R Rejection Bail"
+                        pos["exit_ts"] = ct
+                        pos["exit_idx"] = i
+                    elif _broke_sr:
+                        _be_sr = pos["entry"] * (1.0 + side * 0.0025)
+                        if (side == 1 and _be_sr > pos["sl"] and _be_sr < cl_1h_now) or (
+                            side == -1 and _be_sr < pos["sl"] and _be_sr > cl_1h_now
+                        ):
+                            pos["sl"] = _be_sr
+                            pos["runner_be_price"] = _be_sr
+
+                # 1C-3 (v47): Pre-Scale +0.85R Risk-Cut & +1.40R Fee-Protected BE Lock
+                if pos["rem_frac"] > 1e-9 and eff_pre_rev_guard and (not pos["scaled_out"]):
+                    _r1_d = abs(pos["orig_entry"] - pos["init_sl"])
+                    _fav_h = (hi_px - pos["orig_entry"]) if side == 1 else (pos["orig_entry"] - lo_px)
+                    if _r1_d > 0 and _fav_h >= 1.40 * _r1_d:
+                        _be14 = pos["entry"] * (1.0 + side * 0.0028)
+                        if (side == 1 and _be14 > pos["sl"] and _be14 < cl_1h_now) or (
+                            side == -1 and _be14 < pos["sl"] and _be14 > cl_1h_now
+                        ):
+                            pos["sl"] = _be14
+                            pos["runner_be_price"] = _be14
+                    elif _r1_d > 0 and _fav_h >= 0.85 * _r1_d:
+                        _half_r_sl = pos["orig_entry"] - side * 0.40 * _r1_d
+                        if (side == 1 and _half_r_sl > pos["sl"] and _half_r_sl < cl_1h_now) or (
+                            side == -1 and _half_r_sl < pos["sl"] and _half_r_sl > cl_1h_now
+                        ):
+                            pos["sl"] = _half_r_sl
+
                 # 1D. Step 4A: 4H 50% Scale-Out on post-entry 4H Supertrend(10,3.0) flip OR 2x 4H close across 4H 50 EMA
-                if new_4h and (not pos["scaled_out"]) and exit_mode in ("split_4h_1d", "split_4h_1d_be", "pure_4h"):
+                if pos["rem_frac"] > 1e-9 and new_4h and (not pos["scaled_out"]) and exit_mode in ("split_4h_1d", "split_4h_1d_be", "pure_4h"):
                     if "st_dir_4h" in f and fi < len(f["st_dir_4h"]) and int(f["st_dir_4h"][fi]) == side:
                         pos["st_aligned"] = True
                     if fi >= 1 and int(f["ts_4h"][fi - 1]) >= pos["entry_ts"] - 14400_000:
@@ -11008,6 +11314,57 @@ def _simulate_mtf_sync_portfolio(
                                 ):
                                     pos["sl"] = be_sl
                                     pos["runner_be_price"] = be_sl
+
+                # 1D-2 (v47): Post-Scale-Out Structural Reload (only when natural 4H Swing SL > new blended avg entry + fees)
+                if (
+                    eff_struct_reload
+                    and pos["rem_frac"] > 1e-9
+                    and pos["scaled_out"]
+                    and (not pos.get("reloaded", False))
+                    and i >= 1
+                ):
+                    _e50_4r, _atr_4r = float(f["e50_4h"][fi]), float(f["atr_4h"][fi])
+                    _e1c_r, _e1p_r = float(f["e50_1h"][i]), float(f["e50_1h"][i - 1])
+                    _cl1_r = float(f["cl_1h"][i])
+                    _ok1_r = (
+                        ((f["cl_1h"][i - 1] <= _e1p_r or f["lo_1h"][i] <= _e1c_r) and _cl1_r > _e1c_r and _cl1_r > op_px)
+                        if side == 1
+                        else ((f["cl_1h"][i - 1] >= _e1p_r or f["hi_1h"][i] >= _e1c_r) and _cl1_r < _e1c_r and _cl1_r < op_px)
+                    )
+                    _r1_orig = abs(pos["orig_entry"] - pos["init_sl"])
+                    if (
+                        int(f["bias_1d"][di]) == side
+                        and _ok1_r
+                        and _atr_4r > 0
+                        and abs(_cl1_r - _e50_4r) <= 1.0 * _atr_4r
+                        and (side * (_cl1_r - pos["orig_entry"])) > 1.0 * _r1_orig
+                    ):
+                        _cur_open_n = pos["notional_inr"] * pos["rem_frac"]
+                        _avail_r = max(0.0, eq - sum(x["margin_inr"] * x["rem_frac"] for x in open_pos.values()))
+                        _add_n = min(_cur_open_n, _avail_r * 0.50 * pos["leverage_used"])
+                        if _add_n >= 2448.0:
+                            _q1_r = _cur_open_n / pos["entry"]
+                            _q2_r = _add_n / _cl1_r
+                            _new_avg_r = (_q1_r * pos["entry"] + _q2_r * _cl1_r) / (_q1_r + _q2_r)
+                            _sw_sr = max(0, fi - sl_sw + 1)
+                            _struct_sl_r = (
+                                (float(np.min(f["lo_4h"][_sw_sr:fi + 1])) - 0.35 * _atr_4r)
+                                if side == 1
+                                else (float(np.max(f["hi_4h"][_sw_sr:fi + 1])) + 0.35 * _atr_4r)
+                            )
+                            _safe_be_r = _new_avg_r * (1.0 + side * 0.0025)
+                            _valid_rl_sl = (
+                                (_struct_sl_r >= _safe_be_r and (_cl1_r - _struct_sl_r) / _cl1_r >= 0.008)
+                                if side == 1
+                                else (_struct_sl_r <= _safe_be_r and (_struct_sl_r - _cl1_r) / _cl1_r >= 0.008)
+                            )
+                            if _valid_rl_sl:
+                                _add_frac = _add_n / max(pos["notional_inr"], 1e-9)
+                                pos["entry"] = _new_avg_r
+                                pos["rem_frac"] += _add_frac
+                                pos["sl"] = _struct_sl_r
+                                pos["runner_be_price"] = _struct_sl_r
+                                pos["reloaded"] = True
 
                 # 1E. Step 4B: Daily Runner Exit on completed 1D close across 1D 50 EMA
                 if pos["rem_frac"] > 1e-9 and new_1d:
@@ -11100,18 +11457,24 @@ def _simulate_mtf_sync_portfolio(
             if not ok_1h:
                 continue
 
-            # Step 2B: Tight 4H Structural Swing SL + configurable 4H ATR buffer
+            # Step 2B: Tight 4H Structural Swing SL + configurable 4H ATR buffer + v47 Far-SL Tightener
             sw_s = max(0, fi - sl_sw + 1)
             if side == 1:
                 sw_4h = float(np.min(f["lo_4h"][sw_s:fi + 1]))
                 rec_1h = float(np.min(f["lo_1h"][max(0, i - 3):i + 1]))
                 init_sl = min(sw_4h, rec_1h) - eff_sl_buf * atr_4
                 sl_dist = (entry_px - init_sl) / entry_px
+                if eff_max_sl_cap_pct > 0 and sl_dist > eff_max_sl_cap_pct / 100.0:
+                    sl_dist = eff_max_sl_cap_pct / 100.0
+                    init_sl = entry_px * (1.0 - sl_dist)
             else:
                 sw_4h = float(np.max(f["hi_4h"][sw_s:fi + 1]))
                 rec_1h = float(np.max(f["hi_1h"][max(0, i - 3):i + 1]))
                 init_sl = max(sw_4h, rec_1h) + eff_sl_buf * atr_4
                 sl_dist = (init_sl - entry_px) / entry_px
+                if eff_max_sl_cap_pct > 0 and sl_dist > eff_max_sl_cap_pct / 100.0:
+                    sl_dist = eff_max_sl_cap_pct / 100.0
+                    init_sl = entry_px * (1.0 + sl_dist)
             if init_sl <= 0 or sl_dist < min_sl_frac or sl_dist > max_sl_frac:
                 blocked_liq_guard += 1
                 continue
@@ -11138,19 +11501,43 @@ def _simulate_mtf_sync_portfolio(
                     blocked_same_dir += 1
                     continue
 
-            locked_m = sum(x["margin_inr"] for x in open_pos.values())
+            locked_m = sum(x["margin_inr"] * x["rem_frac"] for x in open_pos.values())
             avail_m = max(0.0, eq - locked_m)
-            risk_amt = eq * (eff_risk_pct / 100.0)
-            notional = risk_amt / (sl_dist + rt_exec_cost)
-            margin_v = min(notional / trade_lev, avail_m * 0.98)
-            notional = margin_v * trade_lev
+            if eff_slot_margin_pct > 0 and use_dynamic_leverage:
+                margin_v, notional, trade_lev = _strategies.compute_reverse_leverage_slot_sizing(
+                    wallet_inr=eq,
+                    avail_inr=avail_m,
+                    sl_dist_frac=sl_dist,
+                    rt_cost_frac=rt_exec_cost,
+                    risk_pct=eff_risk_pct,
+                    slot_margin_pct=eff_slot_margin_pct,
+                    max_lev=min(4, trade_lev),
+                )
+                est_liq_pct = max(0.0, ((1.0 / trade_lev) - maint_buf) * 100.0)
+            else:
+                risk_amt = eq * (eff_risk_pct / 100.0)
+                notional = risk_amt / (sl_dist + rt_exec_cost)
+                margin_v = min(notional / trade_lev, avail_m * 0.98)
+                notional = margin_v * trade_lev
             if notional < 2448.0:
                 blocked_margin += 1
                 continue
 
+            _near_sr_bt = 0.0
+            if "hi_1d" in f and "lo_1d" in f and di < len(f["hi_1d"]):
+                _pdh_b, _pdl_b = float(f["hi_1d"][di]), float(f["lo_1d"][di])
+                if side == -1 and _pdl_b > 0 and -0.002 <= ((entry_px - _pdl_b) / entry_px) <= 0.008:
+                    _near_sr_bt = _pdl_b
+                elif side == 1 and _pdh_b > 0 and -0.002 <= ((_pdh_b - entry_px) / entry_px) <= 0.008:
+                    _near_sr_bt = _pdh_b
+
             open_pos[p] = {
                 "side": side,
                 "entry": entry_px,
+                "orig_entry": entry_px,
+                "near_sr_lvl": _near_sr_bt,
+                "sr_checked": False,
+                "reloaded": False,
                 "entry_ts": ct,
                 "entry_idx": i,
                 "sl": init_sl,
@@ -12681,6 +13068,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "fetch_live_funding_rate": fetch_live_funding_rate,
             "calculate_daily_box_levels": calculate_daily_box_levels,
             "migrate_v46_parity_and_upgrades_if_needed": migrate_v46_parity_and_upgrades_if_needed,
+            "migrate_v47_active_manager_and_capital_opt2_if_needed": migrate_v47_active_manager_and_capital_opt2_if_needed,
             "_load_mtf_coin_frames": _load_mtf_coin_frames,
             "_simulate_mtf_sync_portfolio": _simulate_mtf_sync_portfolio,
             "run_strategy_backtest": run_strategy_backtest,

@@ -222,7 +222,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 46
+_DAEMON_VERSION = 47
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -278,6 +278,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
                     coindcx_engine.migrate_v43_dual_autotrade_if_needed()
                     coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
+                    coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -1019,14 +1020,16 @@ if _is_staging_env:
     _stg_v42_migrated, _ = coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
     _stg_v43_migrated, _ = coindcx_engine.migrate_v43_dual_autotrade_if_needed()
     _stg_v46_migrated, _ = coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
-    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated:
+    _stg_v47_migrated, _ = coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated:
         st.session_state.pop("bt_multi_strat_mode", None)
-    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated:
+    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated:
         st.session_state.pop("sidebar_box_risk_pct", None)
         st.session_state.pop("sidebar_box_breakout_buf_pct", None)
         st.session_state.pop("sidebar_box_sweep_vol_mult", None)
         st.session_state.pop("sidebar_box_max_adx_for_fade", None)
         st.session_state.pop("sidebar_box_min_tp1_r", None)
+        st.session_state.pop("sidebar_box_max_sl_cap_pct", None)
         st.session_state.pop("sidebar_box_funding_filter", None)
         st.session_state.pop("sidebar_mtf_universe", None)
         st.session_state.pop("sidebar_max_concurrent_trades", None)
@@ -1048,16 +1051,18 @@ elif not _is_experiment_env:
     _v42_migrated, _ = coindcx_engine.migrate_v42_v1a_rule_ab_if_needed()
     _v43_migrated, _ = coindcx_engine.migrate_v43_dual_autotrade_if_needed()
     _v46_migrated, _ = coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
-    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated:
+    _v47_migrated, _ = coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
-        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated:
+        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated:
             st.session_state.pop("sidebar_box_risk_pct", None)
             st.session_state.pop("sidebar_box_breakout_buf_pct", None)
             st.session_state.pop("sidebar_box_sweep_vol_mult", None)
             st.session_state.pop("sidebar_box_max_adx_for_fade", None)
             st.session_state.pop("sidebar_box_min_tp1_r", None)
+            st.session_state.pop("sidebar_box_max_sl_cap_pct", None)
             st.session_state.pop("sidebar_box_funding_filter", None)
             st.session_state.pop("sidebar_mtf_universe", None)
             st.session_state.pop("sidebar_max_concurrent_trades", None)
@@ -1276,6 +1281,10 @@ def _render_mtf_tuning_inputs(prefix: str, base: dict) -> dict:
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=50.0, value=float(_cur), step=1.0, key=f"{prefix}_{_k}"))
         elif _k == "mtf_risk_pct":
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.5, max_value=5.0, value=min(5.0, max(0.5, float(_cur))), step=0.5, key=f"{prefix}_{_k}"))
+        elif _k == "mtf_slot_margin_pct":
+            _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=95.0, value=min(95.0, max(0.0, float(_cur))), step=5.0, key=f"{prefix}_{_k}"))
+        elif _k == "mtf_max_sl_cap_pct":
+            _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=12.0, value=min(12.0, max(0.0, float(_cur))), step=0.5, key=f"{prefix}_{_k}"))
         elif _k == "mtf_sl_atr_buf":
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=2.0, value=min(2.0, max(0.0, float(_cur))), step=0.25, key=f"{prefix}_{_k}"))
         elif _k == "mtf_ext_atr_cap":
@@ -1450,6 +1459,7 @@ _saved_box_buf_pct = float(coindcx_engine.DEFAULT_BOX_BREAKOUT_BUF_PCT if _raw_b
 _saved_box_sw_vol = float(1.35 if _auto_tuning_sb.get("box_sweep_vol_mult") is None else _auto_tuning_sb.get("box_sweep_vol_mult"))
 _saved_box_max_adx = float(22.0 if _auto_tuning_sb.get("box_max_adx_for_fade") is None else _auto_tuning_sb.get("box_max_adx_for_fade"))
 _saved_box_min_tp1_r = float(1.20 if _auto_tuning_sb.get("box_min_tp1_r") is None else _auto_tuning_sb.get("box_min_tp1_r"))
+_saved_box_max_sl_cap = float(3.5 if _auto_tuning_sb.get("box_max_sl_cap_pct") is None else _auto_tuning_sb.get("box_max_sl_cap_pct"))
 _saved_box_fund_flt = bool(True if _auto_tuning_sb.get("box_funding_filter_enabled") is None else _auto_tuning_sb.get("box_funding_filter_enabled"))
 
 
@@ -1496,6 +1506,7 @@ def _on_sidebar_box_v46_filters_change():
     _t["box_sweep_vol_mult"] = max(0.0, min(5.0, round(float(st.session_state.get("sidebar_box_sweep_vol_mult", 1.35) or 0.0), 2)))
     _t["box_max_adx_for_fade"] = max(0.0, min(60.0, round(float(st.session_state.get("sidebar_box_max_adx_for_fade", 22.0) or 0.0), 1)))
     _t["box_min_tp1_r"] = max(0.0, min(5.0, round(float(st.session_state.get("sidebar_box_min_tp1_r", 1.20) or 0.0), 2)))
+    _t["box_max_sl_cap_pct"] = max(0.0, min(12.0, round(float(st.session_state.get("sidebar_box_max_sl_cap_pct", 3.5) or 0.0), 2)))
     _t["box_funding_filter_enabled"] = bool(st.session_state.get("sidebar_box_funding_filter", True))
     coindcx_engine.save_autotrade_config({"strategy_tuning": _t}, sync_sheet=True)
     get_cached_signals_scan.clear()
@@ -1523,6 +1534,8 @@ if "sidebar_box_max_adx_for_fade" not in st.session_state:
     st.session_state["sidebar_box_max_adx_for_fade"] = _saved_box_max_adx
 if "sidebar_box_min_tp1_r" not in st.session_state:
     st.session_state["sidebar_box_min_tp1_r"] = _saved_box_min_tp1_r
+if "sidebar_box_max_sl_cap_pct" not in st.session_state:
+    st.session_state["sidebar_box_max_sl_cap_pct"] = _saved_box_max_sl_cap
 if "sidebar_box_funding_filter" not in st.session_state:
     st.session_state["sidebar_box_funding_filter"] = _saved_box_fund_flt
 
@@ -1652,7 +1665,17 @@ with _sb_strategy_slot:
             on_change=_on_sidebar_box_v46_filters_change,
             help="Promotes TP1 up to >= X * SL distance when TP2 >= X * SL; rejects cramped boxes where TP2 < X * SL (1.20 = default, 0 = off).",
         )
-        _sb_rk6.checkbox(
+        _sb_rk6.number_input(
+            "Max SL Cap %",
+            min_value=0.0,
+            max_value=12.0,
+            step=0.5,
+            format="%.1f",
+            key="sidebar_box_max_sl_cap_pct",
+            on_change=_on_sidebar_box_v46_filters_change,
+            help="Far-SL tightener: caps overly wide Box SL distance at <= X% from entry (3.5 = default, 0 = off).",
+        )
+        st.checkbox(
             "Funding Skew Filter",
             key="sidebar_box_funding_filter",
             on_change=_on_sidebar_box_v46_filters_change,
@@ -1674,16 +1697,20 @@ _live_regime_info = get_cached_market_regime()
 _active_mode_strats = [selected_autotrade_mode]
 _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
-_sb_risk_v37 = float(_sb_tuning_saved.get("mtf_risk_pct", 1.5) or 1.5)
+_sb_risk_v37 = float(_sb_tuning_saved.get("mtf_risk_pct", 3.0) or 3.0)
+_sb_slot_v47 = float(_sb_tuning_saved.get("mtf_slot_margin_pct", 45.0) if _sb_tuning_saved.get("mtf_slot_margin_pct") is not None else 45.0)
+_sb_slcap_v47 = float(_sb_tuning_saved.get("mtf_max_sl_cap_pct", 3.5) if _sb_tuning_saved.get("mtf_max_sl_cap_pct") is not None else 3.5)
 _sb_atr_v37 = float(_sb_tuning_saved.get("mtf_sl_atr_buf", 0.50) or 0.50)
 _sb_ext_v42 = float(_sb_tuning_saved.get("mtf_ext_atr_cap", 2.5) if _sb_tuning_saved.get("mtf_ext_atr_cap") is not None else 2.5)
 _sb_cd_v42 = float(_sb_tuning_saved.get("mtf_sl_cooldown_days", 5.0) if _sb_tuning_saved.get("mtf_sl_cooldown_days") is not None else 5.0)
 _sb_sc_v42 = "4H ST(10,3)" if str(_sb_tuning_saved.get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x4H EMA50"
 _sb_e200_v46 = "1D EMA50/200" if bool(_sb_tuning_saved.get("mtf_ema200_filter", True)) else "1D EMA50"
+_sb_slot_lbl = f" • <code>{_sb_slot_v47:g}% slot (2x-4x)</code>" if _sb_slot_v47 > 0 else ""
+_sb_sl_lbl = f" • <code>SL&le;{_sb_slcap_v47:g}%</code>" if _sb_slcap_v47 > 0 else ""
 _sb_strategy_slot.html(
     f'<div style="font-size:0.77rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
     f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>{strategy_registry.active_autotrade_label()}</code> ({_sb_sc_v42} + {_sb_e200_v46} • ADX&ge;{float(_sb_tuning_saved.get("mtf_adx_min", 20.0)):g} • Taker)</div>'
-    f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> <code>{_sb_risk_v37:.1f}% risk</code> • <code>Rule A &le;{_sb_ext_v42:g}x ATR</code> • <code>Rule B {_sb_cd_v42:g}d CD</code></div>'
+    f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> <code>{_sb_risk_v37:.1f}% risk</code>{_sb_slot_lbl}{_sb_sl_lbl} • <code>45m-1h S/R + Reload</code></div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">{strategy_registry.active_manual_label()}:</b> <code>{"AutoTrade ON (All-12)" if box_autotrade_on else "Manual Only"}</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>) • Shared <code>{max_trades_cfg}-Slot</code></div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
     f'(<code>14d {_live_regime_info.get("median_14d_pct", 0.0):+.1f}%</code> • <code>2d {_live_regime_info.get("median_2d_pct", 0.0):+.1f}%</code>)</div>'
@@ -6024,7 +6051,8 @@ elif active_section == "🧪 Backtest":
             _bt_bx_adx = float(_btx4.number_input("Max 1D ADX (Fade)", min_value=0.0, max_value=60.0, value=float(_live_tuning.get("box_max_adx_for_fade", 22.0)), step=1.0, format="%.1f", key="bt_box_max_adx_for_fade"))
             _btx5, _btx6 = st.columns(2)
             _bt_bx_min_r = float(_btx5.number_input("Min TP1 R Floor", min_value=0.0, max_value=5.0, value=float(_live_tuning.get("box_min_tp1_r", 1.20)), step=0.1, format="%.2f", key="bt_box_min_tp1_r"))
-            _bt_bx_fund = bool(_btx6.checkbox("Funding Skew Filter", value=bool(_live_tuning.get("box_funding_filter_enabled", True)), key="bt_box_funding_filter"))
+            _bt_bx_sl_cap = float(_btx6.number_input("Max SL Cap %", min_value=0.0, max_value=12.0, value=float(_live_tuning.get("box_max_sl_cap_pct", 3.5)), step=0.5, format="%.1f", key="bt_box_max_sl_cap_pct"))
+            _bt_bx_fund = bool(st.checkbox("Funding Skew Filter", value=bool(_live_tuning.get("box_funding_filter_enabled", True)), key="bt_box_funding_filter"))
         bt_strategy_tuning = {
             "box_v23_manual_mode": False,
             "box_disable_daily_ema50_touch": True,
@@ -6037,6 +6065,7 @@ elif active_section == "🧪 Backtest":
             "box_sweep_vol_mult": _bt_bx_sw_vol,
             "box_max_adx_for_fade": _bt_bx_adx,
             "box_min_tp1_r": _bt_bx_min_r,
+            "box_max_sl_cap_pct": _bt_bx_sl_cap,
             "box_funding_filter_enabled": _bt_bx_fund,
         }
 

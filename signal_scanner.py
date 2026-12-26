@@ -230,6 +230,7 @@ def run_one_cycle(
             eng.migrate_v42_v1a_rule_ab_if_needed()
             eng.migrate_v43_dual_autotrade_if_needed()
             eng.migrate_v46_parity_and_upgrades_if_needed()
+            eng.migrate_v47_active_manager_and_capital_opt2_if_needed()
 
         # 4. Resolve AutoTrade parameters (MTF V1a + optional Box Sweep AutoTrade)
         auto_cfg = eng.get_autotrade_config()

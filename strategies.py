@@ -250,7 +250,10 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "box_funding_filter_enabled": True,      # v46 Perpetual Funding Skew Filter: block intact-box fades into crowded > +/-0.03%/8h funding
     "box_sweep_candle_sl": False,            # True: SL just beyond the sweep candles' extreme instead of beyond SH/SL
     "box_min_tp1_r": 1.2,                    # v46 Asymmetric Payoff Floor: promote TP1 to >= 1.2R when TP2 >= 1.2R; reject if TP2 < 1.2R (0 = off)
+    "box_max_sl_cap_pct": 3.5,               # v47 Far-SL Tightener for Box Sweep: cap overly wide SL distance to <= X% from entry (0 = off)
     "box_v23_manual_mode": False,            # True: exact v23 Manual Box Sweep rules (Setup 0 + 15m wick confirm, Single-Slot)
+    "sr_break_or_bail_enabled": True,        # v47 45m-1h (3-4 x 15m) S/R Break-or-Bail Watchdog near PDH/RH/SH & PDL/RL/SL
+    "pre_tp1_reversal_guard_enabled": True,  # v47 Pre-TP1 Profit & Reversal Guard (+0.85R -> -0.40R SL + 2x15m S/R exit; +1.40R -> BE lock)
     "btc_1h_trend_gate": False,              # True: block trades against BTC 1H close/EMA50/EMA200 trend
     "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
@@ -260,7 +263,10 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "mtf_exit_mode": "split_4h_1d_be",       # MTF exit: "split_4h_1d_be" (50% 4H+BE / 50% 1D), "pure_1d", "split_4h_1d", "pure_4h"
     "mtf_scale_out_mode": "supertrend_4h",   # v42 V1a: "supertrend_4h" (4H ST(10,3.0) flip) or "ema50_4h" (2x 4H close across EMA50)
     "mtf_scale_out_profit_only": False,      # MTF v2 default: Exact Spec (Any 4H scale-out); toggle True for profit-only
-    "mtf_risk_pct": 1.5,                     # v42 V1a Top-4 approved default: 1.5% wallet risk per trade (PF 1.72, +52.7%, 22.2% DD)
+    "mtf_risk_pct": 3.0,                     # v47 Option 2 Dedicated Wallet default: 3.0% wallet risk per trade
+    "mtf_slot_margin_pct": 45.0,             # v47 Option 2 Reverse-Leverage Slot Allocation: 45% wallet margin/slot via 2x-4x leverage (0 = off)
+    "mtf_max_sl_cap_pct": 3.5,               # v47 Far-SL Tightener for MTF: cap overly wide 4H Swing SL to <= 3.5% from entry (0 = off)
+    "mtf_structural_reload_enabled": True,   # v47 Post-Scale-Out Structural Reload: reload freed 50% lot only when natural 4H Swing SL > new blended avg entry + fees
     "mtf_cost_mode": "realism",              # MTF backtest cost/funding model: "baseline", "realism", or "severe"
     "mtf_sl_atr_buf": 0.50,                  # MTF v2/v42 default: 0.50x 4H ATR14 swing SL buffer
     "mtf_ext_atr_cap": 2.5,                  # v42 Rule A: veto NEW entries when |1D Close - 1D EMA50| / 1D ATR14 > X (0 = off)
@@ -296,7 +302,17 @@ def active_autotrade_summary(tuning: dict | None = None) -> str:
     ext = float(t.get("mtf_ext_atr_cap", STRATEGY_TUNING_DEFAULTS["mtf_ext_atr_cap"]) if t.get("mtf_ext_atr_cap") is not None else 0.0)
     cd = float(t.get("mtf_sl_cooldown_days", STRATEGY_TUNING_DEFAULTS["mtf_sl_cooldown_days"]) if t.get("mtf_sl_cooldown_days") is not None else 0.0)
     bias_lbl = "1D EMA50/200" if use_e200 else "1D Bias"
+    sl_cap = float(t.get("mtf_max_sl_cap_pct", STRATEGY_TUNING_DEFAULTS["mtf_max_sl_cap_pct"]) or 0.0)
+    slot_pct = float(t.get("mtf_slot_margin_pct", STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"]) or 0.0)
     parts = [f"{bias_lbl} (ADX≥{adx:g})" if adx > 0 else bias_lbl, f"{sc} Scale-Out", "1D EMA50 Runner"]
+    if sl_cap > 0:
+        parts.append(f"SL≤{sl_cap:g}%")
+    if slot_pct > 0:
+        parts.append(f"{slot_pct:g}% Slot")
+    if bool(t.get("sr_break_or_bail_enabled", True)):
+        parts.append("45m-1h S/R Guard")
+    if bool(t.get("mtf_structural_reload_enabled", True)):
+        parts.append("Post-Scale Reload")
     if ext > 0:
         parts.append(f"Rule A ≤{ext:g}x ATR")
     if cd > 0:
@@ -332,6 +348,8 @@ UI_MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
 }
 UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_risk_pct",
+    "mtf_slot_margin_pct",
+    "mtf_max_sl_cap_pct",
     "mtf_sl_atr_buf",
     "mtf_adx_min",
     "mtf_ext_atr_cap",
@@ -340,6 +358,9 @@ UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_scale_out_mode",
     "mtf_exit_mode",
     "mtf_ema200_filter",
+    "sr_break_or_bail_enabled",
+    "pre_tp1_reversal_guard_enabled",
+    "mtf_structural_reload_enabled",
     "mtf_scale_out_profit_only",
     "mtf_cost_mode",
 )
@@ -388,6 +409,9 @@ STRATEGY_TUNING_LABELS: dict = {
     "box_funding_filter_enabled": "Box: block intact-box fades into crowded >±0.03%/8h funding",
     "box_sweep_candle_sl": "Box: SL beyond sweep candle (not SH/SL)",
     "box_min_tp1_r": "Box: min TP1 reward:risk floor (Smart TP1 Promotion, 0 = off)",
+    "box_max_sl_cap_pct": "Box: Far-SL tightener max SL distance (%, 0 = off)",
+    "sr_break_or_bail_enabled": "Active Manager: 45m-1h S/R Break-or-Bail Watchdog (PDH/PDL)",
+    "pre_tp1_reversal_guard_enabled": "Active Manager: Pre-TP1 Profit & Reversal Guard (+0.85R/+1.4R BE)",
     "btc_1h_trend_gate": "BTC 1H EMA50/200 trend gate",
     "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
     "ema9_vwap_anchor": "21 EMA + VWAP anchor",
@@ -398,6 +422,9 @@ STRATEGY_TUNING_LABELS: dict = {
     "mtf_scale_out_mode": "MTF: 4H 50% Scale-Out Trigger",
     "mtf_scale_out_profit_only": "MTF: 4H 50% scale-out in profit only",
     "mtf_risk_pct": "MTF: risk per trade (% of wallet, <=5%)",
+    "mtf_slot_margin_pct": "MTF: target wallet margin per slot (% via 2x-4x lev, 0 = off)",
+    "mtf_max_sl_cap_pct": "MTF: Far-SL tightener max SL distance (%, 0 = off)",
+    "mtf_structural_reload_enabled": "MTF: Post-Scale-Out 50% Reload (only when 4H SL > blended entry + fees)",
     "mtf_cost_mode": "MTF: Backtest Cost & Funding Model",
     "mtf_sl_atr_buf": "MTF: 4H swing SL buffer (x 4H ATR14)",
     "mtf_ext_atr_cap": "MTF: Rule A max 1D |Close-EMA50|/ATR14 (0 = off)",
@@ -433,6 +460,10 @@ def _clean_tuning(raw: dict | None) -> dict:
                     val = min(10.0, max(0.0, val))
                 elif k in ("box_broken_vol_mult", "box_sweep_vol_mult", "box_min_tp1_r"):
                     val = min(5.0, max(0.0, val))
+                elif k in ("mtf_max_sl_cap_pct", "box_max_sl_cap_pct"):
+                    val = min(12.0, max(0.0, val))
+                elif k == "mtf_slot_margin_pct":
+                    val = min(95.0, max(0.0, val))
                 elif k == "box_max_adx_for_fade":
                     val = min(60.0, max(0.0, val))
                 elif k == "mtf_sl_cooldown_days":
@@ -520,6 +551,13 @@ def _apply_box_tuning(
     if tuning.get("box_sweep_candle_sl") and sweep_extreme > 0:
         out["stop"] = min(sweep_extreme * 0.999, entry * 0.996) if is_long else max(sweep_extreme * 1.001, entry * 1.004)
         out["sweep_candle_sl"] = True
+    max_box_sl_pct = float(tuning.get("box_max_sl_cap_pct", 3.5) or 0.0)
+    if max_box_sl_pct > 0 and entry > 0:
+        cur_sl = float(out["stop"])
+        cur_sl_pct = abs(cur_sl - entry) / entry * 100.0
+        if cur_sl_pct > max_box_sl_pct:
+            out["stop"] = entry * (1.0 - max_box_sl_pct / 100.0) if is_long else entry * (1.0 + max_box_sl_pct / 100.0)
+            out["sl_tightened_cap"] = True
     min_r = float(tuning.get("box_min_tp1_r") or 0.0)
     if min_r > 0:
         sl_d = abs(float(out["stop"]) - entry)
@@ -1488,7 +1526,11 @@ class BoxTheorySweep(Strategy):
             )
             if retested_new_buy and has_bull_confirm_15m:
                 entry = eng.round_asset_price(c15_close, rh)
-                stop = eng.round_asset_price(rh * 0.995, rh)
+                raw_stop_b = rh * 0.995
+                _bx_sl_cap = float(tuning.get("box_max_sl_cap_pct", 3.5) or 0.0)
+                if _bx_sl_cap > 0 and entry > 0 and ((entry - raw_stop_b) / entry * 100.0) > _bx_sl_cap:
+                    raw_stop_b = entry * (1.0 - _bx_sl_cap / 100.0)
+                stop = eng.round_asset_price(raw_stop_b, rh)
                 raw_next_tp = float(levels.get("NEXT_SH_30D", 0.0) or 0.0)
                 if raw_next_tp <= entry * 1.006:
                     raw_next_tp = max(sh + box_h_brk, entry * 1.012)
@@ -1501,6 +1543,7 @@ class BoxTheorySweep(Strategy):
                     out.update({
                         "signal": "LONG", "signal_kind": "BROKEN_BOX_RETEST",
                         "single_tp_only": True, "is_box_flip": False, "manual_only": False,
+                        "near_sr_level": new_rl,
                         "trigger_zone": f"Shifted Buy Zone (New RL ${new_rl:,.4f} / Pre-Shift RH ${new_sl:,.4f})",
                         "trigger_reason": reason,
                         "setup": f"BUY (Broken Box Long): New Buy Zone Confirmation -> Single 30d TP ({session['name']})",
@@ -1520,7 +1563,11 @@ class BoxTheorySweep(Strategy):
             )
             if retested_new_sell and has_bear_confirm_15m:
                 entry = eng.round_asset_price(c15_close, rl)
-                stop = eng.round_asset_price(rl * 1.005, rl)
+                raw_stop_b = rl * 1.005
+                _bx_sl_cap = float(tuning.get("box_max_sl_cap_pct", 3.5) or 0.0)
+                if _bx_sl_cap > 0 and entry > 0 and ((raw_stop_b - entry) / entry * 100.0) > _bx_sl_cap:
+                    raw_stop_b = entry * (1.0 + _bx_sl_cap / 100.0)
+                stop = eng.round_asset_price(raw_stop_b, rl)
                 raw_next_tp = float(levels.get("NEXT_SL_30D", 0.0) or 0.0)
                 if raw_next_tp <= 0 or raw_next_tp >= entry * 0.994:
                     raw_next_tp = max(sl * 0.50, min(sl - box_h_brk, entry * 0.988))
@@ -1976,7 +2023,11 @@ class BoxTheorySweep(Strategy):
                 )
                 if retested_up and has_bull_brk:
                     entry_b = eng.round_asset_price(c_close, rh)
-                    stop_b = eng.round_asset_price(rh * 0.995, rh)
+                    raw_stop_b = rh * 0.995
+                    _bx_sl_cap = float(tuning.get("box_max_sl_cap_pct", 3.5) or 0.0)
+                    if _bx_sl_cap > 0 and entry_b > 0 and ((entry_b - raw_stop_b) / entry_b * 100.0) > _bx_sl_cap:
+                        raw_stop_b = entry_b * (1.0 - _bx_sl_cap / 100.0)
+                    stop_b = eng.round_asset_price(raw_stop_b, rh)
                     raw_next_tp = float(box.get("NEXT_SH_30D", 0.0) or 0.0)
                     if raw_next_tp <= entry_b * 1.006:
                         raw_next_tp = max(sh + box_h_brk, entry_b * 1.012)
@@ -1999,7 +2050,11 @@ class BoxTheorySweep(Strategy):
                 )
                 if retested_dn and has_bear_brk:
                     entry_b = eng.round_asset_price(c_close, rl)
-                    stop_b = eng.round_asset_price(rl * 1.005, rl)
+                    raw_stop_b = rl * 1.005
+                    _bx_sl_cap = float(tuning.get("box_max_sl_cap_pct", 3.5) or 0.0)
+                    if _bx_sl_cap > 0 and entry_b > 0 and ((raw_stop_b - entry_b) / entry_b * 100.0) > _bx_sl_cap:
+                        raw_stop_b = entry_b * (1.0 + _bx_sl_cap / 100.0)
+                    stop_b = eng.round_asset_price(raw_stop_b, rl)
                     raw_next_tp = float(box.get("NEXT_SL_30D", 0.0) or 0.0)
                     if raw_next_tp <= 0 or raw_next_tp >= entry_b * 0.994:
                         raw_next_tp = max(sl * 0.50, min(sl - box_h_brk, entry_b * 0.988))
@@ -5277,6 +5332,323 @@ def _closed_tf_candles(pair: str, interval: str, limit: int) -> pd.DataFrame:
     return d
 
 
+def compute_reverse_leverage_slot_sizing(
+    wallet_inr: float,
+    avail_inr: float,
+    sl_dist_frac: float,
+    rt_cost_frac: float,
+    risk_pct: float = 3.0,
+    slot_margin_pct: float = 45.0,
+    max_lev: int = 4,
+) -> tuple[float, float, int]:
+    """
+    v47 Option 2 Dedicated-Wallet Capital Utilization ('Reverse-Leverage Slot Sizing'):
+      1. Sizes total position notional strictly from `risk_pct`% of wallet divided by `(sl_dist_frac + rt_cost_frac)`.
+      2. Steps leverage DOWN (`2x..max_lev`, capped at `4x`) so the position deploys `slot_margin_pct`% of wallet
+         (`45%` default -> ~60%-92% wallet utilization across 1-2 trades) instead of locking tiny 6% crumbs at 5x,
+         while doubling distance from liquidation (`25%-50%`) and lifting 50% scale-outs well above Rs.2,448.
+      Returns `(margin_inr, notional_inr, eff_leverage)`.
+    """
+    w = max(0.0, float(wallet_inr or 0.0))
+    av = max(0.0, float(avail_inr or 0.0))
+    sld = max(0.001, float(sl_dist_frac or 0.001))
+    rtc = max(0.0, float(rt_cost_frac or 0.0))
+    rp = min(5.0, max(0.5, float(risk_pct or 3.0)))
+    cap_lev = min(4, max(2, int(max_lev or 4)))
+    if w <= 0 or av <= 0:
+        return 0.0, 0.0, cap_lev
+    raw_notional = (w * (rp / 100.0)) / (sld + rtc)
+    max_notional_avail = av * 0.96 * cap_lev
+    notional = min(raw_notional, max_notional_avail)
+    sm_pct = max(0.0, float(slot_margin_pct or 0.0))
+    if sm_pct <= 0:
+        eff_lev = cap_lev
+    else:
+        desired_m = min(av * 0.96, w * (sm_pct / 100.0))
+        eff_lev = max(2, min(cap_lev, int(np.ceil(notional / max(desired_m, 1.0)))))
+    margin_v = min(av * 0.96, notional / max(1, eff_lev))
+    notional = margin_v * eff_lev
+    return round(margin_v, 2), round(notional, 2), int(eff_lev)
+
+
+def evaluate_active_structure_and_reversal_guard(
+    pair: str,
+    is_long: bool,
+    entry_px: float,
+    avg_entry_px: float,
+    init_sl_px: float,
+    cur_sl_px: float,
+    opened_ts: float,
+    near_sr_level: float = 0.0,
+    sr_checked: bool = False,
+    already_scaled_out: bool = False,
+    strategy_id: str = "mtf_ema50_1d_4h_1h",
+    single_tp_only: bool = False,
+    live_px: float = 0.0,
+    df_15m_override: pd.DataFrame | None = None,
+    box_levels_override: dict | None = None,
+) -> dict:
+    """
+    v47 Active Structure & Reversal Manager (shared by MTF V1a & Box Sweep, Live/Paper):
+      1. 45m-1h (`3-4 x 15m` closed bars) S/R Break-or-Bail Watchdog near `PDH/RH/SH` or `PDL/RL/SL`:
+           - Confirmed breakout beyond S/R -> locks Fee-Protected Breakeven SL (`avg_entry * (1 +/- 0.25%)`).
+           - Rejection off S/R against trade -> exits early at market near scratch (`early_exit=True`).
+      2. Pre-TP1 Profit & Reversal Guard:
+           - `>= +1.40R` favorable excursion -> locks Fee-Protected Breakeven SL (`avg_entry * (1 +/- 0.28%)`).
+           - `>= +0.85R` favorable excursion -> cuts SL risk by 60% (`-1.0R -> -0.40R`), AND if price touched
+             an opposing S/R wall (`PDH/RH`, `PDL/RL`, `1D EMA50/200`) and printed `2` consecutive 15m reversal
+             closes while still in net profit (`> +0.30%`), triggers early profit-protect exit (`early_exit=True`).
+    """
+    res = {
+        "early_exit": False,
+        "new_sl": 0.0,
+        "be_locked": False,
+        "sr_checked": bool(sr_checked),
+        "near_sr_level": float(near_sr_level or 0.0),
+        "reason": "",
+    }
+    if already_scaled_out or entry_px <= 0:
+        return res
+    try:
+        tuning = get_strategy_tuning()
+        sr_on = bool(tuning.get("sr_break_or_bail_enabled", True))
+        rev_on = bool(tuning.get("pre_tp1_reversal_guard_enabled", True))
+        if not sr_on and not rev_on:
+            return res
+
+        side = 1 if is_long else -1
+        avg_e = float(avg_entry_px or entry_px)
+        init_sl = float(init_sl_px or cur_sl_px or 0.0)
+        cur_sl = float(cur_sl_px or init_sl)
+        r_dist = abs(entry_px - init_sl) if init_sl > 0 else 0.0
+        opened_ms = int(float(opened_ts or 0.0) * 1000)
+
+        df15 = df_15m_override if df_15m_override is not None else _closed_15m(pair, 24)
+        post_15 = pd.DataFrame()
+        if df15 is not None and not df15.empty and "timestamp" in df15.columns:
+            post_15 = df15[(df15["timestamp"].astype("int64") + 900_000) > opened_ms].reset_index(drop=True)
+
+        box_lv = box_levels_override
+        if box_lv is None and (sr_on or rev_on):
+            try:
+                box_lv = eng.calculate_daily_box_levels(pair)
+            except Exception:
+                box_lv = None
+
+        sr_lvl = float(near_sr_level or 0.0)
+        if sr_lvl <= 0 and isinstance(box_lv, dict):
+            rh_b, rl_b = float(box_lv.get("RH", 0.0) or 0.0), float(box_lv.get("RL", 0.0) or 0.0)
+            sh_b, sl_b = float(box_lv.get("SH", 0.0) or 0.0), float(box_lv.get("SL", 0.0) or 0.0)
+            if not is_long:
+                for cand_sr in (rl_b, sl_b):
+                    if cand_sr > 0 and -0.002 <= ((entry_px - cand_sr) / entry_px) <= 0.008:
+                        sr_lvl = cand_sr
+                        break
+            else:
+                for cand_sr in (rh_b, sh_b):
+                    if cand_sr > 0 and -0.002 <= ((cand_sr - entry_px) / entry_px) <= 0.008:
+                        sr_lvl = cand_sr
+                        break
+            res["near_sr_level"] = sr_lvl
+
+        px_now = float(live_px or (float(post_15["close"].iloc[-1]) if not post_15.empty else entry_px))
+
+        # 1. 45m-1h (3-4 closed 15m bars) S/R Break-or-Bail Watchdog
+        if sr_on and (not sr_checked) and len(post_15) >= 3:
+            res["sr_checked"] = True
+            c_sub = post_15["close"].astype(float).to_numpy()
+            o_sub = post_15["open"].astype(float).to_numpy()
+            last_c15, last_o15 = float(c_sub[-1]), float(o_sub[-1])
+            if strategy_id == "box_theory" and (not single_tp_only) and isinstance(box_lv, dict):
+                # Intact-Box Fade Watchdog: after 45m-1h, if price failed to reject away from swept edge & accepted past RH/RL -> bail!
+                edge_lvl = float(box_lv.get("RL" if is_long else "RH", 0.0) or 0.0)
+                if edge_lvl > 0:
+                    stalled_outside = (last_c15 < edge_lvl * 0.999 and last_c15 < last_o15) if is_long else (last_c15 > edge_lvl * 1.001 and last_c15 > last_o15)
+                    if stalled_outside:
+                        res["early_exit"] = True
+                        res["reason"] = f"45m-1h Box Edge Stall/Acceptance Bail @ ${last_c15:,.4f} (edge ${edge_lvl:,.4f})"
+                        return res
+            elif sr_lvl > 0:
+                broke = (last_c15 > sr_lvl * 1.0015) if is_long else (last_c15 < sr_lvl * 0.9985)
+                rejected = (not broke) and (
+                    (last_c15 < last_o15 and last_c15 < avg_e * 0.998)
+                    if is_long
+                    else (last_c15 > last_o15 and last_c15 > avg_e * 1.002)
+                )
+                if rejected:
+                    res["early_exit"] = True
+                    res["reason"] = f"45m-1h Major S/R Rejection Bail @ ${last_c15:,.4f} (S/R ${sr_lvl:,.4f} held)"
+                    return res
+                if broke:
+                    be_cand = eng.round_asset_price(avg_e * (1.0 + side * 0.0025), avg_e)
+                    if (is_long and be_cand > cur_sl and be_cand < px_now * 0.999) or (
+                        (not is_long) and (cur_sl <= 0 or be_cand < cur_sl) and be_cand > px_now * 1.001
+                    ):
+                        res["new_sl"] = be_cand
+                        res["be_locked"] = True
+                        res["reason"] = f"45m-1h S/R Breakout Confirmed (${sr_lvl:,.4f}) -> BE SL ${be_cand:,.4f}"
+                        cur_sl = be_cand
+
+        # 2. Pre-TP1 Profit & Reversal Guard (+0.85R half-risk + S/R wall 2x15m reversal exit; +1.40R BE lock)
+        if rev_on and r_dist > 0:
+            max_hi = max(px_now, float(post_15["high"].max()) if not post_15.empty else px_now)
+            min_lo = min(px_now, float(post_15["low"].min()) if not post_15.empty else px_now)
+            fav_move = (max_hi - entry_px) if is_long else (entry_px - min_lo)
+
+            if fav_move >= 1.40 * r_dist:
+                be_14 = eng.round_asset_price(avg_e * (1.0 + side * 0.0028), avg_e)
+                if (is_long and be_14 > cur_sl and be_14 < px_now * 0.999) or (
+                    (not is_long) and (cur_sl <= 0 or be_14 < cur_sl) and be_14 > px_now * 1.001
+                ):
+                    res["new_sl"] = be_14
+                    res["be_locked"] = True
+                    res["reason"] = f"Pre-TP1 +1.4R Profit Guard -> BE SL ${be_14:,.4f}"
+                    cur_sl = be_14
+            elif fav_move >= 0.85 * r_dist:
+                half_sl = eng.round_asset_price(entry_px - side * 0.40 * r_dist, entry_px)
+                if (is_long and half_sl > cur_sl and half_sl < px_now * 0.999) or (
+                    (not is_long) and (cur_sl <= 0 or half_sl < cur_sl) and half_sl > px_now * 1.001
+                ):
+                    res["new_sl"] = half_sl
+                    res["reason"] = f"Pre-TP1 +0.85R Risk-Cut -> SL tightened to -0.40R (${half_sl:,.4f})"
+                    cur_sl = half_sl
+
+                # Check if peak hit an opposing S/R wall and printed 2 consecutive 15m reversal candles while still in profit
+                if len(post_15) >= 2 and isinstance(box_lv, dict):
+                    c1, c2 = post_15.iloc[-2], post_15.iloc[-1]
+                    two_rev = (
+                        (float(c1["close"]) < float(c1["open"]) and float(c2["close"]) < float(c2["open"]) and float(c2["close"]) < float(c1["close"]))
+                        if is_long
+                        else (float(c1["close"]) > float(c1["open"]) and float(c2["close"]) > float(c2["open"]) and float(c2["close"]) > float(c1["close"]))
+                    )
+                    still_net_green = (side * (float(c2["close"]) - avg_e) / max(avg_e, 1e-12)) >= 0.0030
+                    if two_rev and still_net_green:
+                        walls = [
+                            float(box_lv.get(k, 0.0) or 0.0)
+                            for k in (("RH", "SH", "EMA50", "EMA200") if is_long else ("RL", "SL", "EMA50", "EMA200"))
+                        ]
+                        hit_wall = any(
+                            w > 0 and (
+                                (w > entry_px * 1.004 and max_hi >= w * 0.9975) if is_long
+                                else (w < entry_px * 0.996 and min_lo <= w * 1.0025)
+                            )
+                            for w in walls
+                        )
+                        if hit_wall:
+                            res["early_exit"] = True
+                            res["reason"] = f"Pre-TP1 S/R Wall 2x15m Reversal Profit-Protect @ ${float(c2['close']):,.4f}"
+                            return res
+    except Exception:
+        pass
+    return res
+
+
+def evaluate_mtf_structural_reload(
+    pair: str,
+    is_long: bool,
+    orig_entry_px: float,
+    cur_avg_entry_px: float,
+    init_sl_px: float,
+    open_qty: float,
+    leverage_used: int,
+    already_scaled_out: bool,
+    already_reloaded: bool,
+    avail_inr: float,
+    usd_inr: float,
+    df1d_override: pd.DataFrame | None = None,
+    df4h_override: pd.DataFrame | None = None,
+    df1h_override: pd.DataFrame | None = None,
+) -> dict:
+    """
+    v47 Post-Scale-Out Structural Reload ('Zero-Giveback Pyramid'):
+      Only fires AFTER 4H Supertrend(10,3) already banked 50% realized cash profit (`already_scaled_out=True`),
+      at most once per trade (`already_reloaded=False`), when:
+        1. 1D macro trend (including 1D EMA50 vs EMA200) is STILL active in trade direction.
+        2. Price is > +1.0R beyond `orig_entry_px`, pulled back within 1.0x 4H ATR14 of 4H 50 EMA,
+           and closed a fresh 1H Sniper candle across 1H 50 EMA in trend direction.
+        3. Natural 4-bar 4H Swing SL (`min/max -/+ 0.35x 4H ATR`) is ALREADY strictly in profit beyond
+           the NEW blended average entry (`struct_sl >= new_avg_entry * 1.0025` for LONG / `<= 0.9975` for SHORT)
+           AND has >= 0.80% natural breathing room from reload price (`cl_1h`).
+      Guarantees a reload NEVER turns locked profit into a loss and NEVER chokes normal 4H pullbacks!
+    """
+    out = {"reload": False, "add_qty": 0.0, "reload_px": 0.0, "new_avg_entry": 0.0, "new_sl": 0.0, "add_margin_inr": 0.0, "reason": ""}
+    if (not already_scaled_out) or already_reloaded or open_qty <= 0 or orig_entry_px <= 0:
+        return out
+    try:
+        tuning = get_strategy_tuning()
+        if not bool(tuning.get("mtf_structural_reload_enabled", True)):
+            return out
+        side = 1 if is_long else -1
+        lev = max(1, int(leverage_used or 3))
+        u_inr = max(1.0, float(usd_inr or 85.0))
+        df1d = df1d_override if df1d_override is not None else _closed_tf_candles(pair, "1d", 220)
+        df4h = df4h_override if df4h_override is not None else _closed_tf_candles(pair, "4h", 120)
+        df1h = df1h_override if df1h_override is not None else _closed_tf_candles(pair, "1h", 120)
+        if df1d is None or len(df1d) < 60 or df4h is None or len(df4h) < 55 or df1h is None or len(df1h) < 55:
+            return out
+
+        adx_min = float(tuning.get("mtf_adx_min", 20.0))
+        bias_arr, _, _, _ = mtf_daily_bias_series(df1d, adx_min=adx_min)
+        if int(bias_arr[-1]) != side:
+            return out
+
+        e50_4h = float(df4h["EMA50"].iloc[-1])
+        atr_4h = float(df4h["ATR14"].iloc[-1])
+        cur_1h, prev_1h = df1h.iloc[-1], df1h.iloc[-2]
+        cl_1h, op_1h = float(cur_1h["close"]), float(cur_1h["open"])
+        e1c, e1p = float(cur_1h["EMA50"]), float(prev_1h["EMA50"])
+        r1_dist = abs(orig_entry_px - float(init_sl_px or orig_entry_px * (1.0 - side * 0.03)))
+        if atr_4h <= 0 or abs(cl_1h - e50_4h) > 1.0 * atr_4h or (side * (cl_1h - orig_entry_px)) <= 1.0 * r1_dist:
+            return out
+
+        ok_1h = (
+            ((float(prev_1h["close"]) <= e1p or float(cur_1h["low"]) <= e1c) and cl_1h > e1c and cl_1h > op_1h)
+            if is_long
+            else ((float(prev_1h["close"]) >= e1p or float(cur_1h["high"]) >= e1c) and cl_1h < e1c and cl_1h < op_1h)
+        )
+        if not ok_1h:
+            return out
+
+        max_add_notional_inr = max(0.0, float(avail_inr or 0.0)) * 0.50 * lev
+        max_add_qty_by_avail = (max_add_notional_inr / u_inr) / cl_1h if cl_1h > 0 else 0.0
+        add_qty = eng.format_order_quantity(pair, min(float(open_qty), max_add_qty_by_avail))
+        add_notional_inr = add_qty * cl_1h * u_inr
+        if add_qty <= 0 or add_notional_inr < 2448.0:
+            return out
+
+        avg_cur = float(cur_avg_entry_px or orig_entry_px)
+        new_avg = (open_qty * avg_cur + add_qty * cl_1h) / (open_qty + add_qty)
+        if is_long:
+            struct_sl = float(df4h["low"].iloc[-4:].min()) - 0.35 * atr_4h
+            safe_be = new_avg * 1.0025
+            valid_sl = (struct_sl >= safe_be) and ((cl_1h - struct_sl) / cl_1h >= 0.008)
+        else:
+            struct_sl = float(df4h["high"].iloc[-4:].max()) + 0.35 * atr_4h
+            safe_be = new_avg * 0.9975
+            valid_sl = (struct_sl <= safe_be) and ((struct_sl - cl_1h) / cl_1h >= 0.008)
+        if not valid_sl:
+            return out
+
+        new_avg_r = eng.round_asset_price(new_avg, cl_1h)
+        new_sl_r = eng.round_asset_price(struct_sl, cl_1h)
+        add_margin_inr = round(add_notional_inr / lev, 2)
+        out.update({
+            "reload": True,
+            "add_qty": add_qty,
+            "reload_px": eng.round_asset_price(cl_1h, cl_1h),
+            "new_avg_entry": new_avg_r,
+            "new_sl": new_sl_r,
+            "add_margin_inr": add_margin_inr,
+            "reason": (
+                f"Post-Scale-Out 50% Reload ({add_qty} @ ${cl_1h:,.4f}) | "
+                f"Blended Entry ${new_avg_r:,.4f} Protected by 4H Swing SL ${new_sl_r:,.4f}"
+            ),
+        })
+    except Exception:
+        pass
+    return out
+
+
 def live_mtf_ema50_exit_check(
     pair: str,
     is_long: bool,
@@ -5416,9 +5788,13 @@ class MtfEma50TrendStrategy(Strategy):
         whipsaws = int(np.sum(w_slice[1:] != w_slice[:-1]))
 
         ref = last_1h_c or ema50_1d_v
+        pdh_1d_v = float(df1d["high"].iloc[-1])
+        pdl_1d_v = float(df1d["low"].iloc[-1])
         return {
             "EMA50_1D": eng.round_asset_price(ema50_1d_v, ref),
             "EMA200_1D": eng.round_asset_price(ema200_1d_v, ref),
+            "PDH_1D": eng.round_asset_price(pdh_1d_v, ref),
+            "PDL_1D": eng.round_asset_price(pdl_1d_v, ref),
             "ATR14_1D": eng.round_asset_price(atr_1d_v, ref),
             "EXT_1D_ATR": round(ext_1d_atr_v, 2),
             "ST4H_DIR": st4_dir_v,
@@ -5549,13 +5925,22 @@ class MtfEma50TrendStrategy(Strategy):
             return self._stamp(out)
 
         # Step 2B: Tight Structural SL behind nearest 4H swing high/low + configurable 4H ATR14 buffer
-        sl_atr_buf = float(get_strategy_tuning().get("mtf_sl_atr_buf", MTF_SL_ATR_BUF))
+        #          with v47 Far-SL Tightener (`mtf_max_sl_cap_pct`, default 3.5%)
+        _tun_now = get_strategy_tuning()
+        sl_atr_buf = float(_tun_now.get("mtf_sl_atr_buf", MTF_SL_ATR_BUF))
+        max_sl_cap_pct = float(_tun_now.get("mtf_max_sl_cap_pct", 3.5) or 0.0)
         if b_side == 1:
             raw_sl = min(float(lv["SWING_4H_LOW"]), float(df1h["low"].iloc[-4:].min())) - sl_atr_buf * atr_4h
             sl_dist_pct = (entry_raw - raw_sl) / entry_raw * 100.0
+            if max_sl_cap_pct > 0 and sl_dist_pct > max_sl_cap_pct:
+                sl_dist_pct = max_sl_cap_pct
+                raw_sl = entry_raw * (1.0 - max_sl_cap_pct / 100.0)
         else:
             raw_sl = max(float(lv["SWING_4H_HIGH"]), float(df1h["high"].iloc[-4:].max())) + sl_atr_buf * atr_4h
             sl_dist_pct = (raw_sl - entry_raw) / entry_raw * 100.0
+            if max_sl_cap_pct > 0 and sl_dist_pct > max_sl_cap_pct:
+                sl_dist_pct = max_sl_cap_pct
+                raw_sl = entry_raw * (1.0 + max_sl_cap_pct / 100.0)
 
         dyn_lev, est_liq_dist_pct = mtf_dynamic_leverage(sl_dist_pct, max_leverage=min(5, int(leverage or 5)))
         if raw_sl <= 0 or dyn_lev <= 0:
@@ -5568,6 +5953,13 @@ class MtfEma50TrendStrategy(Strategy):
 
         entry = eng.round_asset_price(entry_raw, entry_raw)
         stop = eng.round_asset_price(raw_sl, entry)
+        _pdh_1d = float(lv.get("PDH_1D", 0.0) or 0.0)
+        _pdl_1d = float(lv.get("PDL_1D", 0.0) or 0.0)
+        _near_sr = 0.0
+        if b_side == -1 and _pdl_1d > 0 and -0.002 <= ((entry - _pdl_1d) / entry) <= 0.008:
+            _near_sr = _pdl_1d
+        elif b_side == 1 and _pdh_1d > 0 and -0.002 <= ((_pdh_1d - entry) / entry) <= 0.008:
+            _near_sr = _pdh_1d
         # Reference visual targets: TP1 @ 2R (indicative scale-out ref), TP2 @ far 35% placeholder (trailed by 1D 50 EMA)
         tp1_ref = eng.round_asset_price(entry + b_side * 2.0 * abs(entry - stop), entry)
         tp2_far = eng.round_asset_price(max(1e-8, entry * (1.0 + b_side * MTF_FAR_TP_PCT / 100.0)), entry)
@@ -5599,6 +5991,7 @@ class MtfEma50TrendStrategy(Strategy):
             "setup": f"{'BUY (Long)' if d == 'LONG' else 'SELL (Short)'}: MTF 1D/4H/1H 50 EMA Sniper ({session['name']})",
             "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1_ref, "tp2": tp2_far,
             "mtf_split_exit": True,
+            "near_sr_level": _near_sr,
             "leverage_used": dyn_lev,
             "est_liq_dist_pct": est_liq_dist_pct,
         })
