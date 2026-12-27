@@ -6517,6 +6517,18 @@ def test_45_v48_coindcx_leverage_sync_order_fallback_and_live_canary():
             hb = eng.build_external_daemon_heartbeat(autotrade_enabled=True, watch_pairs=eng.MTF_TOP4_HIGHBETA, last_autotrade_error="")
             assert hb.get("last_canary", {}).get("ok") is True, hb
 
+            # 4b. fetch_coindcx_open_orders HTTP 422 schema fallback (when CoinDCX rejects `untriggered`/`side` array)
+            oo_fb_calls = []
+            def _fake_oo_422_then_ok(method, url, payload=None, timeout=3.5):
+                oo_fb_calls.append(dict(payload or {}))
+                if "side" in (payload or {}):
+                    return _FakeResp(422, {"message": "Invalid status untriggered"}), None
+                return _FakeResp(200, [{"id": "oo_inr_1", "pair": "B-XRP_USDT", "side": "buy", "status": "open", "order_type": "limit_order", "total_quantity": 50.0, "remaining_quantity": 50.0, "price": 0.52}]), None
+
+            with patch.object(eng, "_send_coindcx_signed_request", side_effect=_fake_oo_422_then_ok):
+                oo_res = eng.fetch_coindcx_open_orders(return_none_on_error=True)
+            assert isinstance(oo_res, list) and len(oo_res) == 1 and oo_res[0]["id"] == "oo_inr_1", (oo_res, oo_fb_calls)
+
             # 5. v48 Migration restores drifted Staging `eth_solo` / `5.0%` back to `top4_highbeta` / `2.0%` & app.py fallback check
             eng.save_autotrade_config({
                 "v48_leverage_sync_and_canary_migrated": False,

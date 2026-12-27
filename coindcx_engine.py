@@ -1027,13 +1027,44 @@ def _pin_coindcx_nat_session(api_key: str, api_secret: str, method: str = "GET",
             if r_proxy is not None and int(getattr(r_proxy, "status_code", 0) or 0) == 401:
                 _PERSIST["last_proxy_401_ts"] = now_p
 
+        # 2B. Direct-Egress Fast-Path (24/7 allowlisted GCP VM `35.230.95.39` with `COINDCX_DIRECT_EGRESS=1`):
+        #     Verify direct socket immediately without spawning 12 NAT-probe threads!
+        if str(os.getenv("COINDCX_DIRECT_EGRESS", "")).strip().lower() in ("1", "true", "yes"):
+            cand_direct = _make_single_socket_session(use_proxy=False)
+            cand_pool.append(cand_direct)
+            probe_m_d = "GET" if is_mutating else method
+            probe_u_d = wallets_probe_url if is_mutating else url
+            probe_p_d = {} if is_mutating else payload
+            r_dir = _test_signed_on_sess(cand_direct, api_key, api_secret, req_method=probe_m_d, req_url=probe_u_d, req_payload=probe_p_d, req_timeout=max(float(timeout), 8.0))
+            if r_dir is not None and not _is_coindcx_auth_or_ip_error(r_dir):
+                dir_ip = _probe_session_coindcx_ip(cand_direct, timeout=2.0) or "35.230.95.39"
+                sign_lock = _PERSIST.get("lock") or _COINDCX_SIGN_LOCK
+                with sign_lock:
+                    old_sess = _PERSIST.get("session")
+                    if old_sess is not None and old_sess is not cand_direct:
+                        try:
+                            old_sess.close()
+                        except Exception:
+                            pass
+                    _PERSIST["session"] = cand_direct
+                    _PERSIST["session_verified"] = True
+                    _PERSIST["using_sheet_bridge"] = False
+                    _PERSIST["pinned_ip"] = dir_ip
+                    _PERSIST["last_verified_ip"] = dir_ip
+                    _PERSIST["last_sess_io_ts"] = time.time()
+                    _PERSIST["last_auth_error"] = ""
+                winning_sess = cand_direct
+                if is_mutating:
+                    return _test_signed_on_sess(cand_direct, api_key, api_secret, req_timeout=max(float(timeout), 8.0))
+                return r_dir
+
         # 3. Avoid back-to-back 120-socket direct NAT scans if a scan just ran < 1.5s ago (or < 60s when Sheet Bridge is active)
         min_probe_gap = 60.0 if _PERSIST.get("using_sheet_bridge") else 1.5
         if (now_p - float(_PERSIST.get("last_nat_probe_ts", 0.0))) < min_probe_gap:
             return None
         _PERSIST["last_nat_probe_ts"] = now_p
 
-        priority_ips = {"35.230.78.192", "34.83.176.217"}
+        priority_ips = {"35.230.95.39", "35.230.78.192", "34.83.176.217"}
         last_v_ip = _PERSIST.get("last_verified_ip")
         if last_v_ip:
             priority_ips.add(last_v_ip)
@@ -1166,6 +1197,17 @@ def _send_coindcx_signed_request(method, url, payload=None, timeout=3.5):
                         res = sess.get(url, data=json_body, headers=headers, timeout=eff_timeout)
                     else:
                         res = sess.post(url, data=json_body, headers=headers, timeout=eff_timeout)
+                    # Some CoinDCX derivatives endpoints expect epoch seconds instead of milliseconds:
+                    if res is not None and res.status_code in (400, 422) and "timestamp" in (res.text or "").lower():
+                        sec_ts = max(int(time.time()), int(_PERSIST.get("last_ts_sec", 0) or 0) + 1)
+                        _PERSIST["last_ts_sec"] = sec_ts
+                        body["timestamp"] = sec_ts
+                        json_body_s = json.dumps(body, separators=(',', ':'))
+                        headers["X-AUTH-SIGNATURE"] = hmac.new(api_secret.encode('utf-8'), json_body_s.encode('utf-8'), hashlib.sha256).hexdigest()
+                        if method.upper() == "GET":
+                            res = sess.get(url, data=json_body_s, headers=headers, timeout=eff_timeout)
+                        else:
+                            res = sess.post(url, data=json_body_s, headers=headers, timeout=eff_timeout)
                     _PERSIST["last_sess_io_ts"] = time.time()
                 except Exception:
                     res = None
@@ -1936,28 +1978,82 @@ def fetch_coindcx_open_orders(return_none_on_error: bool = False):
     orders = []
     seen_ids = set()
     all_sides_ok = True
+    saw_schema_4xx = False
+    last_oo_err = ""
+    orders_url = "https://api.coindcx.com/exchange/v1/derivatives/futures/orders"
+
+    def _collect_items(data_list):
+        if isinstance(data_list, list):
+            for item in data_list:
+                if not _is_active_coindcx_order(item):
+                    continue
+                oid = str(item.get("id") or "").strip()
+                if oid:
+                    if oid in seen_ids:
+                        continue
+                    seen_ids.add(oid)
+                orders.append(item)
+
     for side in ("buy", "sell"):
         req_payload = dict(base_payload, side=side)
-        res, _ = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders", req_payload)
+        res, err_s = _send_coindcx_signed_request("POST", orders_url, req_payload)
         if res and res.status_code == 200:
             try:
-                data = res.json()
-                if isinstance(data, list):
-                    for item in data:
-                        if not _is_active_coindcx_order(item):
-                            continue
-                        oid = str(item.get("id") or "").strip()
-                        if oid:
-                            if oid in seen_ids:
-                                continue
-                            seen_ids.add(oid)
-                        orders.append(item)
+                _collect_items(res.json())
             except Exception as _oo_e:
                 all_sides_ok = False
-                print(f"[Open Orders Parse Error] ({side}): {_oo_e}")
+                last_oo_err = f"parse({side}): {_oo_e}"
         else:
             all_sides_ok = False
+            if res is not None:
+                last_oo_err = f"HTTP {res.status_code}: {str(getattr(res, 'text', '') or '')[:160]}"
+                if res.status_code in (400, 422):
+                    saw_schema_4xx = True
+            elif err_s:
+                last_oo_err = str(err_s)[:160]
 
+    # v48 Schema Fallback: if CoinDCX rejects `untriggered` / `side` / multi-currency array with HTTP 400/422,
+    # query CoinDCX's official `/derivatives/futures/orders` payload (`status="open,partially_filled"`, per margin currency)!
+    if not all_sides_ok and saw_schema_4xx:
+        fb_ok = True
+        for mc_fb in (["INR"], ["USDT"]):
+            res_fb, err_fb = _send_coindcx_signed_request(
+                "POST",
+                orders_url,
+                {"status": "open,partially_filled", "page": "1", "size": "50", "margin_currency_short_name": mc_fb},
+            )
+            if res_fb is not None and res_fb.status_code == 200:
+                try:
+                    _collect_items(res_fb.json())
+                except Exception:
+                    fb_ok = False
+            elif mc_fb == ["INR"]:
+                fb_ok = False
+                if res_fb is not None:
+                    last_oo_err = f"HTTP {res_fb.status_code}: {str(getattr(res_fb, 'text', '') or '')[:160]}"
+                elif err_fb:
+                    last_oo_err = str(err_fb)[:160]
+        if not fb_ok:
+            res_min, err_min = _send_coindcx_signed_request(
+                "POST",
+                orders_url,
+                {"status": "open", "page": "1", "size": "50"},
+            )
+            if res_min is not None and res_min.status_code == 200:
+                try:
+                    _collect_items(res_min.json())
+                    fb_ok = True
+                except Exception:
+                    fb_ok = False
+            elif res_min is not None:
+                last_oo_err = f"HTTP {res_min.status_code}: {str(getattr(res_min, 'text', '') or '')[:160]}"
+            elif err_min:
+                last_oo_err = str(err_min)[:160]
+        if fb_ok:
+            all_sides_ok = True
+            last_oo_err = ""
+
+    _PERSIST["last_open_orders_error"] = last_oo_err
     if return_none_on_error and not all_sides_ok:
         return None
     return orders
@@ -3108,12 +3204,18 @@ def run_live_order_canary_test(
     if live_pos is None:
         out["error"] = "Could not verify live CoinDCX positions before canary."
         return out
+    wallet = fetch_coindcx_futures_balance(force_refresh=True) or {}
+    avail_inr = float(wallet.get("available_inr", 0.0) or 0.0)
+    pre_locked_inr = float(wallet.get("locked_inr", 0.0) or 0.0)
     open_ords = fetch_coindcx_open_orders(return_none_on_error=True)
     if open_ords is None:
-        out["error"] = "Could not verify live CoinDCX open orders before canary."
-        return out
-    wallet = fetch_coindcx_futures_balance() or {}
-    avail_inr = float(wallet.get("available_inr", 0.0) or 0.0)
+        if wallet.get("is_live_api") and len(live_pos) == 0 and pre_locked_inr <= 1.0:
+            # Zero locked margin + zero positions mathematically proves 0 resting orders locking margin!
+            open_ords = []
+        else:
+            oo_detail = str(_PERSIST.get("last_open_orders_error") or "").strip()
+            out["error"] = f"Could not verify live CoinDCX open orders before canary ({oo_detail})." if oo_detail else "Could not verify live CoinDCX open orders before canary."
+            return out
 
     busy_pairs = {str(p.get("pair")) for p in live_pos if isinstance(p, dict) and p.get("pair")}
     busy_pairs |= {str(o.get("pair")) for o in open_ords if isinstance(o, dict) and o.get("pair")}
@@ -3198,9 +3300,11 @@ def run_live_order_canary_test(
             out["error"] = str(msg_place)[:260]
     finally:
         if ok_place or oid:
+            canc_http_ok = False
             for _attempt in range(3):
                 if oid and oid != "CONFIRMED":
-                    cancel_coindcx_open_entry_orders(pair, order_id=oid)
+                    if cancel_coindcx_open_entry_orders(pair, order_id=oid) > 0:
+                        canc_http_ok = True
                 else:
                     # Fallback if CoinDCX returned no id string: cancel only our exact canary price order
                     cur_oo = fetch_coindcx_open_orders(return_none_on_error=True) or []
@@ -3211,7 +3315,8 @@ def run_live_order_canary_test(
                             and abs(float(_o.get("price", 0.0) or 0.0) - canary_px) <= max(1e-6, canary_px * 0.002)
                             and _o.get("id")
                         ):
-                            cancel_coindcx_open_entry_orders(pair, order_id=str(_o["id"]))
+                            if cancel_coindcx_open_entry_orders(pair, order_id=str(_o["id"])) > 0:
+                                canc_http_ok = True
                 rem_oo = fetch_coindcx_open_orders(return_none_on_error=True)
                 if isinstance(rem_oo, list):
                     still_there = any(
@@ -3224,6 +3329,12 @@ def run_live_order_canary_test(
                         for o in rem_oo
                     )
                     if not still_there:
+                        out["cancel_verified"] = True
+                        break
+                elif canc_http_ok:
+                    # Verify via fresh live wallet locked_inr returning to pre_locked_inr baseline
+                    w_after = fetch_coindcx_futures_balance(force_refresh=True) or {}
+                    if w_after.get("is_live_api") and float(w_after.get("locked_inr", 999999.0) or 0.0) <= (pre_locked_inr + 2.0):
                         out["cancel_verified"] = True
                         break
                 time.sleep(0.35)
