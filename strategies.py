@@ -253,7 +253,10 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "box_max_sl_cap_pct": 3.5,               # v47 Far-SL Tightener for Box Sweep: cap overly wide SL distance to <= X% from entry (0 = off)
     "box_v23_manual_mode": False,            # True: exact v23 Manual Box Sweep rules (Setup 0 + 15m wick confirm, Single-Slot)
     "sr_break_or_bail_enabled": True,        # v47 45m-1h (3-4 x 15m) S/R Break-or-Bail Watchdog near PDH/RH/SH & PDL/RL/SL
-    "pre_tp1_reversal_guard_enabled": True,  # v47 Pre-TP1 Profit & Reversal Guard (+0.85R -> -0.40R SL + 2x15m S/R exit; +1.40R -> BE lock)
+    "pre_tp1_reversal_guard_enabled": True,  # v47/v49 Pre-TP1 Profit & Reversal Guard (+0.50R -> -0.55R; +0.85R -> -0.40R + 2x15m S/R exit; +1.25R -> BE)
+    "pre_tp1_tier0_r": 0.50,                 # v49 REC B Tier-0 Risk-Cut trigger in R (+0.50R -> -0.55R SL; 0 = off)
+    "pre_tp1_tier0_sl_r": 0.55,              # v49 REC B Tier-0 tightened SL distance in R from orig entry
+    "pre_tp1_be_r": 1.25,                    # v49 REC B Earlier Pre-TP1 Fee-Protected Breakeven trigger in R (+1.25R -> +0.28% BE; 0 = off)
     "btc_1h_trend_gate": False,              # True: block trades against BTC 1H close/EMA50/EMA200 trend
     "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
@@ -265,7 +268,7 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "mtf_scale_out_profit_only": False,      # MTF v2 default: Exact Spec (Any 4H scale-out); toggle True for profit-only
     "mtf_risk_pct": 3.0,                     # v47 Option 2 Dedicated Wallet default: 3.0% wallet risk per trade
     "mtf_slot_margin_pct": 45.0,             # v47 Option 2 Reverse-Leverage Slot Allocation: 45% wallet margin/slot via 2x-4x leverage (0 = off)
-    "mtf_max_sl_cap_pct": 3.5,               # v47 Far-SL Tightener for MTF: cap overly wide 4H Swing SL to <= 3.5% from entry (0 = off)
+    "mtf_max_sl_cap_pct": 4.5,               # v49 REC B Far-SL Tightener for MTF: cap overly wide 4H Swing SL to <= 4.5% from entry (0 = off)
     "mtf_structural_reload_enabled": True,   # v47 Post-Scale-Out Structural Reload: reload freed 50% lot only when natural 4H Swing SL > new blended avg entry + fees
     "mtf_cost_mode": "realism",              # MTF backtest cost/funding model: "baseline", "realism", or "severe"
     "mtf_sl_atr_buf": 0.50,                  # MTF v2/v42 default: 0.50x 4H ATR14 swing SL buffer
@@ -360,6 +363,9 @@ UI_MTF_TUNING_KEYS: tuple[str, ...] = (
     "mtf_ema200_filter",
     "sr_break_or_bail_enabled",
     "pre_tp1_reversal_guard_enabled",
+    "pre_tp1_tier0_r",
+    "pre_tp1_tier0_sl_r",
+    "pre_tp1_be_r",
     "mtf_structural_reload_enabled",
     "mtf_scale_out_profit_only",
     "mtf_cost_mode",
@@ -411,7 +417,10 @@ STRATEGY_TUNING_LABELS: dict = {
     "box_min_tp1_r": "Box: min TP1 reward:risk floor (Smart TP1 Promotion, 0 = off)",
     "box_max_sl_cap_pct": "Box: Far-SL tightener max SL distance (%, 0 = off)",
     "sr_break_or_bail_enabled": "Active Manager: 45m-1h S/R Break-or-Bail Watchdog (PDH/PDL)",
-    "pre_tp1_reversal_guard_enabled": "Active Manager: Pre-TP1 Profit & Reversal Guard (+0.85R/+1.4R BE)",
+    "pre_tp1_reversal_guard_enabled": "Active Manager: Pre-TP1 Profit & Reversal Guard (+0.50R/+0.85R/+1.25R BE)",
+    "pre_tp1_tier0_r": "Active Manager: Tier-0 Risk-Cut trigger (+R, 0 = off)",
+    "pre_tp1_tier0_sl_r": "Active Manager: Tier-0 tightened SL distance (-R)",
+    "pre_tp1_be_r": "Active Manager: Pre-TP1 Breakeven trigger (+R, 0 = off)",
     "btc_1h_trend_gate": "BTC 1H EMA50/200 trend gate",
     "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
     "ema9_vwap_anchor": "21 EMA + VWAP anchor",
@@ -462,6 +471,10 @@ def _clean_tuning(raw: dict | None) -> dict:
                     val = min(5.0, max(0.0, val))
                 elif k in ("mtf_max_sl_cap_pct", "box_max_sl_cap_pct"):
                     val = min(12.0, max(0.0, val))
+                elif k in ("pre_tp1_tier0_r", "pre_tp1_be_r"):
+                    val = min(5.0, max(0.0, val))
+                elif k == "pre_tp1_tier0_sl_r":
+                    val = min(1.0, max(0.10, val))
                 elif k == "mtf_slot_margin_pct":
                     val = min(95.0, max(0.0, val))
                 elif k == "box_max_adx_for_fade":
@@ -5403,6 +5416,7 @@ def evaluate_active_structure_and_reversal_guard(
         "early_exit": False,
         "new_sl": 0.0,
         "be_locked": False,
+        "ratchet_tier": "",
         "sr_checked": bool(sr_checked),
         "near_sr_level": float(near_sr_level or 0.0),
         "reason": "",
@@ -5452,6 +5466,8 @@ def evaluate_active_structure_and_reversal_guard(
             res["near_sr_level"] = sr_lvl
 
         px_now = float(live_px or (float(post_15["close"].iloc[-1]) if not post_15.empty else entry_px))
+        if (not post_15.empty) and live_px > 0 and abs(float(post_15["close"].iloc[-1]) - float(live_px)) / max(float(live_px), 1e-12) > 0.05:
+            post_15 = pd.DataFrame()
 
         # 1. 45m-1h (3-4 closed 15m bars) S/R Break-or-Bail Watchdog
         if sr_on and (not sr_checked) and len(post_15) >= 3:
@@ -5486,23 +5502,29 @@ def evaluate_active_structure_and_reversal_guard(
                     ):
                         res["new_sl"] = be_cand
                         res["be_locked"] = True
+                        res["ratchet_tier"] = "be"
                         res["reason"] = f"45m-1h S/R Breakout Confirmed (${sr_lvl:,.4f}) -> BE SL ${be_cand:,.4f}"
                         cur_sl = be_cand
 
-        # 2. Pre-TP1 Profit & Reversal Guard (+0.85R half-risk + S/R wall 2x15m reversal exit; +1.40R BE lock)
+        # 2. Pre-TP1 Profit & Reversal Guard (v49 REC B on MTF: Tier-0 +0.50R -> -0.55R, +0.85R -> -0.40R, +1.25R -> BE; non-MTF: +0.85R/+1.40R)
         if rev_on and r_dist > 0:
             max_hi = max(px_now, float(post_15["high"].max()) if not post_15.empty else px_now)
             min_lo = min(px_now, float(post_15["low"].min()) if not post_15.empty else px_now)
             fav_move = (max_hi - entry_px) if is_long else (entry_px - min_lo)
+            _is_mtf_g = str(strategy_id or "") in MTF_EMA50_STRATEGIES
+            tier0_r = float(tuning.get("pre_tp1_tier0_r", 0.50) if tuning.get("pre_tp1_tier0_r") is not None else 0.50) if _is_mtf_g else 0.0
+            tier0_sl_r = float(tuning.get("pre_tp1_tier0_sl_r", 0.55) if tuning.get("pre_tp1_tier0_sl_r") is not None else 0.55)
+            be_r_thr = float(tuning.get("pre_tp1_be_r", 1.25) if tuning.get("pre_tp1_be_r") is not None else 1.25) if _is_mtf_g else 1.40
 
-            if fav_move >= 1.40 * r_dist:
-                be_14 = eng.round_asset_price(avg_e * (1.0 + side * 0.0028), avg_e)
+            if be_r_thr > 0 and fav_move >= be_r_thr * r_dist:
+                be_14 = eng.round_asset_price(avg_e * (1.0 + side * 0.28 / 100.0), avg_e)
                 if (is_long and be_14 > cur_sl and be_14 < px_now * 0.999) or (
                     (not is_long) and (cur_sl <= 0 or be_14 < cur_sl) and be_14 > px_now * 1.001
                 ):
                     res["new_sl"] = be_14
                     res["be_locked"] = True
-                    res["reason"] = f"Pre-TP1 +1.4R Profit Guard -> BE SL ${be_14:,.4f}"
+                    res["ratchet_tier"] = "be"
+                    res["reason"] = f"Pre-TP1 +{be_r_thr:g}R Profit Guard -> BE SL ${be_14:,.4f}"
                     cur_sl = be_14
             elif fav_move >= 0.85 * r_dist:
                 half_sl = eng.round_asset_price(entry_px - side * 0.40 * r_dist, entry_px)
@@ -5510,6 +5532,7 @@ def evaluate_active_structure_and_reversal_guard(
                     (not is_long) and (cur_sl <= 0 or half_sl < cur_sl) and half_sl > px_now * 1.001
                 ):
                     res["new_sl"] = half_sl
+                    res["ratchet_tier"] = "085r"
                     res["reason"] = f"Pre-TP1 +0.85R Risk-Cut -> SL tightened to -0.40R (${half_sl:,.4f})"
                     cur_sl = half_sl
 
@@ -5538,6 +5561,15 @@ def evaluate_active_structure_and_reversal_guard(
                             res["early_exit"] = True
                             res["reason"] = f"Pre-TP1 S/R Wall 2x15m Reversal Profit-Protect @ ${float(c2['close']):,.4f}"
                             return res
+            elif tier0_r > 0 and fav_move >= tier0_r * r_dist:
+                t0_sl = eng.round_asset_price(entry_px - side * tier0_sl_r * r_dist, entry_px)
+                if (is_long and t0_sl > cur_sl and t0_sl < px_now * 0.999) or (
+                    (not is_long) and (cur_sl <= 0 or t0_sl < cur_sl) and t0_sl > px_now * 1.001
+                ):
+                    res["new_sl"] = t0_sl
+                    res["ratchet_tier"] = "tier0"
+                    res["reason"] = f"Pre-TP1 +{tier0_r:g}R Tier-0 Risk-Cut -> SL tightened to -{tier0_sl_r:g}R (${t0_sl:,.4f})"
+                    cur_sl = t0_sl
     except Exception:
         pass
     return res
@@ -5925,10 +5957,10 @@ class MtfEma50TrendStrategy(Strategy):
             return self._stamp(out)
 
         # Step 2B: Tight Structural SL behind nearest 4H swing high/low + configurable 4H ATR14 buffer
-        #          with v47 Far-SL Tightener (`mtf_max_sl_cap_pct`, default 3.5%)
+        #          with v49 Far-SL Tightener (`mtf_max_sl_cap_pct`, default 4.5%)
         _tun_now = get_strategy_tuning()
         sl_atr_buf = float(_tun_now.get("mtf_sl_atr_buf", MTF_SL_ATR_BUF))
-        max_sl_cap_pct = float(_tun_now.get("mtf_max_sl_cap_pct", 3.5) or 0.0)
+        max_sl_cap_pct = float(_tun_now.get("mtf_max_sl_cap_pct", 4.5) if _tun_now.get("mtf_max_sl_cap_pct") is not None else 4.5)
         if b_side == 1:
             raw_sl = min(float(lv["SWING_4H_LOW"]), float(df1h["low"].iloc[-4:].min())) - sl_atr_buf * atr_4h
             sl_dist_pct = (entry_raw - raw_sl) / entry_raw * 100.0

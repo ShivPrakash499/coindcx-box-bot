@@ -491,7 +491,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 48
+_REQUIRED_DAEMON_VERSION = 49
 _AUTOTRADE_SHORT_NAME = "MTF V1a"
 _MANUAL_BOX_VERSION = 40
 _MANUAL_SHORT_NAME = "Box Sweep"
@@ -5710,6 +5710,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "v46_parity_and_upgrades_migrated",
     "v47_active_manager_opt2_migrated",
     "v48_leverage_sync_and_canary_migrated",
+    "v49_rec_b_sl_reduction_migrated",
     "mtf_sl_streak_state",
     "max_concurrent_trades",
     "daily_profit_target_pct",
@@ -6587,6 +6588,36 @@ def migrate_v48_leverage_sync_and_live_canary_if_needed() -> tuple[bool, dict]:
     updates = {
         "strategy_tuning": cur_tuning,
         "v48_leverage_sync_and_canary_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
+def migrate_v49_rec_b_sl_reduction_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent v49 (REC B) SL-Reduction migration activating:
+      1. Relaxed MTF Far-SL Cap (`mtf_max_sl_cap_pct = 4.5%`, preventing artificial 3.5% chokes inside 4H swings
+         while keeping wallet risk strictly fixed at 3.0%).
+      2. Pre-TP1 Tier-0 Risk-Cut (`pre_tp1_tier0_r = 0.50`, `pre_tp1_tier0_sl_r = 0.55`: +0.50R excursion cuts
+         SL risk to -0.55R before Tier-1 +0.85R -> -0.40R).
+      3. Earlier Pre-TP1 Fee-Protected Breakeven Lock (`pre_tp1_be_r = 1.25`: +1.25R excursion locks +0.28% BE).
+      Strictly preserves `enabled`, `box_autotrade_enabled`, `paper_autotrade_enabled`,
+      `manual_trade_enabled`, custom margin, leverage, and all open live/paper `active_trade_locks`.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v49_rec_b_sl_reduction_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning.update({
+        "mtf_max_sl_cap_pct": 4.5,
+        "pre_tp1_tier0_r": 0.50,
+        "pre_tp1_tier0_sl_r": 0.55,
+        "pre_tp1_be_r": 1.25,
+    })
+    updates = {
+        "strategy_tuning": cur_tuning,
+        "v49_rec_b_sl_reduction_migrated": True,
     }
     return True, save_autotrade_config(updates, sync_sheet=True)
 
@@ -9264,18 +9295,31 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                         continue
                                     _new_act_sl = float(_act_mtf.get("new_sl", 0.0) or 0.0)
                                     _is_act_be = bool(_act_mtf.get("be_locked"))
+                                    _act_tier = str(_act_mtf.get("ratchet_tier") or ("be" if _is_act_be else "085r"))
+                                    _tier_unratcheted = (
+                                        (not lock.get("be_locked"))
+                                        if (_is_act_be or _act_tier == "be")
+                                        else (
+                                            (not lock.get("pre_tp1_085r_ratcheted") and not lock.get("be_locked"))
+                                            if _act_tier == "085r"
+                                            else (not lock.get("pre_tp1_tier0_ratcheted") and not lock.get("pre_tp1_085r_ratcheted") and not lock.get("be_locked"))
+                                        )
+                                    )
                                     _allow_act_ratchet = (
                                         (not _mtf_chk.get("scale_out_50"))
                                         and _new_act_sl > 0
-                                        and ((_is_act_be and not lock.get("be_locked")) or ((not _is_act_be) and not lock.get("pre_tp1_085r_ratcheted") and not lock.get("be_locked")))
+                                        and _tier_unratcheted
                                     )
                                     if _allow_act_ratchet:
                                         lock["stop_loss"] = _new_act_sl
                                         l_sl = _new_act_sl
-                                        lock["pre_tp1_085r_ratcheted"] = True
-                                        if _is_act_be:
+                                        lock["pre_tp1_tier0_ratcheted"] = True
+                                        if _is_act_be or _act_tier == "be":
+                                            lock["pre_tp1_085r_ratcheted"] = True
                                             lock["be_locked"] = True
                                             lock["runner_be_price"] = _new_act_sl
+                                        elif _act_tier == "085r":
+                                            lock["pre_tp1_085r_ratcheted"] = True
                                         save_autotrade_config({"active_trade_lock": lock}, sync_sheet=True)
                                         if is_live_ex and matched_live_pos and matched_live_pos.get("id"):
                                             update_coindcx_position_tpsl(matched_live_pos["id"], tp_price=l_tp2, sl_price=_new_act_sl, pair=l_pair)
@@ -9608,11 +9652,14 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                     continue
                                 _new_bx_sl = float(_act_bx.get("new_sl", 0.0) or 0.0)
                                 _bx_is_be = bool(_act_bx.get("be_locked"))
+                                _bx_tier = str(_act_bx.get("ratchet_tier") or ("be" if _bx_is_be else "085r"))
                                 if _new_bx_sl > 0:
-                                    if _bx_is_be and not lock.get("be_locked") and not lock.get("tp1_80pct_be_ratcheted"):
+                                    if (_bx_is_be or _bx_tier == "be") and not lock.get("be_locked") and not lock.get("tp1_80pct_be_ratcheted"):
                                         _cand_pre_sls.append((_new_bx_sl, "be"))
-                                    elif (not _bx_is_be) and not lock.get("pre_tp1_085r_ratcheted") and not lock.get("tp1_80pct_be_ratcheted"):
+                                    elif _bx_tier == "085r" and not lock.get("pre_tp1_085r_ratcheted") and not lock.get("tp1_80pct_be_ratcheted"):
                                         _cand_pre_sls.append((_new_bx_sl, "085r"))
+                                    elif _bx_tier == "tier0" and not lock.get("pre_tp1_tier0_ratcheted") and not lock.get("pre_tp1_085r_ratcheted") and not lock.get("tp1_80pct_be_ratcheted"):
+                                        _cand_pre_sls.append((_new_bx_sl, "tier0"))
                             except Exception:
                                 pass
                             dist80 = 0.80 * abs(l_tp1 - l_entry)
@@ -9628,7 +9675,9 @@ def get_active_portfolio_trade_status(manage_exchange: bool = True) -> dict:
                                 _tags = {t[1] for t in _cand_pre_sls}
                                 lock["stop_loss"] = _best_sl
                                 l_sl = _best_sl
-                                lock["pre_tp1_085r_ratcheted"] = True
+                                lock["pre_tp1_tier0_ratcheted"] = True
+                                if "085r" in _tags or "be" in _tags or "be80" in _tags:
+                                    lock["pre_tp1_085r_ratcheted"] = True
                                 if "be" in _tags:
                                     lock["be_locked"] = True
                                     lock["tp1_80pct_be_ratcheted"] = True
@@ -10716,11 +10765,11 @@ def execute_autotrade_two_entry_signal(
         elif norm_dir == "LONG" and sl_px < entry1_px * (1.0 - _max_ema_sl):
             sl_px = round_asset_price(entry1_px * (1.0 - _max_ema_sl), entry1_px)
 
-    # v47 Far-SL Tightener for MTF V1a (`mtf_max_sl_cap_pct`, default 3.5%) & Box Sweep (`box_max_sl_cap_pct`, default 3.5%)
+    # v47/v49 Far-SL Tightener for MTF V1a (`mtf_max_sl_cap_pct`, default 4.5%) & Box Sweep (`box_max_sl_cap_pct`, default 3.5%)
     if not bool(sig.get("manual_override")) and entry1_px > 0 and sl_px > 0:
         _tun_sl_cap = _strat_mod.get_strategy_tuning()
         _cap_sl_pct_v = (
-            float(_tun_sl_cap.get("mtf_max_sl_cap_pct", 3.5) or 0.0)
+            float(_tun_sl_cap.get("mtf_max_sl_cap_pct", 4.5) if _tun_sl_cap.get("mtf_max_sl_cap_pct") is not None else 4.5)
             if _is_mtf_split_sig
             else (float(_tun_sl_cap.get("box_max_sl_cap_pct", 3.5) or 0.0) if sig_strat_id == "box_theory" else 0.0)
         )
@@ -11520,10 +11569,13 @@ def _simulate_mtf_sync_portfolio(
     eff_cd_days = float(
         _sim_tuning.get("mtf_sl_cooldown_days", 5.0) if sl_cooldown_days is None else sl_cooldown_days
     )
-    eff_max_sl_cap_pct = float(_sim_tuning.get("mtf_max_sl_cap_pct", 3.5) or 0.0)
+    eff_max_sl_cap_pct = float(_sim_tuning.get("mtf_max_sl_cap_pct", 4.5) if _sim_tuning.get("mtf_max_sl_cap_pct") is not None else 4.5)
     eff_slot_margin_pct = float(_sim_tuning.get("mtf_slot_margin_pct", 45.0) or 0.0)
     eff_sr_bail = bool(_sim_tuning.get("sr_break_or_bail_enabled", True))
     eff_pre_rev_guard = bool(_sim_tuning.get("pre_tp1_reversal_guard_enabled", True))
+    eff_tier0_r = float(_sim_tuning.get("pre_tp1_tier0_r", 0.50) if _sim_tuning.get("pre_tp1_tier0_r") is not None else 0.50)
+    eff_tier0_sl_r = float(_sim_tuning.get("pre_tp1_tier0_sl_r", 0.55) if _sim_tuning.get("pre_tp1_tier0_sl_r") is not None else 0.55)
+    eff_pre_be_r = float(_sim_tuning.get("pre_tp1_be_r", 1.25) if _sim_tuning.get("pre_tp1_be_r") is not None else 1.25)
     eff_struct_reload = bool(_sim_tuning.get("mtf_structural_reload_enabled", True))
 
     cm_key = str(cost_mode or "realism").strip().lower()
@@ -11781,11 +11833,11 @@ def _simulate_mtf_sync_portfolio(
                             pos["sl"] = _be_sr
                             pos["runner_be_price"] = _be_sr
 
-                # 1C-3 (v47): Pre-Scale +0.85R Risk-Cut & +1.40R Fee-Protected BE Lock
+                # 1C-3 (v47/v49 REC B): Pre-Scale Tier-0 (+0.50R -> -0.55R), Tier-1 (+0.85R -> -0.40R) & +1.25R Fee-Protected BE Lock
                 if pos["rem_frac"] > 1e-9 and eff_pre_rev_guard and (not pos["scaled_out"]):
                     _r1_d = abs(pos["orig_entry"] - pos["init_sl"])
                     _fav_h = (hi_px - pos["orig_entry"]) if side == 1 else (pos["orig_entry"] - lo_px)
-                    if _r1_d > 0 and _fav_h >= 1.40 * _r1_d:
+                    if _r1_d > 0 and eff_pre_be_r > 0 and _fav_h >= eff_pre_be_r * _r1_d:
                         _be14 = pos["entry"] * (1.0 + side * 0.0028)
                         if (side == 1 and _be14 > pos["sl"] and _be14 < cl_1h_now) or (
                             side == -1 and _be14 < pos["sl"] and _be14 > cl_1h_now
@@ -11798,6 +11850,12 @@ def _simulate_mtf_sync_portfolio(
                             side == -1 and _half_r_sl < pos["sl"] and _half_r_sl > cl_1h_now
                         ):
                             pos["sl"] = _half_r_sl
+                    elif _r1_d > 0 and eff_tier0_r > 0 and _fav_h >= eff_tier0_r * _r1_d:
+                        _t0_r_sl = pos["orig_entry"] - side * eff_tier0_sl_r * _r1_d
+                        if (side == 1 and _t0_r_sl > pos["sl"] and _t0_r_sl < cl_1h_now) or (
+                            side == -1 and _t0_r_sl < pos["sl"] and _t0_r_sl > cl_1h_now
+                        ):
+                            pos["sl"] = _t0_r_sl
 
                 # 1D. Step 4A: 4H 50% Scale-Out on post-entry 4H Supertrend(10,3.0) flip OR 2x 4H close across 4H 50 EMA
                 if pos["rem_frac"] > 1e-9 and new_4h and (not pos["scaled_out"]) and exit_mode in ("split_4h_1d", "split_4h_1d_be", "pure_4h"):
@@ -13597,6 +13655,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "migrate_v46_parity_and_upgrades_if_needed": migrate_v46_parity_and_upgrades_if_needed,
             "migrate_v47_active_manager_and_capital_opt2_if_needed": migrate_v47_active_manager_and_capital_opt2_if_needed,
             "migrate_v48_leverage_sync_and_live_canary_if_needed": migrate_v48_leverage_sync_and_live_canary_if_needed,
+            "migrate_v49_rec_b_sl_reduction_if_needed": migrate_v49_rec_b_sl_reduction_if_needed,
             "fetch_coindcx_raw_pair_position_record": fetch_coindcx_raw_pair_position_record,
             "sync_coindcx_pair_leverage_before_order": sync_coindcx_pair_leverage_before_order,
             "run_live_order_canary_test": run_live_order_canary_test,

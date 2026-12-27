@@ -222,7 +222,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 48
+_DAEMON_VERSION = 49
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -302,6 +302,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
                     coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
                     coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
+                    coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -1045,9 +1046,14 @@ if _is_staging_env:
     _stg_v46_migrated, _ = coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
     _stg_v47_migrated, _ = coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
     _stg_v48_migrated, _ = coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
-    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated:
+    _stg_v49_migrated, _ = coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated:
         st.session_state.pop("bt_multi_strat_mode", None)
-    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated:
+    if _stg_v49_migrated:
+        for _pfx_49 in ("sb_tuning", "bt_tuning"):
+            for _k_49 in ("mtf_max_sl_cap_pct", "pre_tp1_tier0_r", "pre_tp1_tier0_sl_r", "pre_tp1_be_r"):
+                st.session_state.pop(f"{_pfx_49}_{_k_49}", None)
+    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated:
         st.session_state.pop("sidebar_box_risk_pct", None)
         st.session_state.pop("sidebar_box_breakout_buf_pct", None)
         st.session_state.pop("sidebar_box_sweep_vol_mult", None)
@@ -1077,11 +1083,16 @@ elif not _is_experiment_env:
     _v46_migrated, _ = coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
     _v47_migrated, _ = coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
     _v48_migrated, _ = coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
-    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated:
+    _v49_migrated, _ = coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
+    if _v49_migrated:
+        for _pfx_49m in ("sb_tuning", "bt_tuning"):
+            for _k_49m in ("mtf_max_sl_cap_pct", "pre_tp1_tier0_r", "pre_tp1_tier0_sl_r", "pre_tp1_be_r"):
+                st.session_state.pop(f"{_pfx_49m}_{_k_49m}", None)
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
-        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated:
+        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated:
             st.session_state.pop("sidebar_box_risk_pct", None)
             st.session_state.pop("sidebar_box_breakout_buf_pct", None)
             st.session_state.pop("sidebar_box_sweep_vol_mult", None)
@@ -1310,6 +1321,10 @@ def _render_mtf_tuning_inputs(prefix: str, base: dict) -> dict:
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=95.0, value=min(95.0, max(0.0, float(_cur))), step=5.0, key=f"{prefix}_{_k}"))
         elif _k == "mtf_max_sl_cap_pct":
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=12.0, value=min(12.0, max(0.0, float(_cur))), step=0.5, key=f"{prefix}_{_k}"))
+        elif _k in ("pre_tp1_tier0_r", "pre_tp1_be_r"):
+            _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=5.0, value=min(5.0, max(0.0, float(_cur))), step=0.05, format="%.2f", key=f"{prefix}_{_k}"))
+        elif _k == "pre_tp1_tier0_sl_r":
+            _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.10, max_value=1.00, value=min(1.0, max(0.10, float(_cur))), step=0.05, format="%.2f", key=f"{prefix}_{_k}"))
         elif _k == "mtf_sl_atr_buf":
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=2.0, value=min(2.0, max(0.0, float(_cur))), step=0.25, key=f"{prefix}_{_k}"))
         elif _k == "mtf_ext_atr_cap":
@@ -1724,7 +1739,7 @@ _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
 _sb_risk_v37 = float(_sb_tuning_saved.get("mtf_risk_pct", 3.0) or 3.0)
 _sb_slot_v47 = float(_sb_tuning_saved.get("mtf_slot_margin_pct", 45.0) if _sb_tuning_saved.get("mtf_slot_margin_pct") is not None else 45.0)
-_sb_slcap_v47 = float(_sb_tuning_saved.get("mtf_max_sl_cap_pct", 3.5) if _sb_tuning_saved.get("mtf_max_sl_cap_pct") is not None else 3.5)
+_sb_slcap_v47 = float(_sb_tuning_saved.get("mtf_max_sl_cap_pct", 4.5) if _sb_tuning_saved.get("mtf_max_sl_cap_pct") is not None else 4.5)
 _sb_atr_v37 = float(_sb_tuning_saved.get("mtf_sl_atr_buf", 0.50) or 0.50)
 _sb_ext_v42 = float(_sb_tuning_saved.get("mtf_ext_atr_cap", 2.5) if _sb_tuning_saved.get("mtf_ext_atr_cap") is not None else 2.5)
 _sb_cd_v42 = float(_sb_tuning_saved.get("mtf_sl_cooldown_days", 5.0) if _sb_tuning_saved.get("mtf_sl_cooldown_days") is not None else 5.0)
