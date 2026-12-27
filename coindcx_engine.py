@@ -691,10 +691,29 @@ def _trigger_bg_sheet_account_publish(wallet_data: dict | None = None, positions
     def _pub_worker():
         try:
             import sheets_logger as _sl
+            hb_can = None
+            real_k = str((_get_coindcx_credentials()[0] or "")).strip()
+            if len(real_k) >= 16 and not is_staging_environment() and not is_experiment_environment():
+                cur_sha = get_git_commit_sha(short=True) or f"v{_REQUIRED_DAEMON_VERSION}"
+                if _PERSIST.get("auto_canary_sha") != cur_sha:
+                    _PERSIST["auto_canary_sha"] = cur_sha
+                    c_res = run_live_order_canary_test(commit_sha=cur_sha)
+                    if isinstance(c_res, dict) and (c_res.get("ok") or not c_res.get("skipped")):
+                        hb_can = build_external_daemon_heartbeat(
+                            host="streamlit_main",
+                            deployment="main",
+                            autotrade_enabled=bool(get_autotrade_config().get("enabled", False)),
+                            watch_pairs=list(MTF_TOP4_HIGHBETA),
+                            status="running_failover",
+                            commit_sha=cur_sha,
+                            last_canary=c_res,
+                            direct_auth_ok=True,
+                        )
             _sl.save_live_account_sync_to_sheet(
                 wallet=wallet_data if isinstance(wallet_data, dict) else _WALLET_BALANCE_CACHE.get("data"),
                 positions=positions_data if isinstance(positions_data, list) else _ACTIVE_POSITIONS_CACHE.get("data"),
                 pinned_ip=pinned_ip,
+                daemon_heartbeat=hb_can,
             )
         except Exception:
             pass
@@ -13583,6 +13602,10 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "run_live_order_canary_test": run_live_order_canary_test,
             "build_external_daemon_heartbeat": build_external_daemon_heartbeat,
             "publish_external_daemon_heartbeat": publish_external_daemon_heartbeat,
+            "is_external_daemon_active": is_external_daemon_active,
+            "get_cached_external_daemon_status": get_cached_external_daemon_status,
+            "_trigger_bg_sheet_account_publish": _trigger_bg_sheet_account_publish,
+            "get_git_commit_sha": get_git_commit_sha,
             "_load_mtf_coin_frames": _load_mtf_coin_frames,
             "_simulate_mtf_sync_portfolio": _simulate_mtf_sync_portfolio,
             "run_strategy_backtest": run_strategy_backtest,
@@ -13602,6 +13625,8 @@ def _upgrade_all_in_memory_functions_and_disarm():
     except Exception:
         pass
 
+    _PERSIST.pop("git_commit_sha_short", None)
+    _PERSIST.pop("git_commit_sha_full", None)
     if _PERSIST.get("emergency_disarm_version") != _REQUIRED_DAEMON_VERSION:
         _PERSIST["emergency_disarm_version"] = _REQUIRED_DAEMON_VERSION
         _PERSIST["lock"] = _threading.Lock()
