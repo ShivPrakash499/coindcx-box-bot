@@ -1857,7 +1857,7 @@ def test_17_paper_trading_journal_fixes():
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 47, f"Expected v47, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 48, f"Expected v48, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -4675,7 +4675,7 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 47
+    assert eng._REQUIRED_DAEMON_VERSION == 48
     assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
     assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
@@ -4841,7 +4841,7 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 47
+    assert eng._REQUIRED_DAEMON_VERSION == 48
     assert "v42_v1a_rule_ab_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert "mtf_sl_streak_state" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
@@ -5525,7 +5525,7 @@ def test_42_v45_live_tpsl_split_brain_cancel_and_ast_signature_guard():
     import sheets_logger as sl
     import strategies as strat_reg
 
-    assert eng._REQUIRED_DAEMON_VERSION == 47
+    assert eng._REQUIRED_DAEMON_VERSION == 48
 
     # 1. Static AST Keyword-Argument Signature Verification across app.py, signal_scanner.py, signal_monitor.py, strategies.py
     # Catches any call-site kwarg mismatch (like `deployment="main"` vs `deployment_id="main"`) BEFORE commit!
@@ -5810,7 +5810,7 @@ def test_43_v46_seven_bugfixes_mtf_ema200_taker_and_box_upgrades():
     import signal_monitor as sm
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 47
+    assert eng._REQUIRED_DAEMON_VERSION == 48
     assert "v46_parity_and_upgrades_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_ema200_filter"] is True
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_sweep_vol_mult"] == 1.35
@@ -6125,7 +6125,7 @@ def test_44_v47_active_sr_reversal_manager_opt2_capital_and_structural_reload():
     import signal_monitor as sm
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 47
+    assert eng._REQUIRED_DAEMON_VERSION == 48
     assert "v47_active_manager_opt2_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"] == 3.0
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"] == 45.0
@@ -6383,6 +6383,158 @@ def test_44_v47_active_sr_reversal_manager_opt2_capital_and_structural_reload():
     print("  -> PASS: v47 Active S/R Break-or-Bail, Pre-TP1 Reversal Guard, 3.5% SL Cap, Option 2 Sizing & Safe Structural Reload verified!")
 
 
+def test_45_v48_coindcx_leverage_sync_order_fallback_and_live_canary():
+    print("[45/45] Verifying v48 2-Step CoinDCX Leverage Sync, Clean Market/Limit Fallback, Safe -35% Live Canary & Staging Top-4 Parity...")
+    import json
+    import tempfile
+    import coindcx_engine as eng
+    import sheets_logger as sl
+
+    assert eng._REQUIRED_DAEMON_VERSION == 48
+    assert "v48_leverage_sync_and_canary_migrated" in eng._DURABLE_AUTOTRADE_KEYS
+
+    class _FakeResp:
+        def __init__(self, status_code: int, data):
+            self.status_code = status_code
+            self._data = data
+            self.text = json.dumps(data) if isinstance(data, (dict, list)) else str(data)
+        def json(self):
+            return self._data
+
+    # 1. Paper-only isolation: leverage sync and live canary MUST refuse to run on Staging/Experiment!
+    with patch.object(eng, "_is_paper_only_env", return_value=True):
+        assert eng.sync_coindcx_pair_leverage_before_order("B-XRP_USDT", 4) == (0, "paper_only_env")
+        can_stg = eng.run_live_order_canary_test()
+        assert can_stg["ok"] is False and can_stg["skipped"] is True
+
+    # 2. Two-Step CoinDCX Pair Leverage Sync on flat (active_pos == 0) vs active position vs fallback
+    signed_calls = []
+    def _fake_signed_upd(method, url, payload=None, timeout=6.0):
+        signed_calls.append((method, url, dict(payload or {})))
+        if url.endswith("/positions"):
+            return _FakeResp(200, [{"id": "pos_xrp_flat", "pair": "B-XRP_USDT", "active_pos": 0.0, "leverage": 5.0, "margin_currency_short_name": "INR"}]), None
+        if url.endswith("/positions/update_leverage"):
+            return _FakeResp(200, {"message": "success", "status": 200}), None
+        if url.endswith("/orders/create"):
+            return _FakeResp(200, [{"id": "ord_mkt_xrp_1"}]), None
+        return _FakeResp(200, {}), None
+
+    with patch.object(eng, "_is_paper_only_env", return_value=False), \
+         patch.object(eng, "_get_coindcx_credentials", return_value=("k_live", "s_live")), \
+         patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=106.0), \
+         patch.object(eng, "fetch_live_ticker", return_value={"last_price": 0.8020}), \
+         patch.object(eng, "_send_coindcx_signed_request", side_effect=_fake_signed_upd):
+        ok_m, msg_m, ex_m = eng.place_coindcx_futures_order(
+            pair="B-XRP_USDT", side="SELL", quantity=271.0, leverage=4, order_type="market_order", price=None, margin_currency="INR"
+        )
+    assert ok_m and ex_m["leverage_used"] == 4 and "updated_5x_to_4x" in ex_m["leverage_sync"], (ok_m, msg_m, ex_m)
+    assert any(c[1].endswith("/positions/update_leverage") and c[2].get("leverage") == "4" for c in signed_calls), signed_calls
+    create_call = next(c for c in signed_calls if c[1].endswith("/orders/create"))
+    ord_pl = create_call[2]["order"]
+    assert ord_pl["order_type"] == "market_order" and ord_pl["leverage"] == 4, ord_pl
+    assert "post_only" not in ord_pl and "hidden" not in ord_pl and "price" not in ord_pl and "time_in_force" not in ord_pl, ord_pl
+
+    # 2b. Active open position (`active_pos != 0`) -> matches existing leverage WITHOUT calling update_leverage!
+    signed_calls_act = []
+    def _fake_signed_act(method, url, payload=None, timeout=6.0):
+        signed_calls_act.append((method, url, dict(payload or {})))
+        if url.endswith("/positions"):
+            return _FakeResp(200, [{"id": "pos_xrp_open", "pair": "B-XRP_USDT", "active_pos": -135.0, "leverage": 3.0, "margin_currency_short_name": "INR"}]), None
+        return _FakeResp(200, {}), None
+
+    with patch.object(eng, "_is_paper_only_env", return_value=False), \
+         patch.object(eng, "_get_coindcx_credentials", return_value=("k_live", "s_live")), \
+         patch.object(eng, "_send_coindcx_signed_request", side_effect=_fake_signed_act):
+        lev_a, note_a = eng.sync_coindcx_pair_leverage_before_order("B-XRP_USDT", 4)
+    assert lev_a == 3 and "matched_active_position_3x" in note_a, (lev_a, note_a)
+    assert not any(c[1].endswith("/positions/update_leverage") for c in signed_calls_act), signed_calls_act
+
+    # 3. Live MTF `market_order` 422 rejection -> automatic `limit_order` fallback in `execute_autotrade_two_entry_signal`!
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.dict(os.environ, {"APP_ENV": "main", "APP_DEPLOYMENT_ID": "main"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+             patch.object(eng, "_is_paper_only_env", return_value=False), \
+             patch.object(eng, "is_staging_environment", return_value=False), \
+             patch.object(eng, "_get_coindcx_credentials", return_value=("k_live", "s_live")), \
+             patch.object(eng, "fetch_coindcx_futures_balance", return_value={"is_live_api": True, "total_inr": 15275.6, "available_inr": 15275.6}), \
+             patch.object(eng, "_fetch_coindcx_active_positions_sync", return_value=[]), \
+             patch.object(eng, "get_open_entry_limit_orders", return_value=[]), \
+             patch.object(eng, "fetch_live_ticker", return_value={"last_price": 0.8020, "bid": 0.8019, "ask": 0.8021}), \
+             patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=106.0), \
+             patch.object(eng, "sync_full_2entry_runner_to_position", return_value=(False, "resting", {})):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "enabled": True, "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+                "single_trade_margin_inr": 15000.0, "leverage": 10, "active_trade_locks": {},
+            })
+            order_attempts = []
+            def _mkt_fail_lim_ok(**kw):
+                order_attempts.append(kw)
+                if kw.get("order_type") == "market_order":
+                    return False, "CoinDCX API Error (422): Market order collar exceeded", {}
+                return True, "Limit placed", {"order_id": "oid_lim_fb_1", "leverage_used": kw.get("leverage", 4)}
+
+            with patch.object(eng, "place_coindcx_futures_order", side_effect=_mkt_fail_lim_ok):
+                ok_fb, msg_fb, meta_fb = eng.execute_autotrade_two_entry_signal(
+                    pair="B-XRP_USDT",
+                    sig={
+                        "signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h", "mtf_split_exit": True,
+                        "entry": 0.8019, "stop_loss": 0.8162, "tp1": 0.7733, "tp2": 0.5212,
+                        "levels": {"MTF_BIAS": "BEARISH"},
+                    },
+                    single_trade_margin_inr=15000.0, leverage=10, usd_inr=106.0,
+                )
+            assert ok_fb and len(order_attempts) == 2, (ok_fb, msg_fb, order_attempts)
+            assert order_attempts[0]["order_type"] == "market_order" and order_attempts[1]["order_type"] == "limit_order"
+            assert meta_fb["lock"]["entry1_pending"] is True and "Limit Fallback" in msg_fb, (msg_fb, meta_fb)
+
+            # 4. Safe Minimal-Margin (-35% Far Limit + Auto-Cancel) Live Order Canary
+            eng.save_autotrade_config({"active_trade_locks": {}, "active_trade_lock": None})
+            open_book = []
+            canary_actions = []
+            def _fake_place_canary(**kw):
+                canary_actions.append(("place", kw))
+                open_book.append({"id": "oid_canary_99", "pair": kw["pair"], "side": "buy", "price": kw["price"], "order_type": "limit_order"})
+                return True, "placed", {"order_id": "oid_canary_99", "leverage_used": 4, "leverage_sync": "updated_5x_to_4x"}
+
+            def _fake_cancel_canary(pair, order_id=None, side=None, cancel_all_for_pair=False):
+                canary_actions.append(("cancel", pair, order_id))
+                open_book[:] = [o for o in open_book if o.get("id") != order_id]
+                return 1
+
+            with patch.object(eng, "fetch_coindcx_open_orders", side_effect=lambda return_none_on_error=False: list(open_book)), \
+                 patch.object(eng, "place_coindcx_futures_order", side_effect=_fake_place_canary), \
+                 patch.object(eng, "cancel_coindcx_open_entry_orders", side_effect=_fake_cancel_canary):
+                c_res = eng.run_live_order_canary_test(preferred_pair="B-XRP_USDT", target_leverage=4, commit_sha="v48test")
+            assert c_res["ok"] is True and c_res["cancel_verified"] is True, c_res
+            assert c_res["pair"] == "B-XRP_USDT" and 34.0 <= c_res["discount_pct"] <= 36.0, c_res
+            assert c_res["price"] < 0.8020 * 0.70 and c_res["margin_inr"] < 800.0, c_res  # minimal margin (~Rs.645) & far below market!
+            assert len(open_book) == 0 and any(a[0] == "cancel" and a[2] == "oid_canary_99" for a in canary_actions), (open_book, canary_actions)
+
+            hb = eng.build_external_daemon_heartbeat(autotrade_enabled=True, watch_pairs=eng.MTF_TOP4_HIGHBETA, last_autotrade_error="")
+            assert hb.get("last_canary", {}).get("ok") is True, hb
+
+            # 5. v48 Migration restores drifted Staging `eth_solo` / `5.0%` back to `top4_highbeta` / `2.0%` & app.py fallback check
+            eng.save_autotrade_config({
+                "v48_leverage_sync_and_canary_migrated": False,
+                "strategy_tuning": {"mtf_autotrade_universe": "eth_solo", "box_risk_pct": 5.0},
+            })
+            ran48, cfg48 = eng.migrate_v48_leverage_sync_and_live_canary_if_needed()
+            assert ran48 is True and cfg48["strategy_tuning"]["mtf_autotrade_universe"] == "top4_highbeta", cfg48
+            assert cfg48["strategy_tuning"]["box_risk_pct"] == 2.0, cfg48
+            assert eng.migrate_v48_leverage_sync_and_live_canary_if_needed()[0] is False
+
+    with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app48:
+        app_src48 = f_app48.read()
+    assert '_sb_tuning_saved.get("mtf_autotrade_universe", "top4_highbeta")' in app_src48
+    assert '_sb_tuning_saved.get("mtf_autotrade_universe", "eth_solo")' not in app_src48
+
+    print("  -> PASS: v48 2-Step CoinDCX Leverage Sync, Clean Market/Limit Fallback, Safe -35% Live Canary & Staging Top-4 Parity verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -6436,6 +6588,7 @@ if __name__ == "__main__":
     test_42_v45_live_tpsl_split_brain_cancel_and_ast_signature_guard()
     test_43_v46_seven_bugfixes_mtf_ema200_taker_and_box_upgrades()
     test_44_v47_active_sr_reversal_manager_opt2_capital_and_structural_reload()
+    test_45_v48_coindcx_leverage_sync_order_fallback_and_live_canary()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

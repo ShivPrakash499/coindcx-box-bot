@@ -222,7 +222,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 47
+_DAEMON_VERSION = 48
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -279,6 +279,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     coindcx_engine.migrate_v43_dual_autotrade_if_needed()
                     coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
                     coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
+                    coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -1021,9 +1022,10 @@ if _is_staging_env:
     _stg_v43_migrated, _ = coindcx_engine.migrate_v43_dual_autotrade_if_needed()
     _stg_v46_migrated, _ = coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
     _stg_v47_migrated, _ = coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
-    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated:
+    _stg_v48_migrated, _ = coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated:
         st.session_state.pop("bt_multi_strat_mode", None)
-    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated:
+    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated:
         st.session_state.pop("sidebar_box_risk_pct", None)
         st.session_state.pop("sidebar_box_breakout_buf_pct", None)
         st.session_state.pop("sidebar_box_sweep_vol_mult", None)
@@ -1052,11 +1054,12 @@ elif not _is_experiment_env:
     _v43_migrated, _ = coindcx_engine.migrate_v43_dual_autotrade_if_needed()
     _v46_migrated, _ = coindcx_engine.migrate_v46_parity_and_upgrades_if_needed()
     _v47_migrated, _ = coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
-    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated:
+    _v48_migrated, _ = coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
-        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated:
+        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated:
             st.session_state.pop("sidebar_box_risk_pct", None)
             st.session_state.pop("sidebar_box_breakout_buf_pct", None)
             st.session_state.pop("sidebar_box_sweep_vol_mult", None)
@@ -1542,17 +1545,17 @@ if "sidebar_box_funding_filter" not in st.session_state:
 _sb_tuning_saved = strategy_registry.get_strategy_tuning()
 _ui_univ_choices = strategy_registry.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES
 _ui_univ_keys = list(_ui_univ_choices.keys())
-_cur_univ = str(_sb_tuning_saved.get("mtf_autotrade_universe", "eth_solo") or "eth_solo").strip().lower()
+_cur_univ = str(_sb_tuning_saved.get("mtf_autotrade_universe", "top4_highbeta") or "top4_highbeta").strip().lower()
 if _cur_univ not in _ui_univ_keys:
-    _cur_univ = "eth_solo"
+    _cur_univ = "top4_highbeta"
 if st.session_state.get("sidebar_mtf_universe") not in _ui_univ_keys:
     st.session_state["sidebar_mtf_universe"] = _cur_univ
 
 
 def _on_sidebar_mtf_universe_change():
-    _new_u = str(st.session_state.get("sidebar_mtf_universe", "eth_solo") or "eth_solo").strip().lower()
+    _new_u = str(st.session_state.get("sidebar_mtf_universe", "top4_highbeta") or "top4_highbeta").strip().lower()
     if _new_u not in _ui_univ_keys:
-        _new_u = "eth_solo"
+        _new_u = "top4_highbeta"
     _cur_t = dict((coindcx_engine.get_autotrade_config() or {}).get("strategy_tuning") or {})
     _cur_t["mtf_autotrade_universe"] = _new_u
     coindcx_engine.save_autotrade_config({"strategy_tuning": _cur_t}, sync_sheet=True)
@@ -1893,6 +1896,22 @@ with st.sidebar.expander("Watchlist & Tools", expanded=False, icon=":material/tu
                 "profit_tp1_inr": 500.0, "loss_sl_inr": 500.0
             }, return_details=True)
             (st.success if ok else st.error)(msg)
+        if st.button(
+            "Test Live Order Canary (-35% + Auto-Cancel)",
+            icon=":material/verified:",
+            key="btn_run_live_canary_sidebar",
+            use_container_width=True,
+            help="Places a minimal-margin (~₹645 @ 4x) passive BUY limit order -35% below live market price (0% fill risk), verifies CoinDCX leverage sync + order ID, and immediately cancels & verifies 0 open orders.",
+        ):
+            _c_res = coindcx_engine.run_live_order_canary_test()
+            if _c_res.get("ok"):
+                st.success(
+                    f"Canary Verified ({_c_res.get('pair')}): BUY {_c_res.get('quantity')} @ ${_c_res.get('price')} "
+                    f"(-{_c_res.get('discount_pct')}%) • ₹{_c_res.get('margin_inr')} margin @ {_c_res.get('leverage')}x "
+                    f"({_c_res.get('leverage_sync')}) • Cancelled & verified in {_c_res.get('elapsed_ms')}ms!"
+                )
+            else:
+                st.warning(f"Canary Notice: {_c_res.get('error')}")
         _seen_list = coindcx_engine._PERSIST.get("seen_coindcx_ips") or []
         _pinned_ip_str = coindcx_engine._PERSIST.get("pinned_ip") or (", ".join(_seen_list) if _seen_list else "Scanning...")
         _verified_badge = "Verified" if coindcx_engine._PERSIST.get("session_verified") else "Not Allowlisted"
@@ -2974,8 +2993,9 @@ if active_section == "⚡ Signals":
             else strategy_registry.active_autotrade_label()
         )
         _gcp_lead_signals = False
+        _gcp_hb_signals = {}
         if not _is_staging_env and not _is_experiment_env and hasattr(coindcx_engine, "get_cached_external_daemon_status"):
-            _gcp_lead_signals, _ = coindcx_engine.get_cached_external_daemon_status(max_age_sec=240.0, deployment="main")
+            _gcp_lead_signals, _gcp_hb_signals = coindcx_engine.get_cached_external_daemon_status(max_age_sec=240.0, deployment="main")
         _ui_allow_exec = bool(_is_staging_env or not _gcp_lead_signals)
         with st.spinner(f"Scanning live {_scan_lbl} AutoTrade signals..."):
             results = get_cached_signals_scan(
@@ -2985,10 +3005,20 @@ if active_section == "⚡ Signals":
         active_signals = [r for r in results if r.get("signal") and r["signal"].get("signal") not in (None, "NEUTRAL")]
 
         if _gcp_lead_signals and (autotrade_on or box_autotrade_on):
+            _can_hb = (_gcp_hb_signals or {}).get("last_canary") or coindcx_engine._PERSIST.get("last_live_canary")
+            _can_txt = ""
+            if isinstance(_can_hb, dict) and _can_hb.get("ok"):
+                _can_txt = (
+                    f" • Live Canary OK ({_can_hb.get('pair')} @ {_can_hb.get('leverage')}x, "
+                    f"₹{_can_hb.get('margin_inr')} margin, cancel verified)"
+                )
             st.caption(
                 "24/7 GCP VM Daemon is actively leading live AutoTrade execution & TP/SL protection "
-                "(browser UI runs in read-only scan mode to prevent split-brain orders)."
+                f"(browser UI runs in read-only scan mode to prevent split-brain orders){_can_txt}."
             )
+            _gcp_last_err = str((_gcp_hb_signals or {}).get("last_autotrade_error") or "").strip()
+            if _gcp_last_err:
+                st.warning(f"Latest GCP Daemon Order Notice: {_gcp_last_err}", icon=":material/warning:")
 
         # If AutoTrade is ON, no external GCP daemon is leading, and a slot is still free,
         # immediately execute the highest-priority confirmed signal so already-confirmed signals trigger right away!

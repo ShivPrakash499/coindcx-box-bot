@@ -491,7 +491,7 @@ def _get_coindcx_credentials() -> tuple[str, str]:
     return api_key, api_secret
 
 
-_REQUIRED_DAEMON_VERSION = 47
+_REQUIRED_DAEMON_VERSION = 48
 _AUTOTRADE_SHORT_NAME = "MTF V1a"
 _MANUAL_BOX_VERSION = 40
 _MANUAL_SHORT_NAME = "Box Sweep"
@@ -734,6 +734,8 @@ def build_external_daemon_heartbeat(
     status: str = "running",
     commit_sha: str | None = None,
     auto_update_enabled: bool | None = None,
+    last_autotrade_error: str | None = None,
+    last_canary: dict | None = None,
 ) -> dict:
     """Builds a structured heartbeat dict stamped into `_Live_Account_Sync` by the 24/7 external GCP VM daemon."""
     import socket as _sock
@@ -754,6 +756,11 @@ def build_external_daemon_heartbeat(
     }
     if auto_update_enabled is not None:
         hb["auto_update_enabled"] = bool(auto_update_enabled)
+    if last_autotrade_error is not None:
+        hb["last_autotrade_error"] = str(last_autotrade_error or "")[:320]
+    eff_canary = last_canary if isinstance(last_canary, dict) else _PERSIST.get("last_live_canary")
+    if isinstance(eff_canary, dict) and eff_canary:
+        hb["last_canary"] = dict(eff_canary)
     return hb
 
 
@@ -767,6 +774,8 @@ def publish_external_daemon_heartbeat(
     status: str = "running",
     commit_sha: str | None = None,
     auto_update_enabled: bool | None = None,
+    last_autotrade_error: str | None = None,
+    last_canary: dict | None = None,
 ) -> bool:
     """Synchronously publishes live wallet, positions, and external 24/7 daemon heartbeat to `_Live_Account_Sync`."""
     try:
@@ -779,6 +788,8 @@ def publish_external_daemon_heartbeat(
             status=status,
             commit_sha=commit_sha,
             auto_update_enabled=auto_update_enabled,
+            last_autotrade_error=last_autotrade_error,
+            last_canary=last_canary,
         )
         pinned_ip = str(_PERSIST.get("pinned_ip") or os.getenv("COINDCX_STATIC_IP", "") or "")
         return bool(_sl.save_live_account_sync_to_sheet(
@@ -2746,6 +2757,137 @@ def update_coindcx_position_tpsl(position_id: str, tp_price: float = None, sl_pr
         pass
     return False, f"CoinDCX TP/SL Error: {msg}"
 
+
+# Short-TTL cache for pair maximum leverage caps so we never request > max_leverage on CoinDCX
+_PAIR_MAX_LEV_DEFAULTS = {
+    "B-BTC_USDT": 20,
+    "B-ETH_USDT": 20,
+    "B-SOL_USDT": 5,
+    "B-XRP_USDT": 10,
+    "B-DOGE_USDT": 10,
+}
+
+
+def fetch_coindcx_raw_pair_position_record(pair: str, margin_currency: str = "INR") -> dict | None:
+    """
+    Fetches CoinDCX's persistent futures position record for `(pair, margin_currency)` —
+    INCLUDING flat (`active_pos == 0`) records where CoinDCX stores the pair's saved leverage!
+    """
+    if _is_paper_only_env():
+        return None
+    k_now, s_now = _get_coindcx_credentials()
+    if not k_now or not s_now:
+        return None
+    mc = str(margin_currency or "INR").upper()
+    payload = {
+        "page": "1",
+        "size": "100",
+        "margin_currency_short_name": [mc],
+    }
+    res, _ = _send_coindcx_signed_request(
+        "POST",
+        "https://api.coindcx.com/exchange/v1/derivatives/futures/positions",
+        payload,
+        timeout=6.0,
+    )
+    if res is None or res.status_code != 200:
+        return None
+    try:
+        rows = res.json()
+        if isinstance(rows, list):
+            exact = next(
+                (
+                    r for r in rows
+                    if isinstance(r, dict)
+                    and str(r.get("pair") or "") == pair
+                    and str(r.get("margin_currency_short_name") or mc).upper() == mc
+                ),
+                None,
+            )
+            if exact is not None:
+                return exact
+            return next((r for r in rows if isinstance(r, dict) and str(r.get("pair") or "") == pair), None)
+    except Exception:
+        pass
+    return None
+
+
+def sync_coindcx_pair_leverage_before_order(
+    pair: str,
+    desired_leverage: int,
+    margin_currency: str = "INR",
+) -> tuple[int, str]:
+    """
+    v48 Two-Step CoinDCX Pair Leverage Synchronizer:
+      CoinDCX stores a persistent per-pair leverage even when `active_pos == 0` and rejects
+      `POST /orders/create` (`HTTP 422: Order leverage should be same as position leverage`)
+      whenever the order's `leverage` differs from that saved pair record.
+      1. If an active non-zero position already exists on `pair`, returns its exact `pos_lev`
+         so scale-ins/reloads match the live position 100%.
+      2. If `pair` is flat (`active_pos == 0`) and saved `pos_lev != target_lev`, calls
+         `POST /exchange/v1/derivatives/futures/positions/update_leverage` BEFORE `/orders/create`.
+      3. If `update_leverage` is declined (e.g. resting manual order on `pair`), falls back to
+         CoinDCX's saved `pos_lev` so `/orders/create` never fails while preserving coin notional & SL risk.
+    """
+    if _is_paper_only_env():
+        return 0, "paper_only_env"
+    max_cap = int(_PAIR_MAX_LEV_DEFAULTS.get(pair, 20))
+    target_lev = max(1, min(max_cap, int(desired_leverage or 5)))
+    k_now, s_now = _get_coindcx_credentials()
+    if not k_now or not s_now:
+        return target_lev, "no_live_creds"
+
+    mc = str(margin_currency or "INR").upper()
+    rec = fetch_coindcx_raw_pair_position_record(pair, margin_currency=mc)
+    rec_id = ""
+    rec_lev = 0
+    active_qty = 0.0
+    if isinstance(rec, dict):
+        rec_id = str(rec.get("id") or "").strip()
+        try:
+            rec_lev = int(round(float(rec.get("leverage", 0) or 0)))
+        except Exception:
+            rec_lev = 0
+        try:
+            active_qty = abs(float(
+                rec.get("active_pos", 0.0)
+                or rec.get("quantity", 0.0)
+                or rec.get("position_size", 0.0)
+                or 0.0
+            ))
+        except Exception:
+            active_qty = 0.0
+
+    if active_qty > 0 and rec_lev >= 1:
+        return rec_lev, f"matched_active_position_{rec_lev}x"
+    if rec_lev == target_lev and target_lev >= 1:
+        return target_lev, f"already_{target_lev}x"
+
+    upd_url = "https://api.coindcx.com/exchange/v1/derivatives/futures/positions/update_leverage"
+    candidate_payloads = []
+    if rec_id:
+        candidate_payloads.append({"leverage": str(target_lev), "id": rec_id})
+    candidate_payloads.append({
+        "leverage": str(target_lev),
+        "pair": pair,
+        "margin_currency_short_name": mc,
+    })
+    last_err = ""
+    for pl in candidate_payloads:
+        res_u, err_u = _send_coindcx_signed_request("POST", upd_url, pl, timeout=6.0)
+        if res_u is not None and res_u.status_code == 200:
+            return target_lev, f"updated_{rec_lev or 'unset'}x_to_{target_lev}x"
+        if res_u is not None:
+            last_err = f"HTTP {res_u.status_code}: {(res_u.text or '')[:140]}"
+        elif err_u:
+            last_err = str(err_u)[:140]
+
+    if rec_lev >= 1:
+        print(f"[Leverage Sync Fallback] {pair}: update_leverage({target_lev}x) declined ({last_err}); matching saved {rec_lev}x")
+        return rec_lev, f"fallback_saved_{rec_lev}x"
+    return target_lev, f"unverified_{target_lev}x ({last_err})"
+
+
 def place_coindcx_futures_order(
     pair: str,
     side: str,
@@ -2761,7 +2903,7 @@ def place_coindcx_futures_order(
     """
     Executes a real futures order directly on CoinDCX exchange via API.
     Supports market_order or limit_order, leverage multiplier, and optional auto TP/SL attachments.
-    Enforces exchange quantity divisibility, minimum order value, and position leverage matching.
+    Enforces exchange quantity divisibility, minimum order value, and 2-step persistent pair leverage sync.
     """
     if _is_paper_only_env():
         return False, "Blocked on Staging/Experiment (Paper-Only Mode): Live CoinDCX order placement is disabled.", {}
@@ -2777,17 +2919,18 @@ def place_coindcx_futures_order(
             "raw_quantity": quantity
         }
 
-    # Step 2: Auto-sync leverage if an active position already exists for this pair
+    # Step 2 (v48): Two-step CoinDCX pair leverage synchronization (handles BOTH active AND flat active_pos==0 records!)
+    lev_sync_note = ""
     try:
-        active_positions = fetch_coindcx_active_positions()
-        matched_pos = next((p for p in active_positions if p["pair"] == pair), None)
-        if matched_pos and matched_pos.get("leverage"):
-            pos_lev = int(round(float(matched_pos["leverage"])))
-            if int(leverage) != pos_lev:
-                print(f"[Leverage Auto-Sync]: Aligning order leverage from {leverage}x to {pos_lev}x for active position in {pair}")
-                leverage = pos_lev
+        synced_lev, lev_sync_note = sync_coindcx_pair_leverage_before_order(
+            pair=pair,
+            desired_leverage=int(leverage or 5),
+            margin_currency=margin_currency,
+        )
+        if synced_lev >= 1:
+            leverage = int(synced_lev)
     except Exception as e:
-        print(f"[Leverage Check Notice]: {e}")
+        print(f"[Leverage Sync Notice]: {e}")
 
     # Step 3: Check CoinDCX minimum order value (strictly 2,448 INR)
     usd_inr = get_coindcx_live_usdt_inr_rate()
@@ -2814,30 +2957,46 @@ def place_coindcx_futures_order(
                 "ref_price": ref_p
             }
 
-    order_payload = {
-        "side": order_side,
-        "pair": pair,
-        "order_type": order_type,
-        "total_quantity": formatted_qty,
-        "leverage": int(leverage),
-        "margin_currency_short_name": margin_currency.upper(),
-        "notification": "email_notification",
-        "hidden": False,
-        "post_only": False
-    }
+    def _build_order_payload(lev_val: int) -> dict:
+        pl_o = {
+            "side": order_side,
+            "pair": pair,
+            "order_type": order_type,
+            "total_quantity": formatted_qty,
+            "leverage": int(lev_val),
+            "margin_currency_short_name": margin_currency.upper(),
+            "notification": "email_notification",
+        }
+        if order_type == "limit_order":
+            pl_o["price"] = format_order_price(pair, float(price))
+            pl_o["time_in_force"] = "good_till_cancel"
+            pl_o["hidden"] = False
+            pl_o["post_only"] = bool(post_only)
+        return pl_o
 
-    if order_type == "limit_order":
-        if price is None or price <= 0:
-            return False, "Limit order requires a valid price", {}
-        order_payload["price"] = format_order_price(pair, float(price))
-        order_payload["time_in_force"] = "good_till_cancel"
+    if order_type == "limit_order" and (price is None or price <= 0):
+        return False, "Limit order requires a valid price", {}
 
+    order_payload = _build_order_payload(int(leverage))
     body = {
         "timestamp": int(round(time.time() * 1000)),
         "order": order_payload
     }
 
-    res, err = _send_coindcx_signed_request("POST", "https://api.coindcx.com/exchange/v1/derivatives/futures/orders/create", body, timeout=8.0)
+    create_url = "https://api.coindcx.com/exchange/v1/derivatives/futures/orders/create"
+    res, err = _send_coindcx_signed_request("POST", create_url, body, timeout=8.0)
+
+    # In-flight 400/422 leverage-mismatch auto-recovery: read exact saved pair leverage from CoinDCX & retry once!
+    if res is not None and res.status_code in (400, 422) and "leverage" in (res.text or "").lower():
+        rec_retry = fetch_coindcx_raw_pair_position_record(pair, margin_currency=margin_currency)
+        saved_lev = int(round(float((rec_retry or {}).get("leverage", 0) or 0))) if isinstance(rec_retry, dict) else 0
+        if saved_lev >= 1 and saved_lev != int(leverage):
+            leverage = saved_lev
+            lev_sync_note = f"retry_matched_saved_{saved_lev}x"
+            order_payload = _build_order_payload(saved_lev)
+            body = {"timestamp": int(round(time.time() * 1000)), "order": order_payload}
+            res, err = _send_coindcx_signed_request("POST", create_url, body, timeout=8.0)
+
     if res is None:
         return False, f"Connection error: {err or 'Failed to reach CoinDCX server'}", {
             "error_type": "CONNECTION_ERROR",
@@ -2872,6 +3031,8 @@ def place_coindcx_futures_order(
         tpsl_suffix = f" | {tpsl_msg}" if tpsl_msg else ""
         return True, f"Successfully placed {order_side.upper()} order for {formatted_qty} {pair} on CoinDCX! (Order ID: {order_id}){tpsl_suffix}", {
             "order_id": order_id,
+            "leverage_used": int(leverage),
+            "leverage_sync": lev_sync_note,
             "tpsl_attached": tpsl_attached,
             "tpsl_message": tpsl_msg,
             "raw_response": data,
@@ -2889,9 +3050,190 @@ def place_coindcx_futures_order(
         return False, f"CoinDCX API Error ({res.status_code}): {err_msg}", {
             "status_code": res.status_code,
             "error_message": err_msg,
+            "leverage_sync": lev_sync_note,
             "raw_response": raw_json or res.text,
             "request_payload": order_payload
         }
+
+
+def run_live_order_canary_test(
+    preferred_pair: str = "B-XRP_USDT",
+    target_leverage: int = 4,
+    commit_sha: str = "",
+) -> dict:
+    """
+    v48 Safe Live Order Execution & Leverage-Sync Canary:
+      1. Selects an idle pair with 0 open CoinDCX positions, 0 resting open orders, and 0 active trade locks.
+      2. Exercises `sync_coindcx_pair_leverage_before_order` (`POST /positions/update_leverage` -> `4x`)
+         + `place_coindcx_futures_order` using MINIMAL CoinDCX margin (`~₹2,580` notional = `~₹645` margin @ `4x`)
+         at a far-out-of-market passive BUY limit price **-35% below live market price** (guaranteed non-executable).
+      3. Immediately cancels the resting order inside `finally:` and verifies via `fetch_coindcx_open_orders`
+         that `order_id` is 100% removed from CoinDCX's open order book.
+    """
+    t0 = time.time()
+    now_ist = datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST")
+    sha_now = str(commit_sha or get_git_commit_sha(short=True) or "").strip()
+    out = {
+        "ok": False,
+        "skipped": False,
+        "ts": round(t0, 2),
+        "ts_ist": now_ist,
+        "commit_sha": sha_now,
+        "daemon_version": int(_REQUIRED_DAEMON_VERSION),
+        "pair": "",
+        "side": "BUY",
+        "price": 0.0,
+        "live_price": 0.0,
+        "discount_pct": 0.0,
+        "quantity": 0.0,
+        "leverage": int(target_leverage or 4),
+        "leverage_sync": "",
+        "notional_inr": 0.0,
+        "margin_inr": 0.0,
+        "order_id": "",
+        "cancel_verified": False,
+        "elapsed_ms": 0,
+        "error": "",
+    }
+    if _is_paper_only_env():
+        out["skipped"] = True
+        out["error"] = "Skipped on Staging/Experiment (Paper-Only Mode)."
+        return out
+    k_now, s_now = _get_coindcx_credentials()
+    if not k_now or not s_now:
+        out["error"] = "CoinDCX API credentials not configured."
+        return out
+
+    live_pos = _fetch_coindcx_active_positions_sync(return_none_on_error=True)
+    if live_pos is None:
+        out["error"] = "Could not verify live CoinDCX positions before canary."
+        return out
+    open_ords = fetch_coindcx_open_orders(return_none_on_error=True)
+    if open_ords is None:
+        out["error"] = "Could not verify live CoinDCX open orders before canary."
+        return out
+    wallet = fetch_coindcx_futures_balance() or {}
+    avail_inr = float(wallet.get("available_inr", 0.0) or 0.0)
+
+    busy_pairs = {str(p.get("pair")) for p in live_pos if isinstance(p, dict) and p.get("pair")}
+    busy_pairs |= {str(o.get("pair")) for o in open_ords if isinstance(o, dict) and o.get("pair")}
+    busy_pairs |= {
+        str((v or {}).get("pair") or str(k).split("::")[0])
+        for k, v in _get_active_locks_map().items()
+        if isinstance(v, dict) and bool(v.get("is_live_exchange", False))
+    }
+
+    candidates = []
+    for p_c in (preferred_pair, "B-XRP_USDT", "B-DOGE_USDT", "B-ETH_USDT", "B-SOL_USDT"):
+        if p_c and p_c not in candidates and p_c not in busy_pairs:
+            candidates.append(p_c)
+    if not candidates:
+        out["skipped"] = True
+        out["error"] = "All candidate coins currently have active live positions/orders; skipping canary."
+        return out
+
+    pair = candidates[0]
+    out["pair"] = pair
+    tk = fetch_live_ticker(pair) or {}
+    live_px = float(tk.get("last_price", 0.0) or 0.0)
+    if live_px <= 0:
+        out["error"] = f"Live ticker unavailable for {pair}."
+        return out
+    u_inr = max(50.0, float(get_coindcx_live_usdt_inr_rate() or 106.0))
+    max_pair_lev = int(_PAIR_MAX_LEV_DEFAULTS.get(pair, 10))
+    # Use target_leverage (default 4x to verify v48 Option-2 leverage sync); step up to max_pair_lev if free margin is tight
+    req_lev = max(2, min(max_pair_lev, int(target_leverage or 4)))
+    if 0 < avail_inr < (2700.0 / req_lev) and max_pair_lev > req_lev:
+        req_lev = max_pair_lev
+
+    # Far-away passive BUY limit price: 35% below current market (strictly within CoinDCX min_price/multiplier_down collar, 0% fill risk)
+    canary_px = format_order_price(pair, live_px * 0.65)
+    if canary_px <= 0 or canary_px >= live_px * 0.80:
+        out["error"] = f"Invalid canary limit price ${canary_px} vs live ${live_px}."
+        return out
+
+    spec = get_pair_lot_spec(pair)
+    step_q = float(spec.get("step_size", 0.1) or 0.1)
+    raw_q = (2580.0 / u_inr) / canary_px
+    canary_qty = format_order_quantity(pair, raw_q)
+    while (canary_qty * canary_px * u_inr) < 2520.0:
+        canary_qty = format_order_quantity(pair, canary_qty + step_q)
+
+    notional_inr = canary_qty * canary_px * u_inr
+    est_margin_inr = notional_inr / max(1, req_lev)
+    if avail_inr > 0 and avail_inr < est_margin_inr * 1.05:
+        out["skipped"] = True
+        out["error"] = f"Available free margin ₹{avail_inr:,.0f} < minimal canary margin ₹{est_margin_inr:,.0f}."
+        return out
+
+    out.update({
+        "live_price": live_px,
+        "price": canary_px,
+        "discount_pct": round((1.0 - canary_px / live_px) * 100.0, 1),
+        "quantity": canary_qty,
+        "notional_inr": round(notional_inr, 2),
+    })
+
+    oid = ""
+    ok_place = False
+    try:
+        ok_place, msg_place, extra_place = place_coindcx_futures_order(
+            pair=pair,
+            side="BUY",
+            quantity=canary_qty,
+            leverage=req_lev,
+            order_type="limit_order",
+            price=canary_px,
+            margin_currency="INR",
+            post_only=False,
+        )
+        eff_lev = int((extra_place or {}).get("leverage_used") or req_lev)
+        out["leverage"] = eff_lev
+        out["leverage_sync"] = str((extra_place or {}).get("leverage_sync") or "")
+        out["margin_inr"] = round(notional_inr / max(1, eff_lev), 2)
+        if ok_place:
+            oid = str((extra_place or {}).get("order_id") or "").strip()
+            out["order_id"] = oid
+        else:
+            out["error"] = str(msg_place)[:260]
+    finally:
+        if ok_place or oid:
+            for _attempt in range(3):
+                if oid and oid != "CONFIRMED":
+                    cancel_coindcx_open_entry_orders(pair, order_id=oid)
+                else:
+                    # Fallback if CoinDCX returned no id string: cancel only our exact canary price order
+                    cur_oo = fetch_coindcx_open_orders(return_none_on_error=True) or []
+                    for _o in cur_oo:
+                        if (
+                            str(_o.get("pair")) == pair
+                            and str(_o.get("side", "")).lower() == "buy"
+                            and abs(float(_o.get("price", 0.0) or 0.0) - canary_px) <= max(1e-6, canary_px * 0.002)
+                            and _o.get("id")
+                        ):
+                            cancel_coindcx_open_entry_orders(pair, order_id=str(_o["id"]))
+                rem_oo = fetch_coindcx_open_orders(return_none_on_error=True)
+                if isinstance(rem_oo, list):
+                    still_there = any(
+                        (oid and oid != "CONFIRMED" and str(o.get("id")) == oid)
+                        or (
+                            str(o.get("pair")) == pair
+                            and str(o.get("side", "")).lower() == "buy"
+                            and abs(float(o.get("price", 0.0) or 0.0) - canary_px) <= max(1e-6, canary_px * 0.002)
+                        )
+                        for o in rem_oo
+                    )
+                    if not still_there:
+                        out["cancel_verified"] = True
+                        break
+                time.sleep(0.35)
+            if not out["cancel_verified"] and not out["error"]:
+                out["error"] = f"Canary order {oid} cancel verification still pending!"
+
+    out["ok"] = bool(ok_place and out["cancel_verified"])
+    out["elapsed_ms"] = int(round((time.time() - t0) * 1000))
+    _PERSIST["last_live_canary"] = dict(out)
+    return out
 
 def get_current_session_info(dt: datetime = None) -> dict:
     """
@@ -5226,6 +5568,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "v43_dual_autotrade_migrated",
     "v46_parity_and_upgrades_migrated",
     "v47_active_manager_opt2_migrated",
+    "v48_leverage_sync_and_canary_migrated",
     "mtf_sl_streak_state",
     "max_concurrent_trades",
     "daily_profit_target_pct",
@@ -6079,6 +6422,30 @@ def migrate_v47_active_manager_and_capital_opt2_if_needed() -> tuple[bool, dict]
     updates = {
         "strategy_tuning": cur_tuning,
         "v47_active_manager_opt2_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
+def migrate_v48_leverage_sync_and_live_canary_if_needed() -> tuple[bool, dict]:
+    """
+    One-time idempotent v48 migration ensuring 100% Main/Staging AutoTrade Coin Scope & Box Risk parity:
+      - Restores `mtf_autotrade_universe = "top4_highbeta"` and `box_risk_pct = 2.0` on Staging/Main
+        where legacy UI fallback had drifted Staging to `eth_solo` / `5.0%`.
+      - Strictly preserves `enabled`, `box_autotrade_enabled`, `paper_autotrade_enabled`,
+        `manual_trade_enabled`, custom margin, leverage, and all open live/paper `active_trade_locks`.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if cfg.get("v48_leverage_sync_and_canary_migrated"):
+        return False, cfg
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    cur_tuning["mtf_autotrade_universe"] = "top4_highbeta"
+    if float(cur_tuning.get("box_risk_pct", 2.0) or 2.0) == 5.0:
+        cur_tuning["box_risk_pct"] = 2.0
+    updates = {
+        "strategy_tuning": cur_tuning,
+        "v48_leverage_sync_and_canary_migrated": True,
     }
     return True, save_autotrade_config(updates, sync_sheet=True)
 
@@ -10432,6 +10799,8 @@ def execute_autotrade_two_entry_signal(
                 post_only=False,
             )
             if ok1:
+                eff_mkt_lev = int((extra1 or {}).get("leverage_used") or lev)
+                eff_mkt_m = round((margin_inr * lev) / max(1, eff_mkt_lev), 2) if eff_mkt_lev != lev else margin_inr
                 e1_order_id = str((extra1 or {}).get("order_id") or (extra1 or {}).get("id") or "")
                 sync_ok, sync_msg, sync_details = sync_full_2entry_runner_to_position(
                     pair=pair,
@@ -10441,8 +10810,8 @@ def execute_autotrade_two_entry_signal(
                     tp1_px=tp1_px,
                     tp2_px=tp2_px,
                     sl_px=sl_px,
-                    total_margin_inr=margin_inr,
-                    leverage=lev,
+                    total_margin_inr=eff_mkt_m,
+                    leverage=eff_mkt_lev,
                     usd_inr=u_inr,
                     strategy_id=sig_strat_id,
                     single_tp_only=False,
@@ -10457,8 +10826,8 @@ def execute_autotrade_two_entry_signal(
                         tp1_px=tp1_px,
                         tp2_px=tp2_px,
                         sl_px=sl_px,
-                        total_margin_inr=margin_inr,
-                        leverage=lev,
+                        total_margin_inr=eff_mkt_m,
+                        leverage=eff_mkt_lev,
                         usd_inr=u_inr,
                         strategy_id=sig_strat_id,
                         single_tp_only=False,
@@ -10473,8 +10842,8 @@ def execute_autotrade_two_entry_signal(
                         tp1=tp1_px,
                         tp2=tp2_px,
                         entry2_sweep=0.0,
-                        margin_inr=margin_inr,
-                        leverage=lev,
+                        margin_inr=eff_mkt_m,
+                        leverage=eff_mkt_lev,
                         qty1=qty1,
                         qty2=0.0,
                         mode="App/API Live MTF Taker (TP/SL Pending Retry)",
@@ -10497,7 +10866,24 @@ def execute_autotrade_two_entry_signal(
                     "lock": lock_obj,
                     "mtf_taker_market": True,
                 }
-            return False, f"CoinDCX Live MTF Market AutoTrade Error on {pair}: {msg1}", {"entry1_order": extra1}
+            # v48 Resilience: if CoinDCX rejects `market_order` (e.g. market-order liquidity collar / HTTP 4xx),
+            # fall back automatically to the proven `limit_order` lifecycle below instead of dropping the trade!
+            if "401" in str(msg1 or "") or "Connection error" in str(msg1 or ""):
+                return False, f"CoinDCX Live MTF Market AutoTrade Error on {pair}: {msg1}", {"entry1_order": extra1}
+            _fb_tk = fetch_live_ticker(pair)
+            _fb_px = compute_maker_limit_entry_price(
+                pair=pair,
+                direction=norm_dir,
+                desired_entry_px=entry1_px,
+                live_ticker=_fb_tk,
+                nudge_ticks=0,
+                sl_px=sl_px,
+                entry2_px=0.0,
+                tp1_px=tp1_px,
+            )
+            if _fb_px > 0:
+                entry1_px = _fb_px
+                _cap_note = f"{_cap_note} | Limit Fallback after Market reject ({str(msg1)[:80]})".strip(" |")
 
         # Leg 1: Entry 1 (100% Slot Margin = qty1) as a Maker Limit Order for Box / Fixed R:R / EMA setups
         ok1, msg1, extra1 = place_coindcx_futures_order(
@@ -13069,6 +13455,12 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "calculate_daily_box_levels": calculate_daily_box_levels,
             "migrate_v46_parity_and_upgrades_if_needed": migrate_v46_parity_and_upgrades_if_needed,
             "migrate_v47_active_manager_and_capital_opt2_if_needed": migrate_v47_active_manager_and_capital_opt2_if_needed,
+            "migrate_v48_leverage_sync_and_live_canary_if_needed": migrate_v48_leverage_sync_and_live_canary_if_needed,
+            "fetch_coindcx_raw_pair_position_record": fetch_coindcx_raw_pair_position_record,
+            "sync_coindcx_pair_leverage_before_order": sync_coindcx_pair_leverage_before_order,
+            "run_live_order_canary_test": run_live_order_canary_test,
+            "build_external_daemon_heartbeat": build_external_daemon_heartbeat,
+            "publish_external_daemon_heartbeat": publish_external_daemon_heartbeat,
             "_load_mtf_coin_frames": _load_mtf_coin_frames,
             "_simulate_mtf_sync_portfolio": _simulate_mtf_sync_portfolio,
             "run_strategy_backtest": run_strategy_backtest,

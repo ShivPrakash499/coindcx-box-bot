@@ -87,3 +87,11 @@
   C:\coindcx_box_bot\.venv\Scripts\python.exe C:\coindcx_box_bot\test_smoke.py
   ```
 - All checks in [`test_smoke.py`](file:///C:/coindcx_box_bot/test_smoke.py) must pass with `0` errors.
+
+---
+
+## 10. Mandatory Live Order Connectivity & Leverage Canary on `main` (`run_live_order_canary_test`)
+- Whenever deploying live order execution, leverage, or strategy updates to `main`, **always verify live CoinDCX order connectivity end-to-end** using [`run_live_order_canary_test()`](file:///Users/shivprakash/.gemini/antigravity/scratch/coindcx-box-bot/coindcx_engine.py) (`signal_scanner.py --canary` / automatic GCP VM startup canary stamped in `_Live_Account_Sync.daemon_heartbeat.last_canary`):
+  - Uses **minimal margin** (`~₹2,580` notional = `~₹645` margin @ `4x`) on an idle coin (`0` open position, `0` resting orders).
+  - Places a passive `BUY` `limit_order` **`-35%` below live market price** (guaranteed non-executable) after syncing pair leverage via `/positions/update_leverage`.
+  - Immediately cancels the order and verifies `cancel_verified = True` (`0` open orders remaining on CoinDCX).

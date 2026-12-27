@@ -35,6 +35,8 @@ except Exception:
 _STOP_REQUESTED = False
 _AUTO_UPDATE_INTERVAL_SEC = 300.0
 _FAILED_UPDATE_SHAS: set[str] = set()
+_LAST_DAEMON_AUTOTRADE_ERR: str = ""
+_LAST_DAEMON_CANARY: dict | None = None
 _COMPILE_CHECK_FILES = (
     "signal_scanner.py",
     "coindcx_engine.py",
@@ -231,6 +233,7 @@ def run_one_cycle(
             eng.migrate_v43_dual_autotrade_if_needed()
             eng.migrate_v46_parity_and_upgrades_if_needed()
             eng.migrate_v47_active_manager_and_capital_opt2_if_needed()
+            eng.migrate_v48_leverage_sync_and_live_canary_if_needed()
 
         # 4. Resolve AutoTrade parameters (MTF V1a + optional Box Sweep AutoTrade)
         auto_cfg = eng.get_autotrade_config()
@@ -276,11 +279,17 @@ def run_one_cycle(
             strategy_ids=_scan_strat_ids,
             autotrade=_auto_flag,
         ) or []
+        global _LAST_DAEMON_AUTOTRADE_ERR
         summary["signals_processed"] = len(res)
         for r in res:
             sig = r.get("signal") or {}
             tag = f"{sig.get('signal', '?')} ({sig.get('strategy_name', sig.get('strategy_id', 'box_theory'))})"
             print(f"[{now_ist}] {r.get('pair', '?')} {tag} -> {r.get('message', '')}", flush=True)
+            if r.get("autotraded"):
+                _LAST_DAEMON_AUTOTRADE_ERR = ""
+            elif r.get("autotrade_error"):
+                _LAST_DAEMON_AUTOTRADE_ERR = f"[{now_ist}] {r.get('pair', '?')}: {r.get('autotrade_error')}"
+        summary["last_autotrade_error"] = _LAST_DAEMON_AUTOTRADE_ERR
 
         # 6. Optional v40 Hardened Box Sweep Manual Trade signal alerts (NEVER AutoTraded)
         if (
@@ -310,6 +319,8 @@ def run_one_cycle(
                 watch_pairs=watch_pairs,
                 status="running",
                 auto_update_enabled=bool(auto_cfg.get("gcp_daemon_auto_update", True)),
+                last_autotrade_error=_LAST_DAEMON_AUTOTRADE_ERR,
+                last_canary=_LAST_DAEMON_CANARY,
             )
     except Exception as exc:
         summary["error"] = str(exc)
@@ -331,12 +342,28 @@ def main():
     ap.add_argument("--deployment", type=str, default=os.getenv("APP_DEPLOYMENT_ID", "main"), help="Deployment ID in _AutoTrade_State (default: main)")
     ap.add_argument("--host-label", type=str, default=os.getenv("DAEMON_HOST_LABEL", "gcp_vm"), help="Heartbeat host label (default: gcp_vm)")
     ap.add_argument("--direct-egress", action="store_true", help="Connect directly to api.coindcx.com (use when running on allowlisted GCP VM 35.230.95.39)")
+    ap.add_argument("--canary", action="store_true", help="Run a one-shot minimal-margin far-limit (-35%) live CoinDCX order + auto-cancel canary and exit")
     ap.add_argument("--pairs", nargs="*", default=None, help="Optional override list of pairs")
     args = ap.parse_args()
 
     os.environ["APP_DEPLOYMENT_ID"] = str(args.deployment or "main").strip()
-    if args.direct_egress or (args.daemon and not os.getenv("COINDCX_PROXY_URL")):
+    if args.direct_egress or ((args.daemon or args.canary) and not os.getenv("COINDCX_PROXY_URL")):
         os.environ["COINDCX_DIRECT_EGRESS"] = "1"
+
+    if args.canary:
+        import json as _json_c
+        canary_res = eng.run_live_order_canary_test()
+        print(_json_c.dumps(canary_res, indent=2), flush=True)
+        if not args.dry_run and not eng.is_staging_environment():
+            eng.publish_external_daemon_heartbeat(
+                host=args.host_label,
+                deployment=os.environ["APP_DEPLOYMENT_ID"],
+                autotrade_enabled=bool(eng.get_autotrade_config().get("enabled", False)),
+                watch_pairs=list(eng.MTF_TOP4_HIGHBETA),
+                status="running",
+                last_canary=canary_res,
+            )
+        sys.exit(0 if (canary_res.get("ok") or canary_res.get("skipped")) else 1)
 
     signal.signal(signal.SIGTERM, _handle_stop_signal)
     signal.signal(signal.SIGINT, _handle_stop_signal)
@@ -351,6 +378,21 @@ def main():
     cycle_num = 0
     last_update_check_ts = 0.0
     restarting_for_update = False
+    global _LAST_DAEMON_CANARY
+    if args.daemon and not args.dry_run and os.environ["APP_DEPLOYMENT_ID"] == "main" and not eng.is_staging_environment():
+        try:
+            _LAST_DAEMON_CANARY = eng.run_live_order_canary_test()
+            print(
+                f"[GCP Startup Canary] ok={_LAST_DAEMON_CANARY.get('ok')} skipped={_LAST_DAEMON_CANARY.get('skipped')} "
+                f"pair={_LAST_DAEMON_CANARY.get('pair')} px=${_LAST_DAEMON_CANARY.get('price')} "
+                f"lev={_LAST_DAEMON_CANARY.get('leverage')}x ({_LAST_DAEMON_CANARY.get('leverage_sync')}) "
+                f"margin=₹{_LAST_DAEMON_CANARY.get('margin_inr')} cancel_verified={_LAST_DAEMON_CANARY.get('cancel_verified')} "
+                f"err={_LAST_DAEMON_CANARY.get('error')}",
+                flush=True,
+            )
+        except Exception as _can_err:
+            print(f"[GCP Startup Canary Notice]: {_can_err}", flush=True)
+
     while not _STOP_REQUESTED:
         cycle_num += 1
         t0 = time.time()
