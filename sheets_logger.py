@@ -975,6 +975,13 @@ def save_live_account_sync_to_sheet(
             else (dict(existing_payload["daemon_heartbeat"]) if isinstance(existing_payload.get("daemon_heartbeat"), dict) else None)
         )
 
+        prev_verified_canary = existing_payload.get("last_verified_canary")
+        new_can = (eff_hb or {}).get("last_canary") if isinstance(eff_hb, dict) else None
+        if isinstance(new_can, dict) and (new_can.get("ok") or str((eff_hb or {}).get("host", "")) == "streamlit_main"):
+            eff_verified_canary = dict(new_can)
+        else:
+            eff_verified_canary = prev_verified_canary if isinstance(prev_verified_canary, dict) else None
+
         now_ts = _time.time()
         ist_str = _dt.now(_IST).strftime("%Y-%m-%d %H:%M:%S IST")
         payload = {
@@ -984,6 +991,10 @@ def save_live_account_sync_to_sheet(
             "wallet": eff_wallet,
             "positions": eff_positions if isinstance(eff_positions, list) else [],
         }
+        if isinstance(eff_verified_canary, dict):
+            payload["last_verified_canary"] = eff_verified_canary
+            if isinstance(eff_hb, dict) and not (isinstance(eff_hb.get("last_canary"), dict) and eff_hb["last_canary"].get("ok")):
+                eff_hb["last_canary"] = eff_verified_canary
         if isinstance(eff_hb, dict):
             payload["daemon_heartbeat"] = eff_hb
         headers = ["Live_Account_JSON", "Static_Proxy_URL", "Updated_IST", "Pinned_IP"]

@@ -695,8 +695,8 @@ def _trigger_bg_sheet_account_publish(wallet_data: dict | None = None, positions
             real_k = str((_get_coindcx_credentials()[0] or "")).strip()
             if len(real_k) >= 16 and not is_staging_environment() and not is_experiment_environment():
                 cur_sha = get_git_commit_sha(short=True) or f"v{_REQUIRED_DAEMON_VERSION}"
-                if _PERSIST.get("auto_canary_sha") != cur_sha:
-                    _PERSIST["auto_canary_sha"] = cur_sha
+                if _PERSIST.get("auto_canary_sha_v2") != cur_sha:
+                    _PERSIST["auto_canary_sha_v2"] = cur_sha
                     c_res = run_live_order_canary_test(commit_sha=cur_sha)
                     if isinstance(c_res, dict) and (c_res.get("ok") or not c_res.get("skipped")):
                         hb_can = build_external_daemon_heartbeat(
@@ -779,7 +779,7 @@ def build_external_daemon_heartbeat(
         hb["auto_update_enabled"] = bool(auto_update_enabled)
     if last_autotrade_error is not None:
         hb["last_autotrade_error"] = str(last_autotrade_error or "")[:320]
-    eff_canary = last_canary if isinstance(last_canary, dict) else _PERSIST.get("last_live_canary")
+    eff_canary = last_canary if isinstance(last_canary, dict) else (_PERSIST.get("last_live_canary") if direct_auth_ok else None)
     if isinstance(eff_canary, dict) and eff_canary:
         hb["last_canary"] = dict(eff_canary)
     return hb
