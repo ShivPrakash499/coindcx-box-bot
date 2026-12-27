@@ -6529,6 +6529,16 @@ def test_45_v48_coindcx_leverage_sync_order_fallback_and_live_canary():
                 oo_res = eng.fetch_coindcx_open_orders(return_none_on_error=True)
             assert isinstance(oo_res, list) and len(oo_res) == 1 and oo_res[0]["id"] == "oo_inr_1", (oo_res, oo_fb_calls)
 
+            # 4c. Degraded GCP VM auth (`status="degraded_auth"` / `direct_auth_ok=False`) MUST auto-failover to Streamlit Cloud `main`!
+            with patch.object(sl, "load_live_account_sync_from_sheet", return_value={
+                "daemon_heartbeat": {
+                    "host": "gcp_vm", "deployment": "main", "status": "degraded_auth",
+                    "direct_auth_ok": False, "ts": time.time(),
+                }
+            }):
+                act_deg, hb_deg = eng.is_external_daemon_active(max_age_sec=240.0, deployment="main")
+            assert act_deg is False and hb_deg.get("status") == "degraded_auth", (act_deg, hb_deg)
+
             # 5. v48 Migration restores drifted Staging `eth_solo` / `5.0%` back to `top4_highbeta` / `2.0%` & app.py fallback check
             eng.save_autotrade_config({
                 "v48_leverage_sync_and_canary_migrated": False,

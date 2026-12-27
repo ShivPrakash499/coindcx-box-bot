@@ -250,6 +250,28 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                         coindcx_engine._fetch_coindcx_active_positions_sync()
                     if not _gcp_daemon_active:
                         coindcx_engine._trigger_bg_sheet_account_publish()
+                        # One-time per-commit live CoinDCX order + auto-cancel canary when Streamlit Cloud `main` leads
+                        _cur_sha_w = coindcx_engine.get_git_commit_sha(short=True) or f"v{daemon_version}"
+                        if (
+                            coindcx_engine._PERSIST.get("session_verified")
+                            and not coindcx_engine._PERSIST.get("using_sheet_bridge")
+                            and coindcx_engine._PERSIST.get("streamlit_canary_sha") != _cur_sha_w
+                        ):
+                            coindcx_engine._PERSIST["streamlit_canary_sha"] = _cur_sha_w
+                            _st_can = coindcx_engine.run_live_order_canary_test(commit_sha=_cur_sha_w)
+                            if _st_can.get("ok") or not _st_can.get("skipped"):
+                                coindcx_engine.publish_external_daemon_heartbeat(
+                                    wallet_data=coindcx_engine._WALLET_BALANCE_CACHE.get("data"),
+                                    positions_data=coindcx_engine._ACTIVE_POSITIONS_CACHE.get("data"),
+                                    host="streamlit_main",
+                                    deployment="main",
+                                    autotrade_enabled=bool(coindcx_engine.get_autotrade_config().get("enabled", False)),
+                                    watch_pairs=list(coindcx_engine.MTF_TOP4_HIGHBETA),
+                                    status="running_failover",
+                                    commit_sha=_cur_sha_w,
+                                    last_canary=_st_can,
+                                    direct_auth_ok=True,
+                                )
                 if signal_monitor and not _is_exp_worker:
                     if _gcp_daemon_active:
                         # External 24/7 GCP VM daemon is active and leading AutoTrade on main;
@@ -3019,6 +3041,14 @@ if active_section == "⚡ Signals":
             _gcp_last_err = str((_gcp_hb_signals or {}).get("last_autotrade_error") or "").strip()
             if _gcp_last_err:
                 st.warning(f"Latest GCP Daemon Order Notice: {_gcp_last_err}", icon=":material/warning:")
+        elif (not _is_staging_env) and (not _is_experiment_env) and (autotrade_on or box_autotrade_on):
+            _can_st = (_gcp_hb_signals or {}).get("last_canary") or coindcx_engine._PERSIST.get("last_live_canary")
+            if isinstance(_can_st, dict) and _can_st.get("ok"):
+                st.caption(
+                    f"Streamlit Cloud Main Daemon actively leading (warm failover) • "
+                    f"Live Order Canary Verified ({_can_st.get('pair')} BUY @ ${_can_st.get('price')} / -{_can_st.get('discount_pct')}%, "
+                    f"₹{_can_st.get('margin_inr')} margin @ {_can_st.get('leverage')}x, cancel verified)."
+                )
 
         # If AutoTrade is ON, no external GCP daemon is leading, and a slot is still free,
         # immediately execute the highest-priority confirmed signal so already-confirmed signals trigger right away!

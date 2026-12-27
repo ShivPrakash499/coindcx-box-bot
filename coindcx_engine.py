@@ -736,6 +736,7 @@ def build_external_daemon_heartbeat(
     auto_update_enabled: bool | None = None,
     last_autotrade_error: str | None = None,
     last_canary: dict | None = None,
+    direct_auth_ok: bool = True,
 ) -> dict:
     """Builds a structured heartbeat dict stamped into `_Live_Account_Sync` by the 24/7 external GCP VM daemon."""
     import socket as _sock
@@ -751,6 +752,7 @@ def build_external_daemon_heartbeat(
         "updated_ist": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
         "pid": int(os.getpid()),
         "status": str(status or "running"),
+        "direct_auth_ok": bool(direct_auth_ok),
         "autotrade_enabled": bool(autotrade_enabled),
         "watch_pairs": list(watch_pairs or []),
     }
@@ -776,6 +778,7 @@ def publish_external_daemon_heartbeat(
     auto_update_enabled: bool | None = None,
     last_autotrade_error: str | None = None,
     last_canary: dict | None = None,
+    direct_auth_ok: bool = True,
 ) -> bool:
     """Synchronously publishes live wallet, positions, and external 24/7 daemon heartbeat to `_Live_Account_Sync`."""
     try:
@@ -790,12 +793,16 @@ def publish_external_daemon_heartbeat(
             auto_update_enabled=auto_update_enabled,
             last_autotrade_error=last_autotrade_error,
             last_canary=last_canary,
+            direct_auth_ok=direct_auth_ok,
         )
         pinned_ip = str(_PERSIST.get("pinned_ip") or os.getenv("COINDCX_STATIC_IP", "") or "")
+        # Never overwrite verified Sheet wallet/positions with a Sheet-bridge echo when direct_auth_ok is False!
+        eff_w = (wallet_data if isinstance(wallet_data, dict) else _WALLET_BALANCE_CACHE.get("data")) if direct_auth_ok else None
+        eff_p = (positions_data if isinstance(positions_data, list) else _ACTIVE_POSITIONS_CACHE.get("data")) if direct_auth_ok else None
         return bool(_sl.save_live_account_sync_to_sheet(
-            wallet=wallet_data if isinstance(wallet_data, dict) else _WALLET_BALANCE_CACHE.get("data"),
-            positions=positions_data if isinstance(positions_data, list) else _ACTIVE_POSITIONS_CACHE.get("data"),
-            pinned_ip=pinned_ip,
+            wallet=eff_w,
+            positions=eff_p,
+            pinned_ip=pinned_ip if direct_auth_ok else "",
             daemon_heartbeat=hb,
         ))
     except Exception as _hb_e:
@@ -825,12 +832,14 @@ def is_external_daemon_active(
         hb_host = str(hb.get("host") or "").strip().lower()
         hb_dep = str(hb.get("deployment") or "").strip().lower()
         hb_status = str(hb.get("status") or "running").strip().lower()
+        hb_auth_ok = bool(hb.get("direct_auth_ok", True))
         hb_ts = float(hb.get("ts", 0.0) or 0.0)
         age = time.time() - hb_ts
         is_fresh = (
             hb_host == "gcp_vm"
             and hb_dep == str(deployment or "main").strip().lower()
-            and hb_status != "stopped"
+            and hb_status not in ("stopped", "degraded_auth")
+            and hb_auth_ok
             and hb_ts > 0
             and -60.0 <= age <= float(max_age_sec)
         )
@@ -857,12 +866,14 @@ def get_cached_external_daemon_status(max_age_sec: float = 240.0, deployment: st
         hb_host = str(hb.get("host") or "").strip().lower()
         hb_dep = str(hb.get("deployment") or "").strip().lower()
         hb_status = str(hb.get("status") or "running").strip().lower()
+        hb_auth_ok = bool(hb.get("direct_auth_ok", True))
         hb_ts = float(hb.get("ts", 0.0) or 0.0)
         age = time.time() - hb_ts
         is_fresh = (
             hb_host == "gcp_vm"
             and hb_dep == str(deployment or "main").strip().lower()
-            and hb_status != "stopped"
+            and hb_status not in ("stopped", "degraded_auth")
+            and hb_auth_ok
             and hb_ts > 0
             and -60.0 <= age <= float(max_age_sec)
         )

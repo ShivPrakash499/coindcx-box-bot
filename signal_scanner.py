@@ -202,6 +202,7 @@ def run_one_cycle(
         # 2. Refresh live CoinDCX Futures wallet & open positions synchronously (Main live only)
         wallet_data = None
         positions_data = None
+        direct_auth_ok = True
         if not dry_run:
             if eng.is_staging_environment():
                 wallet_data = eng.get_paper_wallet_snapshot()
@@ -211,7 +212,13 @@ def run_one_cycle(
             else:
                 wallet_data = eng._fetch_coindcx_futures_balance_sync()
                 positions_data = eng._fetch_coindcx_active_positions_sync(return_none_on_error=True)
-                summary["wallet_live"] = bool(isinstance(wallet_data, dict) and wallet_data.get("is_live_api"))
+                direct_auth_ok = bool(
+                    isinstance(wallet_data, dict)
+                    and wallet_data.get("is_live_api")
+                    and (not eng._PERSIST.get("using_sheet_bridge"))
+                    and ("Synced via" not in str(wallet_data.get("source") or ""))
+                )
+                summary["wallet_live"] = direct_auth_ok
                 summary["open_positions"] = len(positions_data) if isinstance(positions_data, list) else -1
 
         # 3. Apply idempotent migrations (keeps headless daemon aligned with Streamlit UI)
@@ -254,7 +261,7 @@ def run_one_cycle(
             watch_pairs = eng.get_high_volatility_watchlist(top_n=12)
         _auto_flag = (
             False
-            if dry_run
+            if (dry_run or (not _is_stg and not direct_auth_ok))
             else (
                 bool(auto_cfg.get("paper_autotrade_enabled", True))
                 if _is_stg
@@ -309,18 +316,44 @@ def run_one_cycle(
             summary["manual_signals"] = len(m_res)
 
         # 7. Publish live account snapshot + GCP daemon heartbeat lease to `_Live_Account_Sync`
+        #    CRITICAL: If direct CoinDCX auth failed on this VM (`not direct_auth_ok`, e.g. stale VM `.env` key),
+        #    yield leadership (`status="degraded_auth"`, `direct_auth_ok=False`) so Streamlit Cloud `main`
+        #    (with valid `st.secrets` key via Static IP Proxy) takes over live order execution immediately!
         if publish_heartbeat and not dry_run and not _is_stg:
+            if not direct_auth_ok:
+                _k_pref = str((wallet_data or {}).get("_key_prefix") or (eng._get_coindcx_credentials()[0] or "")[:8])
+                _hb_status = "degraded_auth"
+                _hb_err = (
+                    f"GCP VM .env API key ({_k_pref}...) returned HTTP 401 on CoinDCX — "
+                    f"auto-failed over live execution to Streamlit Cloud main."
+                )
+                # Do NOT overwrite a verified `ok: true` canary from Streamlit Cloud with a 401 VM canary
+                _hb_canary = _LAST_DAEMON_CANARY if (isinstance(_LAST_DAEMON_CANARY, dict) and _LAST_DAEMON_CANARY.get("ok")) else None
+                if _hb_canary is None:
+                    try:
+                        import sheets_logger as _sl_prev
+                        _prev_snap = _sl_prev.load_live_account_sync_from_sheet(max_age_sec=86400.0) or {}
+                        _prev_c = ((_prev_snap.get("daemon_heartbeat") or {}).get("last_canary"))
+                        if isinstance(_prev_c, dict) and _prev_c.get("ok"):
+                            _hb_canary = _prev_c
+                    except Exception:
+                        pass
+            else:
+                _hb_status = "running"
+                _hb_err = _LAST_DAEMON_AUTOTRADE_ERR
+                _hb_canary = _LAST_DAEMON_CANARY
             summary["heartbeat_ok"] = eng.publish_external_daemon_heartbeat(
-                wallet_data=wallet_data,
-                positions_data=positions_data,
+                wallet_data=wallet_data if direct_auth_ok else None,
+                positions_data=positions_data if direct_auth_ok else None,
                 host=host_label,
                 deployment=deployment,
                 autotrade_enabled=_auto_flag,
                 watch_pairs=watch_pairs,
-                status="running",
+                status=_hb_status,
                 auto_update_enabled=bool(auto_cfg.get("gcp_daemon_auto_update", True)),
-                last_autotrade_error=_LAST_DAEMON_AUTOTRADE_ERR,
-                last_canary=_LAST_DAEMON_CANARY,
+                last_autotrade_error=_hb_err,
+                last_canary=_hb_canary,
+                direct_auth_ok=direct_auth_ok,
             )
     except Exception as exc:
         summary["error"] = str(exc)
