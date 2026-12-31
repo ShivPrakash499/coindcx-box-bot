@@ -5712,6 +5712,7 @@ _DURABLE_AUTOTRADE_KEYS = (
     "v48_leverage_sync_and_canary_migrated",
     "v49_rec_b_sl_reduction_migrated",
     "v50_b1_1h200_all12_7x_migrated",
+    "applied_strategy_version",
     "mtf_sl_streak_state",
     "max_concurrent_trades",
     "daily_profit_target_pct",
@@ -6623,34 +6624,68 @@ def migrate_v49_rec_b_sl_reduction_if_needed() -> tuple[bool, dict]:
     return True, save_autotrade_config(updates, sync_sheet=True)
 
 
+_ACTIVE_AUTOTRADE_SYNC_KEYS = (
+    "mtf_entry_engine",
+    "mtf_1h_adx_min",
+    "mtf_1h_e50_slope_pct",
+    "mtf_1h_e200_touch_atr",
+    "mtf_1h_e200_reclaim_atr",
+    "mtf_1h_e200_max_ext_atr",
+    "mtf_autotrade_universe",
+    "mtf_max_leverage",
+    "mtf_slot_margin_pct",
+    "mtf_max_same_dir_slots",
+    "mtf_risk_pct",
+    "mtf_max_sl_cap_pct",
+    "pre_tp1_tier0_r",
+    "pre_tp1_tier0_sl_r",
+    "pre_tp1_be_r",
+)
+
+
+def sync_autotrade_version_defaults_if_needed() -> tuple[bool, dict]:
+    """
+    Reusable version-driven config sync: whenever `_REQUIRED_DAEMON_VERSION` increments,
+    applies active `STRATEGY_TUNING_DEFAULTS` from `strategies.py` once without requiring
+    a new hardcoded `migrate_vXX_...` function per release. Preserves `enabled`,
+    `box_autotrade_enabled`, `paper_autotrade_enabled`, `manual_trade_enabled`, and open locks.
+    """
+    if is_experiment_environment():
+        return False, get_autotrade_config()
+    cfg = get_autotrade_config()
+    if int(cfg.get("applied_strategy_version", 0) or 0) >= int(_REQUIRED_DAEMON_VERSION):
+        return False, cfg
+    import strategies as _st_defs
+    defs = _st_defs.STRATEGY_TUNING_DEFAULTS
+    cur_tuning = dict(cfg.get("strategy_tuning") or {})
+    for k in _ACTIVE_AUTOTRADE_SYNC_KEYS:
+        if k in defs:
+            cur_tuning[k] = defs[k]
+    updates = {
+        "strategy_tuning": cur_tuning,
+        "applied_strategy_version": int(_REQUIRED_DAEMON_VERSION),
+        "v50_b1_1h200_all12_7x_migrated": True,
+    }
+    return True, save_autotrade_config(updates, sync_sheet=True)
+
+
 def migrate_v50_b1_1h200_all12_7x_if_needed() -> tuple[bool, dict]:
-    """
-    One-time idempotent v50 migration activating:
-      1. `mtf_entry_engine = "b1_1h200_e50slope"` (1H 200 EMA Bounce aligned with 1H 50 EMA >/< 200 EMA & rising/falling 1H 50 EMA + ADX>=18).
-      2. `mtf_autotrade_universe = "all_12"` (All-12 High-Vol Watchlist Coins prioritized by Live 24h Volatility Score).
-      3. `mtf_max_leverage = 7.0`, `mtf_slot_margin_pct = 30.0`, `mtf_risk_pct = 3.0` (fits all slots + reloads cleanly with 0 liquidations).
-      4. `mtf_max_same_dir_slots = 1.0` (Max 1 LONG + 1 SHORT across BTC-correlated altcoins -> +1,174% 3-yr ROI, 25.9% DD, green all 3 yrs).
-      Strictly preserves `enabled`, `box_autotrade_enabled`, `paper_autotrade_enabled`, `manual_trade_enabled`,
-      and all open live/paper `active_trade_locks`.
-    """
+    """Thin backward-compatible alias reading strictly from `strategies.STRATEGY_TUNING_DEFAULTS`."""
     if is_experiment_environment():
         return False, get_autotrade_config()
     cfg = get_autotrade_config()
     if cfg.get("v50_b1_1h200_all12_7x_migrated"):
         return False, cfg
+    import strategies as _st_defs
+    defs = _st_defs.STRATEGY_TUNING_DEFAULTS
     cur_tuning = dict(cfg.get("strategy_tuning") or {})
-    cur_tuning.update({
-        "mtf_entry_engine": "b1_1h200_e50slope",
-        "mtf_autotrade_universe": "all_12",
-        "mtf_max_leverage": 7.0,
-        "mtf_slot_margin_pct": 30.0,
-        "mtf_max_same_dir_slots": 1.0,
-        "mtf_risk_pct": 3.0,
-        "mtf_max_sl_cap_pct": 4.5,
-    })
+    for k in _ACTIVE_AUTOTRADE_SYNC_KEYS:
+        if k in defs:
+            cur_tuning[k] = defs[k]
     updates = {
         "strategy_tuning": cur_tuning,
         "v50_b1_1h200_all12_7x_migrated": True,
+        "applied_strategy_version": max(int(cfg.get("applied_strategy_version", 0) or 0), 50),
     }
     return True, save_autotrade_config(updates, sync_sheet=True)
 
@@ -11628,8 +11663,14 @@ def _simulate_mtf_sync_portfolio(
     )
     eff_max_sl_cap_pct = float(_sim_tuning.get("mtf_max_sl_cap_pct", 4.5) if _sim_tuning.get("mtf_max_sl_cap_pct") is not None else 4.5)
     eff_slot_margin_pct = float(_sim_tuning.get("mtf_slot_margin_pct", 30.0) or 0.0)
-    eff_entry_engine = str(_sim_tuning.get("mtf_entry_engine", "b1_1h200_e50slope") or "b1_1h200_e50slope").strip().lower()
-    eff_mtf_max_lev = max(2, min(10, int(round(float(_sim_tuning.get("mtf_max_leverage", 7.0) or 7.0)))))
+    _defs_sim = _strategies.STRATEGY_TUNING_DEFAULTS
+    eff_entry_engine = str(_sim_tuning.get("mtf_entry_engine", _defs_sim["mtf_entry_engine"]) or _defs_sim["mtf_entry_engine"]).strip().lower()
+    eff_mtf_max_lev = max(2, min(10, int(round(float(_sim_tuning.get("mtf_max_leverage", _defs_sim["mtf_max_leverage"]) or _defs_sim["mtf_max_leverage"])))))
+    eff_1h_adx_min = float(_sim_tuning.get("mtf_1h_adx_min", _defs_sim["mtf_1h_adx_min"]) or 0.0)
+    eff_1h_slope_min = float(_sim_tuning.get("mtf_1h_e50_slope_pct", _defs_sim["mtf_1h_e50_slope_pct"]) or 0.0)
+    eff_1h_touch_atr = float(_sim_tuning.get("mtf_1h_e200_touch_atr", _defs_sim["mtf_1h_e200_touch_atr"]) or 0.50)
+    eff_1h_reclaim_atr = float(_sim_tuning.get("mtf_1h_e200_reclaim_atr", _defs_sim["mtf_1h_e200_reclaim_atr"]) or 0.35)
+    eff_1h_max_ext_atr = float(_sim_tuning.get("mtf_1h_e200_max_ext_atr", _defs_sim["mtf_1h_e200_max_ext_atr"]) or 2.50)
     eff_sr_bail = bool(_sim_tuning.get("sr_break_or_bail_enabled", True))
     eff_pre_rev_guard = bool(_sim_tuning.get("pre_tp1_reversal_guard_enabled", True))
     eff_tier0_r = float(_sim_tuning.get("pre_tp1_tier0_r", 0.50) if _sim_tuning.get("pre_tp1_tier0_r") is not None else 0.50)
@@ -12115,39 +12156,38 @@ def _simulate_mtf_sync_portfolio(
 
             counter_1d = False
             if eff_entry_engine == "b1_1h200_e50slope":
-                # v50 B1 Engine: 1H 200 EMA Bounce aligned with 1H 50 EMA >/< 200 EMA + Rising/Declining 1H 50 EMA + ADX>=18
                 e50_1c = float(f["e50_1h"][i])
                 e200_1c = float(f["e200_1h"][i])
                 e200_1p = float(f["e200_1h"][i - 1])
                 atr_1c = float(f["atr_1h"][i])
                 adx_1c = float(f["adx_1h"][i])
                 s5_1c = float(f["s5_e50_1h"][i])
-                if atr_1c <= 0 or adx_1c < 18.0:
+                if atr_1c <= 0 or adx_1c < eff_1h_adx_min:
                     continue
-                if e50_1c > e200_1c and s5_1c > 0.05:
+                if e50_1c > e200_1c and s5_1c > eff_1h_slope_min:
                     side = 1
-                elif e50_1c < e200_1c and s5_1c < -0.05:
+                elif e50_1c < e200_1c and s5_1c < -eff_1h_slope_min:
                     side = -1
                 else:
                     continue
                 touched_200 = False
                 for k in range(max(0, i - 2), i + 1):
                     ek2, ak1 = float(f["e200_1h"][k]), float(f["atr_1h"][k])
-                    if side == 1 and f["lo_1h"][k] <= ek2 + 0.50 * ak1 and f["hi_1h"][k] >= ek2 - 1.50 * ak1:
+                    if side == 1 and f["lo_1h"][k] <= ek2 + eff_1h_touch_atr * ak1 and f["hi_1h"][k] >= ek2 - 1.50 * ak1:
                         touched_200 = True
                         break
-                    if side == -1 and f["hi_1h"][k] >= ek2 - 0.50 * ak1 and f["lo_1h"][k] <= ek2 + 1.50 * ak1:
+                    if side == -1 and f["hi_1h"][k] >= ek2 - eff_1h_touch_atr * ak1 and f["lo_1h"][k] <= ek2 + 1.50 * ak1:
                         touched_200 = True
                         break
                 if not touched_200:
                     continue
                 ext_200 = side * (entry_px - e200_1c) / atr_1c
-                if ext_200 < 0.0 or ext_200 > 2.5:
+                if ext_200 < 0.0 or ext_200 > eff_1h_max_ext_atr:
                     continue
                 if side == 1:
-                    ok_1h = (f["cl_1h"][i - 1] <= e200_1p + 0.35 * atr_1c or f["lo_1h"][i] <= e200_1c + 0.35 * atr_1c) and (entry_px > e200_1c) and (entry_px > f["op_1h"][i])
+                    ok_1h = (f["cl_1h"][i - 1] <= e200_1p + eff_1h_reclaim_atr * atr_1c or f["lo_1h"][i] <= e200_1c + eff_1h_reclaim_atr * atr_1c) and (entry_px > e200_1c) and (entry_px > f["op_1h"][i])
                 else:
-                    ok_1h = (f["cl_1h"][i - 1] >= e200_1p - 0.35 * atr_1c or f["hi_1h"][i] >= e200_1c - 0.35 * atr_1c) and (entry_px < e200_1c) and (entry_px < f["op_1h"][i])
+                    ok_1h = (f["cl_1h"][i - 1] >= e200_1p - eff_1h_reclaim_atr * atr_1c or f["hi_1h"][i] >= e200_1c - eff_1h_reclaim_atr * atr_1c) and (entry_px < e200_1c) and (entry_px < f["op_1h"][i])
                 if not ok_1h:
                     continue
                 b1d_now = int(f["bias_1d"][di])
@@ -13825,6 +13865,7 @@ def _upgrade_all_in_memory_functions_and_disarm():
             "migrate_v48_leverage_sync_and_live_canary_if_needed": migrate_v48_leverage_sync_and_live_canary_if_needed,
             "migrate_v49_rec_b_sl_reduction_if_needed": migrate_v49_rec_b_sl_reduction_if_needed,
             "migrate_v50_b1_1h200_all12_7x_if_needed": migrate_v50_b1_1h200_all12_7x_if_needed,
+            "sync_autotrade_version_defaults_if_needed": sync_autotrade_version_defaults_if_needed,
             "fetch_coindcx_raw_pair_position_record": fetch_coindcx_raw_pair_position_record,
             "sync_coindcx_pair_leverage_before_order": sync_coindcx_pair_leverage_before_order,
             "run_live_order_canary_test": run_live_order_canary_test,

@@ -6850,6 +6850,18 @@ def test_47_v50_b1_1h200_all12_7x_vol_rank_and_max1_same_dir():
                 )
                 assert ok_s1 is True, meta_s1
 
+            # 5. Single-Source-of-Truth dynamic card & version-driven defaults sync (no hardcoded UI/migration values)
+            with st_mod.strategy_tuning_override({"mtf_1h_adx_min": 22.0, "mtf_max_leverage": 5.0, "mtf_slot_margin_pct": 25.0, "mtf_max_same_dir_slots": 2.0}):
+                hdr_dyn, guards_dyn = st_mod.active_autotrade_card_lines()
+                sum_dyn = st_mod.active_autotrade_summary()
+                assert "ADX&ge;22" in hdr_dyn and "25% slot (2x–5x)" in guards_dyn and "Max 2 Same-Dir" in guards_dyn, (hdr_dyn, guards_dyn)
+                assert "ADX≥22" in sum_dyn and "25% Slot (≤5x)" in sum_dyn and "Max 2 Same-Dir" in sum_dyn, sum_dyn
+            eng.save_autotrade_config({"applied_strategy_version": 49, "strategy_tuning": {"mtf_max_leverage": 4.0}})
+            ran_sync, cfg_sync = eng.sync_autotrade_version_defaults_if_needed()
+            assert ran_sync is True and cfg_sync["applied_strategy_version"] == eng._REQUIRED_DAEMON_VERSION
+            assert cfg_sync["strategy_tuning"]["mtf_max_leverage"] == st_mod.STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"]
+            assert eng.sync_autotrade_version_defaults_if_needed()[0] is False
+
     print("  -> PASS: v50 B1 (1H 200 EMA Bounce + 1H 50 Slope, All-12, 7x/30% Sizing, Max 1 Same-Dir & Counter-1D Runner) verified!")
 
 

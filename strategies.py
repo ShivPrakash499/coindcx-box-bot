@@ -262,6 +262,11 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
     "trade_window_utc": "",                  # "" = 24h; "0-7" = only enter when the 15m signal candle opens 00:00-06:59 UTC
     "mtf_entry_engine": "b1_1h200_e50slope", # v50 default: "b1_1h200_e50slope" (1H 200 Bounce + 1H 50 Slope) or "classic_1d_4h_1h"
+    "mtf_1h_adx_min": 18.0,                  # B1 1H minimum ADX(14) trend filter (0 = off)
+    "mtf_1h_e50_slope_pct": 0.05,            # B1 minimum 5-bar 1H 50 EMA slope % (+ for LONG, - for SHORT)
+    "mtf_1h_e200_touch_atr": 0.50,           # B1 recent 3-bar touch proximity to 1H 200 EMA (x 1H ATR14)
+    "mtf_1h_e200_reclaim_atr": 0.35,         # B1 trigger-bar pullback/reclaim proximity to 1H 200 EMA (x 1H ATR14)
+    "mtf_1h_e200_max_ext_atr": 2.50,         # B1 maximum trigger close extension from 1H 200 EMA (x 1H ATR14)
     "mtf_adx_min": 20.0,                     # v42 V1a default: minimum 1D ADX(14) chop filter (0 = slope + whipsaw only)
     "mtf_ema200_filter": True,               # v46 Macro Alignment Filter: require 1D EMA50 > 1D EMA200 (LONG) / < (SHORT)
     "mtf_exit_mode": "split_4h_1d_be",       # MTF exit: "split_4h_1d_be" (50% 4H+BE / 50% 1D), "pure_1d", "split_4h_1d", "pure_4h"
@@ -305,18 +310,19 @@ def active_manual_label() -> str:
 
 def active_autotrade_summary(tuning: dict | None = None) -> str:
     t = tuning if isinstance(tuning, dict) else get_strategy_tuning()
-    eng_mode = str(t.get("mtf_entry_engine", STRATEGY_TUNING_DEFAULTS["mtf_entry_engine"]) or "b1_1h200_e50slope").strip().lower()
+    eng_mode = str(t.get("mtf_entry_engine", STRATEGY_TUNING_DEFAULTS["mtf_entry_engine"]) or STRATEGY_TUNING_DEFAULTS["mtf_entry_engine"]).strip().lower()
     adx = float(t.get("mtf_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_adx_min"]) or 0.0)
+    adx_1h = float(t.get("mtf_1h_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_1h_adx_min"]) or 0.0)
     use_e200 = bool(t.get("mtf_ema200_filter", STRATEGY_TUNING_DEFAULTS["mtf_ema200_filter"]))
     sc = "4H ST(10,3.0)" if str(t.get("mtf_scale_out_mode", STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"])) == "supertrend_4h" else "2x 4H 50 EMA"
     ext = float(t.get("mtf_ext_atr_cap", STRATEGY_TUNING_DEFAULTS["mtf_ext_atr_cap"]) if t.get("mtf_ext_atr_cap") is not None else 0.0)
     cd = float(t.get("mtf_sl_cooldown_days", STRATEGY_TUNING_DEFAULTS["mtf_sl_cooldown_days"]) if t.get("mtf_sl_cooldown_days") is not None else 0.0)
     sl_cap = float(t.get("mtf_max_sl_cap_pct", STRATEGY_TUNING_DEFAULTS["mtf_max_sl_cap_pct"]) or 0.0)
     slot_pct = float(t.get("mtf_slot_margin_pct", STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"]) or 0.0)
-    max_lv = int(round(float(t.get("mtf_max_leverage", STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"]) or 7.0)))
+    max_lv = int(round(float(t.get("mtf_max_leverage", STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"]) or STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"])))
     sd_cap = int(round(float(t.get("mtf_max_same_dir_slots", STRATEGY_TUNING_DEFAULTS["mtf_max_same_dir_slots"]) or 0.0)))
     if eng_mode == "b1_1h200_e50slope":
-        head_lbl = "1H 200 EMA Bounce + 1H 50 Slope (ADX≥18)"
+        head_lbl = f"1H 200 EMA Bounce + 1H 50 Slope (ADX≥{adx_1h:g})" if adx_1h > 0 else "1H 200 EMA Bounce + 1H 50 Slope"
         run_lbl = "4H→1D EMA50 Runner"
     else:
         bias_lbl = "1D EMA50/200" if use_e200 else "1D Bias"
@@ -329,15 +335,50 @@ def active_autotrade_summary(tuning: dict | None = None) -> str:
         parts.append(f"{slot_pct:g}% Slot (≤{max_lv}x)")
     if sd_cap > 0:
         parts.append(f"Max {sd_cap} Same-Dir")
-    if bool(t.get("sr_break_or_bail_enabled", True)):
+    if bool(t.get("sr_break_or_bail_enabled", STRATEGY_TUNING_DEFAULTS["sr_break_or_bail_enabled"])):
         parts.append("45m-1h S/R Guard")
-    if bool(t.get("mtf_structural_reload_enabled", True)):
+    if bool(t.get("mtf_structural_reload_enabled", STRATEGY_TUNING_DEFAULTS["mtf_structural_reload_enabled"])):
         parts.append("1D-Gated Reload")
     if ext > 0:
         parts.append(f"Rule A ≤{ext:g}x ATR")
     if cd > 0:
         parts.append(f"Rule B {cd:g}d CD")
     return " • ".join(parts)
+
+
+def active_autotrade_card_lines(tuning: dict | None = None) -> tuple[str, str]:
+    """Single-source-of-truth `(entry_header_html, sizing_guards_html)` for UI cards — zero UI hardcoding."""
+    t = tuning if isinstance(tuning, dict) else get_strategy_tuning()
+    eng_mode = str(t.get("mtf_entry_engine", STRATEGY_TUNING_DEFAULTS["mtf_entry_engine"]) or STRATEGY_TUNING_DEFAULTS["mtf_entry_engine"]).strip().lower()
+    sc = "4H ST(10,3)" if str(t.get("mtf_scale_out_mode", STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"])) == "supertrend_4h" else "2x4H EMA50"
+    if eng_mode == "b1_1h200_e50slope":
+        adx_1h = float(t.get("mtf_1h_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_1h_adx_min"]) or 0.0)
+        adx_txt = f" • ADX&ge;{adx_1h:g}" if adx_1h > 0 else ""
+        entry_hdr = f"1H 200 EMA + 1H 50 Slope{adx_txt} • {sc} • Taker"
+    else:
+        e200_lbl = "1D EMA50/200" if bool(t.get("mtf_ema200_filter", STRATEGY_TUNING_DEFAULTS["mtf_ema200_filter"])) else "1D EMA50"
+        adx_1d = float(t.get("mtf_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_adx_min"]) or 0.0)
+        adx_txt = f" • ADX&ge;{adx_1d:g}" if adx_1d > 0 else ""
+        entry_hdr = f"{sc} + {e200_lbl}{adx_txt} • Taker"
+    risk = float(t.get("mtf_risk_pct", STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"]) or STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"])
+    slot_pct = float(t.get("mtf_slot_margin_pct", STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"]) or 0.0)
+    max_lv = int(round(float(t.get("mtf_max_leverage", STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"]) or STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"])))
+    sd_cap = int(round(float(t.get("mtf_max_same_dir_slots", STRATEGY_TUNING_DEFAULTS["mtf_max_same_dir_slots"]) or 0.0)))
+    sl_cap = float(t.get("mtf_max_sl_cap_pct", STRATEGY_TUNING_DEFAULTS["mtf_max_sl_cap_pct"]) or 0.0)
+    g_parts = [f"<code>{risk:.1f}% risk</code>"]
+    g_parts.append(f"<code>{slot_pct:g}% slot (2x–{max_lv}x)</code>" if slot_pct > 0 else f"<code>&le;{max_lv}x</code>")
+    if sd_cap > 0:
+        g_parts.append(f"<code>Max {sd_cap} Same-Dir</code>")
+    if sl_cap > 0:
+        g_parts.append(f"<code>SL&le;{sl_cap:g}%</code>")
+    tail = []
+    if bool(t.get("sr_break_or_bail_enabled", STRATEGY_TUNING_DEFAULTS["sr_break_or_bail_enabled"])):
+        tail.append("45m-1h S/R")
+    if bool(t.get("mtf_structural_reload_enabled", STRATEGY_TUNING_DEFAULTS["mtf_structural_reload_enabled"])):
+        tail.append("1D Reload")
+    if tail:
+        g_parts.append(f"<code>{' + '.join(tail)}</code>")
+    return entry_hdr, " • ".join(g_parts)
 
 
 def active_manual_summary(tuning: dict | None = None) -> str:
@@ -446,6 +487,11 @@ STRATEGY_TUNING_LABELS: dict = {
     "ema9_vwap_anchor": "21 EMA + VWAP anchor",
     "trade_window_utc": "AutoTrade entry window (UTC)",
     "mtf_entry_engine": "MTF: Entry Engine (B1 1H-200 Bounce vs Classic 1D/4H/1H)",
+    "mtf_1h_adx_min": "MTF B1: min 1H ADX(14) trend filter (0 = off)",
+    "mtf_1h_e50_slope_pct": "MTF B1: min 5-bar 1H 50 EMA slope (%)",
+    "mtf_1h_e200_touch_atr": "MTF B1: 3-bar touch proximity to 1H 200 EMA (x 1H ATR14)",
+    "mtf_1h_e200_reclaim_atr": "MTF B1: trigger reclaim proximity to 1H 200 EMA (x 1H ATR14)",
+    "mtf_1h_e200_max_ext_atr": "MTF B1: max trigger extension from 1H 200 EMA (x 1H ATR14)",
     "mtf_adx_min": "MTF: min 1D ADX(14) chop filter (0 = off)",
     "mtf_ema200_filter": "MTF: require 1D EMA50 > EMA200 (LONG) / < EMA200 (SHORT)",
     "mtf_exit_mode": "MTF: Trailing Exit Mode",
@@ -479,8 +525,14 @@ def _clean_tuning(raw: dict | None) -> dict:
                 val = max(0.0, float(v))
                 if k == "mtf_risk_pct":
                     val = min(5.0, max(0.5, val))
-                elif k == "mtf_adx_min":
+                elif k in ("mtf_adx_min", "mtf_1h_adx_min"):
                     val = min(50.0, max(0.0, val))
+                elif k == "mtf_1h_e50_slope_pct":
+                    val = min(2.0, max(0.0, val))
+                elif k in ("mtf_1h_e200_touch_atr", "mtf_1h_e200_reclaim_atr"):
+                    val = min(3.0, max(0.0, val))
+                elif k == "mtf_1h_e200_max_ext_atr":
+                    val = min(10.0, max(0.1, val))
                 elif k == "mtf_sl_atr_buf":
                     val = min(2.0, max(0.0, val))
                 elif k == "box_breakout_buf_pct":
@@ -5903,10 +5955,12 @@ class MtfEma50TrendStrategy(Strategy):
         adx_1h_v = float(adx_1h_arr[-1]) if len(adx_1h_arr) else 0.0
         e50_1h_b5 = float(df1h["EMA50"].iloc[-6]) if len(df1h) >= 6 else ema50_1h_v
         slope5_1h_v = ((ema50_1h_v - e50_1h_b5) / max(e50_1h_b5, 1e-12) * 100.0) if e50_1h_b5 > 0 else 0.0
-        if ema50_1h_v > ema200_1h_v and slope5_1h_v > 0.05 and adx_1h_v >= 18.0:
+        b1_adx_min = float(tuning.get("mtf_1h_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_1h_adx_min"]) or 0.0)
+        b1_slope_min = float(tuning.get("mtf_1h_e50_slope_pct", STRATEGY_TUNING_DEFAULTS["mtf_1h_e50_slope_pct"]) or 0.0)
+        if ema50_1h_v > ema200_1h_v and slope5_1h_v > b1_slope_min and adx_1h_v >= b1_adx_min:
             b1_side = 1
             b1_bias_str = "BULLISH (1H 50>200 Rising)"
-        elif ema50_1h_v < ema200_1h_v and slope5_1h_v < -0.05 and adx_1h_v >= 18.0:
+        elif ema50_1h_v < ema200_1h_v and slope5_1h_v < -b1_slope_min and adx_1h_v >= b1_adx_min:
             b1_side = -1
             b1_bias_str = "BEARISH (1H 50<200 Falling)"
         else:
@@ -6013,7 +6067,10 @@ class MtfEma50TrendStrategy(Strategy):
         e200_1h = float(lv.get("EMA200_1H") or e50_4h)
 
         if _use_b1_1h200:
-            # v50 B1 Engine: 1H 200 EMA Bounce aligned with 1H 50 EMA >/< 200 EMA + Rising/Declining 1H 50 EMA (+0.05%/5b) + 1H ADX>=18
+            _b1_adx_min = float(_mtf_tuning.get("mtf_1h_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_1h_adx_min"]) or 0.0)
+            _b1_touch_atr = float(_mtf_tuning.get("mtf_1h_e200_touch_atr", STRATEGY_TUNING_DEFAULTS["mtf_1h_e200_touch_atr"]) or 0.50)
+            _b1_reclaim_atr = float(_mtf_tuning.get("mtf_1h_e200_reclaim_atr", STRATEGY_TUNING_DEFAULTS["mtf_1h_e200_reclaim_atr"]) or 0.35)
+            _b1_max_ext_atr = float(_mtf_tuning.get("mtf_1h_e200_max_ext_atr", STRATEGY_TUNING_DEFAULTS["mtf_1h_e200_max_ext_atr"]) or 2.50)
             e200_series = df1h["EMA200"].to_numpy(float) if "EMA200" in df1h.columns else df1h["close"].astype(float).ewm(span=200, adjust=False).mean().to_numpy(float)
             atr1_series = df1h["ATR14"].to_numpy(float)
             e200_1h = float(e200_series[-1])
@@ -6032,7 +6089,7 @@ class MtfEma50TrendStrategy(Strategy):
             if cand_side == 0 or atr_1h_cur <= 0:
                 out["setup"] = (
                     f"CASH / 1H TREND FILTER ACTIVE (1H 50 EMA ${e50_1h:,.4f} [{s5_1h:+.2f}%/5b] vs 1H 200 EMA ${e200_1h:,.4f} | "
-                    f"1H ADX {adx_1h:.1f} < 18 or stack unaligned)"
+                    f"1H ADX {adx_1h:.1f} < {_b1_adx_min:g} or stack unaligned)"
                 )
                 out["trigger_reason"] = out["setup"]
                 return self._stamp(out)
@@ -6051,19 +6108,19 @@ class MtfEma50TrendStrategy(Strategy):
             touched_200 = False
             for k in range(max(0, len(df1h) - 3), len(df1h)):
                 ek2, ak1 = float(e200_series[k]), float(atr1_series[k])
-                if cand_side == 1 and lo_1_arr[k] <= ek2 + 0.50 * ak1 and hi_1_arr[k] >= ek2 - 1.50 * ak1:
+                if cand_side == 1 and lo_1_arr[k] <= ek2 + _b1_touch_atr * ak1 and hi_1_arr[k] >= ek2 - 1.50 * ak1:
                     touched_200 = True
                     break
-                if cand_side == -1 and hi_1_arr[k] >= ek2 - 0.50 * ak1 and lo_1_arr[k] <= ek2 + 1.50 * ak1:
+                if cand_side == -1 and hi_1_arr[k] >= ek2 - _b1_touch_atr * ak1 and lo_1_arr[k] <= ek2 + 1.50 * ak1:
                     touched_200 = True
                     break
             ext_200 = cand_side * (entry_raw - e200_1h) / atr_1h_cur
             c1_o, c1_h, c1_l, c1_c = float(cur_1h["open"]), float(cur_1h["high"]), float(cur_1h["low"]), entry_raw
             p1_c = float(prev_1h["close"])
             if cand_side == 1:
-                ok_200 = touched_200 and (0.0 <= ext_200 <= 2.5) and (p1_c <= p1_e200 + 0.35 * atr_1h_cur or c1_l <= e200_1h + 0.35 * atr_1h_cur) and (c1_c > e200_1h) and (c1_c > c1_o)
+                ok_200 = touched_200 and (0.0 <= ext_200 <= _b1_max_ext_atr) and (p1_c <= p1_e200 + _b1_reclaim_atr * atr_1h_cur or c1_l <= e200_1h + _b1_reclaim_atr * atr_1h_cur) and (c1_c > e200_1h) and (c1_c > c1_o)
             else:
-                ok_200 = touched_200 and (0.0 <= ext_200 <= 2.5) and (p1_c >= p1_e200 - 0.35 * atr_1h_cur or c1_h >= e200_1h - 0.35 * atr_1h_cur) and (c1_c < e200_1h) and (c1_c < c1_o)
+                ok_200 = touched_200 and (0.0 <= ext_200 <= _b1_max_ext_atr) and (p1_c >= p1_e200 - _b1_reclaim_atr * atr_1h_cur or c1_h >= e200_1h - _b1_reclaim_atr * atr_1h_cur) and (c1_c < e200_1h) and (c1_c < c1_o)
 
             if not ok_200:
                 out["setup"] = (

@@ -304,6 +304,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
                     coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
                     coindcx_engine.migrate_v50_b1_1h200_all12_7x_if_needed()
+                    coindcx_engine.sync_autotrade_version_defaults_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -1007,8 +1008,8 @@ elif _is_staging_env:
     st.sidebar.html(
         ui_icons.banner_3d_html(
             "ledger",
-            f"STAGING PAPER — v{_DAEMON_VERSION} MTF V1a (All-Weather)",
-            f"staging branch • ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} Paper Wallet • All-12 (24h Vol Rank) • 30% Slot (2x–7x) • Max 1 Same-Dir → Staging_Trades.",
+            f"STAGING PAPER — {strategy_registry.active_autotrade_label()} (All-Weather)",
+            f"staging branch • ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} Paper Wallet • {strategy_registry.active_autotrade_summary()} → Staging_Trades.",
             tone="warning",
             is_light=_sb_is_light,
             compact=True,
@@ -1018,7 +1019,7 @@ else:
     st.sidebar.html(
         ui_icons.banner_3d_html(
             "bull",
-            f"MAIN LIVE — v{_DAEMON_VERSION} MTF V1a (All-Weather)",
+            f"MAIN LIVE — {strategy_registry.active_autotrade_label()} (All-Weather)",
             f"main branch • {strategy_registry.active_autotrade_summary()}.",
             tone="success",
             is_light=_sb_is_light,
@@ -1049,13 +1050,14 @@ if _is_staging_env:
     _stg_v48_migrated, _ = coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
     _stg_v49_migrated, _ = coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
     _stg_v50_migrated, _ = coindcx_engine.migrate_v50_b1_1h200_all12_7x_if_needed()
-    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated or _stg_v50_migrated:
+    _stg_ver_synced, _ = coindcx_engine.sync_autotrade_version_defaults_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated or _stg_v50_migrated or _stg_ver_synced:
         st.session_state.pop("bt_multi_strat_mode", None)
-    if _stg_v49_migrated or _stg_v50_migrated:
+    if _stg_v49_migrated or _stg_v50_migrated or _stg_ver_synced:
         for _pfx_49 in ("sb_tuning", "bt_tuning"):
-            for _k_49 in ("mtf_entry_engine", "mtf_max_leverage", "mtf_slot_margin_pct", "mtf_max_same_dir_slots", "mtf_max_sl_cap_pct", "pre_tp1_tier0_r", "pre_tp1_tier0_sl_r", "pre_tp1_be_r"):
+            for _k_49 in strategy_registry.STRATEGY_TUNING_DEFAULTS:
                 st.session_state.pop(f"{_pfx_49}_{_k_49}", None)
-    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated or _stg_v50_migrated:
+    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated or _stg_v50_migrated or _stg_ver_synced:
         st.session_state.pop("sidebar_box_risk_pct", None)
         st.session_state.pop("sidebar_box_breakout_buf_pct", None)
         st.session_state.pop("sidebar_box_sweep_vol_mult", None)
@@ -1087,15 +1089,16 @@ elif not _is_experiment_env:
     _v48_migrated, _ = coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
     _v49_migrated, _ = coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
     _v50_migrated, _ = coindcx_engine.migrate_v50_b1_1h200_all12_7x_if_needed()
-    if _v49_migrated or _v50_migrated:
+    _ver_synced, _ = coindcx_engine.sync_autotrade_version_defaults_if_needed()
+    if _v49_migrated or _v50_migrated or _ver_synced:
         for _pfx_49m in ("sb_tuning", "bt_tuning"):
-            for _k_49m in ("mtf_entry_engine", "mtf_max_leverage", "mtf_slot_margin_pct", "mtf_max_same_dir_slots", "mtf_max_sl_cap_pct", "pre_tp1_tier0_r", "pre_tp1_tier0_sl_r", "pre_tp1_be_r"):
+            for _k_49m in strategy_registry.STRATEGY_TUNING_DEFAULTS:
                 st.session_state.pop(f"{_pfx_49m}_{_k_49m}", None)
-    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated or _v50_migrated:
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated or _v50_migrated or _ver_synced:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
-        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated or _v50_migrated:
+        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated or _v50_migrated or _ver_synced:
             st.session_state.pop("sidebar_box_risk_pct", None)
             st.session_state.pop("sidebar_box_breakout_buf_pct", None)
             st.session_state.pop("sidebar_box_sweep_vol_mult", None)
@@ -1392,14 +1395,15 @@ st.sidebar.html(
     )
 )
 
+_sb_defs = strategy_registry.STRATEGY_TUNING_DEFAULTS
 _sb_auto_slots = max(1, int(_auto_cfg.get("max_concurrent_trades") or coindcx_engine.get_effective_max_concurrent_trades(_auto_cfg)))
 _sb_auto_tun = dict(_auto_cfg.get("strategy_tuning") or {})
-_sb_auto_risk = float(_sb_auto_tun.get("mtf_risk_pct", 3.0) or 3.0)
-_sb_auto_maxlev = int(round(float(_sb_auto_tun.get("mtf_max_leverage", 7.0) or 7.0)))
-_sb_auto_slot_pct = float(_sb_auto_tun.get("mtf_slot_margin_pct", 30.0) if _sb_auto_tun.get("mtf_slot_margin_pct") is not None else 30.0)
+_sb_auto_risk = float(_sb_auto_tun.get("mtf_risk_pct", _sb_defs["mtf_risk_pct"]) or _sb_defs["mtf_risk_pct"])
+_sb_auto_maxlev = int(round(float(_sb_auto_tun.get("mtf_max_leverage", _sb_defs["mtf_max_leverage"]) or _sb_defs["mtf_max_leverage"])))
+_sb_auto_slot_pct = float(_sb_auto_tun.get("mtf_slot_margin_pct", _sb_defs["mtf_slot_margin_pct"]) if _sb_auto_tun.get("mtf_slot_margin_pct") is not None else _sb_defs["mtf_slot_margin_pct"])
 _sb_auto_lev_txt = f"2x–{_sb_auto_maxlev}x" if _sb_auto_slot_pct > 0 else f"≤{_sb_auto_maxlev}x"
-_sb_auto_sd = int(float(_sb_auto_tun.get("mtf_max_same_dir_slots", 1) or 0))
-_sb_univ_raw = str(_sb_auto_tun.get("mtf_autotrade_universe", "all_12") or "all_12").strip().lower()
+_sb_auto_sd = int(float(_sb_auto_tun.get("mtf_max_same_dir_slots", _sb_defs["mtf_max_same_dir_slots"]) or 0))
+_sb_univ_raw = str(_sb_auto_tun.get("mtf_autotrade_universe", _sb_defs["mtf_autotrade_universe"]) or _sb_defs["mtf_autotrade_universe"]).strip().lower()
 _sb_auto_univ = "All-12" if _sb_univ_raw == "all_12" else ("Top-4" if _sb_univ_raw == "top4_highbeta" else "ETH Solo")
 _sb_auto_sd_txt = f" (max {_sb_auto_sd} same-dir)" if _sb_auto_sd > 0 else ""
 _sb_auto_loss_raw = _auto_cfg.get("daily_loss_limit_pct")
@@ -1756,29 +1760,11 @@ _live_regime_info = get_cached_market_regime()
 _active_mode_strats = [selected_autotrade_mode]
 _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
-_sb_risk_v37 = float(_sb_tuning_saved.get("mtf_risk_pct", 3.0) or 3.0)
-_sb_slot_v47 = float(_sb_tuning_saved.get("mtf_slot_margin_pct", 30.0) if _sb_tuning_saved.get("mtf_slot_margin_pct") is not None else 30.0)
-_sb_maxlev_v50 = int(round(float(_sb_tuning_saved.get("mtf_max_leverage", 7.0) or 7.0)))
-_sb_sd_v50 = int(round(float(_sb_tuning_saved.get("mtf_max_same_dir_slots", 1.0) or 0.0)))
-_sb_eng_v50 = str(_sb_tuning_saved.get("mtf_entry_engine", "b1_1h200_e50slope") or "b1_1h200_e50slope").strip().lower()
-_sb_slcap_v47 = float(_sb_tuning_saved.get("mtf_max_sl_cap_pct", 4.5) if _sb_tuning_saved.get("mtf_max_sl_cap_pct") is not None else 4.5)
-_sb_atr_v37 = float(_sb_tuning_saved.get("mtf_sl_atr_buf", 0.50) or 0.50)
-_sb_ext_v42 = float(_sb_tuning_saved.get("mtf_ext_atr_cap", 2.5) if _sb_tuning_saved.get("mtf_ext_atr_cap") is not None else 2.5)
-_sb_cd_v42 = float(_sb_tuning_saved.get("mtf_sl_cooldown_days", 5.0) if _sb_tuning_saved.get("mtf_sl_cooldown_days") is not None else 5.0)
-_sb_sc_v42 = "4H ST(10,3)" if str(_sb_tuning_saved.get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x4H EMA50"
-_sb_e200_v46 = "1D EMA50/200" if bool(_sb_tuning_saved.get("mtf_ema200_filter", True)) else "1D EMA50"
-_sb_entry_hdr = (
-    f"1H 200 EMA + 1H 50 Slope • ADX&ge;18 • {_sb_sc_v42} • Taker"
-    if _sb_eng_v50 == "b1_1h200_e50slope"
-    else f"{_sb_sc_v42} + {_sb_e200_v46} • ADX&ge;{float(_sb_tuning_saved.get('mtf_adx_min', 20.0)):g} • Taker"
-)
-_sb_slot_lbl = f" • <code>{_sb_slot_v47:g}% slot (2x–{_sb_maxlev_v50}x)</code>" if _sb_slot_v47 > 0 else f" • <code>&le;{_sb_maxlev_v50}x</code>"
-_sb_sd_lbl = f" • <code>Max {_sb_sd_v50} Same-Dir</code>" if _sb_sd_v50 > 0 else ""
-_sb_sl_lbl = f" • <code>SL&le;{_sb_slcap_v47:g}%</code>" if _sb_slcap_v47 > 0 else ""
+_sb_entry_hdr, _sb_sizing_guards_html = strategy_registry.active_autotrade_card_lines(_sb_tuning_saved)
 _sb_strategy_slot.html(
     f'<div style="font-size:0.77rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
     f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>{strategy_registry.active_autotrade_label()}</code> ({_sb_entry_hdr})</div>'
-    f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> <code>{_sb_risk_v37:.1f}% risk</code>{_sb_slot_lbl}{_sb_sd_lbl}{_sb_sl_lbl} • <code>45m-1h S/R + 1D Reload</code></div>'
+    f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> {_sb_sizing_guards_html}</div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">{strategy_registry.active_manual_label()}:</b> <code>{"AutoTrade ON (All-12)" if box_autotrade_on else "Manual Only"}</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>)</div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
     f'(<code>14d {_live_regime_info.get("median_14d_pct", 0.0):+.1f}%</code> • <code>2d {_live_regime_info.get("median_2d_pct", 0.0):+.1f}%</code>)</div>'
@@ -3532,11 +3518,15 @@ if active_section == "⚡ Signals":
                     margin_bottom="4px",
                 )
             )
-            _wm_is_b1 = str(strategy_registry.get_strategy_tuning().get("mtf_entry_engine", "b1_1h200_e50slope") or "b1_1h200_e50slope").strip().lower() == "b1_1h200_e50slope"
+            _wm_tun = strategy_registry.get_strategy_tuning()
+            _wm_defs = strategy_registry.STRATEGY_TUNING_DEFAULTS
+            _wm_is_b1 = str(_wm_tun.get("mtf_entry_engine", _wm_defs["mtf_entry_engine"]) or _wm_defs["mtf_entry_engine"]).strip().lower() == "b1_1h200_e50slope"
             if _wm_is_b1:
+                _wm_1h_adx = float(_wm_tun.get("mtf_1h_adx_min", _wm_defs["mtf_1h_adx_min"]) or 0.0)
+                _wm_1h_slp = float(_wm_tun.get("mtf_1h_e50_slope_pct", _wm_defs["mtf_1h_e50_slope_pct"]) or 0.0)
                 st.caption(
-                    f"Live inputs for **v{_DAEMON_VERSION} AutoTrade (B1: 1H 200 EMA Bounce + 1H 50 Slope • 24h Vol Ranked)**: "
-                    f"**1H Stack & Slope** (`1H 50 >/< 1H 200` + `5b slope > ±0.05%`) • **1H ADX(14)** (`≥ 18`) • "
+                    f"Live inputs for **{strategy_registry.active_autotrade_label()} AutoTrade (24h Vol Ranked)**: "
+                    f"**1H Stack & Slope** (`1H 50 >/< 1H 200` + `5b slope > ±{_wm_1h_slp:g}%`) • **1H ADX(14)** (`≥ {_wm_1h_adx:g}`) • "
                     f"**50% Scale-Out** (`{_wm_sc}`) • **Runner** (`2x 4H → 1D 50 EMA`) • **Rule A** (`≤{_wm_ext:g}x 1D ATR`) • **Rule B** (`{_wm_cd:g}d CD`)."
                 )
             else:
