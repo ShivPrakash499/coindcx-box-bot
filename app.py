@@ -1008,7 +1008,7 @@ elif _is_staging_env:
         ui_icons.banner_3d_html(
             "ledger",
             f"STAGING PAPER — v{_DAEMON_VERSION} MTF V1a (All-Weather)",
-            f"staging branch • ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} Paper Wallet • {coindcx_engine.STAGING_MAX_CONCURRENT_TRADES} Slots • {coindcx_engine.STAGING_DEFAULT_LEVERAGE}x • Daily 05:30 IST Reset → Staging_Trades.",
+            f"staging branch • ₹{int(coindcx_engine.STAGING_DAILY_RESET_WALLET_INR):,} Paper Wallet • All-12 (24h Vol Rank) • 30% Slot (2x–7x) • Max 1 Same-Dir → Staging_Trades.",
             tone="warning",
             is_light=_sb_is_light,
             compact=True,
@@ -1019,7 +1019,7 @@ else:
         ui_icons.banner_3d_html(
             "bull",
             f"MAIN LIVE — v{_DAEMON_VERSION} MTF V1a (All-Weather)",
-            "main branch • 1D Bias + Chop • 4H ST(10,3) Scale-Out • 1D EMA50 Runner • Rule A/B • Dynamic 5x/3x/2x.",
+            f"main branch • {strategy_registry.active_autotrade_summary()}.",
             tone="success",
             is_light=_sb_is_light,
             compact=True,
@@ -1394,8 +1394,11 @@ st.sidebar.html(
 
 _sb_auto_slots = max(1, int(_auto_cfg.get("max_concurrent_trades") or coindcx_engine.get_effective_max_concurrent_trades(_auto_cfg)))
 _sb_auto_tun = dict(_auto_cfg.get("strategy_tuning") or {})
-_sb_auto_risk = float(_sb_auto_tun.get("mtf_risk_pct", 1.5) or 1.5)
-_sb_auto_sd = int(float(_sb_auto_tun.get("mtf_max_same_dir_slots", 2) or 0))
+_sb_auto_risk = float(_sb_auto_tun.get("mtf_risk_pct", 3.0) or 3.0)
+_sb_auto_maxlev = int(round(float(_sb_auto_tun.get("mtf_max_leverage", 7.0) or 7.0)))
+_sb_auto_slot_pct = float(_sb_auto_tun.get("mtf_slot_margin_pct", 30.0) if _sb_auto_tun.get("mtf_slot_margin_pct") is not None else 30.0)
+_sb_auto_lev_txt = f"2x–{_sb_auto_maxlev}x" if _sb_auto_slot_pct > 0 else f"≤{_sb_auto_maxlev}x"
+_sb_auto_sd = int(float(_sb_auto_tun.get("mtf_max_same_dir_slots", 1) or 0))
 _sb_univ_raw = str(_sb_auto_tun.get("mtf_autotrade_universe", "all_12") or "all_12").strip().lower()
 _sb_auto_univ = "All-12" if _sb_univ_raw == "all_12" else ("Top-4" if _sb_univ_raw == "top4_highbeta" else "ETH Solo")
 _sb_auto_sd_txt = f" (max {_sb_auto_sd} same-dir)" if _sb_auto_sd > 0 else ""
@@ -1430,11 +1433,11 @@ elif _is_staging_env:
         value=_disk_paper_auto,
         key="sidebar_paper_autotrade_toggle",
         on_change=_on_sidebar_paper_autotrade_change,
-        help=f"Staging Paper v{_DAEMON_VERSION} MTF V1a: Trades {_sb_auto_univ} up to {_sb_auto_slots} concurrent slots{_sb_auto_sd_txt} @ {_sb_auto_risk:.1f}% risk/trade (Dynamic 5x/3x/2x), logging to 'Staging_Trades'.",
+        help=f"Staging Paper v{_DAEMON_VERSION} MTF V1a: Trades {_sb_auto_univ} (24h Vol Ranked){_sb_auto_sd_txt} @ {_sb_auto_risk:.1f}% risk/trade ({_sb_auto_slot_pct:g}% slot • Dynamic {_sb_auto_lev_txt}), logging to 'Staging_Trades'.",
     )
     st.sidebar.caption(
-        f"**Staging PAPER (v{_DAEMON_VERSION}):** {_sb_auto_univ} • `{_sb_auto_slots}-Slot`{_sb_auto_sd_txt} • "
-        f"**{_sb_auto_risk:.1f}% risk** • Dynamic `5x/3x/2x` • `{_sb_auto_loss:g}%` Daily SL Lock → **`Staging_Trades`**."
+        f"**Staging PAPER (v{_DAEMON_VERSION}):** {_sb_auto_univ}{_sb_auto_sd_txt} • "
+        f"**{_sb_auto_risk:.1f}% risk** • `{_sb_auto_slot_pct:g}% slot ({_sb_auto_lev_txt})` • `{_sb_auto_loss:g}%` Daily SL Lock → **`Staging_Trades`**."
     )
 else:
     # Sync stale browser session toggle state if v9 disarmed AutoTrade on disk
@@ -1450,15 +1453,15 @@ else:
         get_cached_positions.clear()
 
     autotrade_on = st.sidebar.toggle(
-        f"Enable AutoTrade ({_sb_auto_univ} • {_sb_auto_slots}-Slot • Dynamic 5x/3x/2x)",
+        f"Enable AutoTrade ({_sb_auto_univ} • Dynamic {_sb_auto_lev_txt})",
         value=_disk_auto_enabled,
         key="sidebar_autotrade_toggle",
         on_change=_on_sidebar_autotrade_toggle_change,
-        help=f"Main LIVE {strategy_registry.active_autotrade_label()}: Trades {_sb_auto_univ} up to {_sb_auto_slots} shared slots{_sb_auto_sd_txt} @ {_sb_auto_risk:.1f}% risk/trade with Dynamic 5x/3x/2x leverage & {_sb_auto_loss:g}% Daily SL Lock on CoinDCX Futures.",
+        help=f"Main LIVE {strategy_registry.active_autotrade_label()}: Trades {_sb_auto_univ} (24h Vol Ranked){_sb_auto_sd_txt} @ {_sb_auto_risk:.1f}% risk/trade ({_sb_auto_slot_pct:g}% slot • Dynamic {_sb_auto_lev_txt}) & {_sb_auto_loss:g}% Daily SL Lock on CoinDCX Futures.",
     )
     st.sidebar.html(
         f'<div style="font-size:0.78rem;color:{_sb_sub};line-height:1.4;margin-bottom:6px;">'
-        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Main LIVE ({strategy_registry.active_autotrade_label()}):</b> {_sb_auto_univ} • {_sb_auto_slots}-Slot{_sb_auto_sd_txt} • {_sb_auto_risk:.1f}% risk • Dynamic 5x/3x/2x • {_sb_auto_loss:g}% Daily SL Lock → <code>Live_Trades</code> / <code>Closed_Trades</code>.'
+        f'{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Main LIVE ({strategy_registry.active_autotrade_label()}):</b> {_sb_auto_univ}{_sb_auto_sd_txt} • {_sb_auto_risk:.1f}% risk • {_sb_auto_slot_pct:g}% slot ({_sb_auto_lev_txt}) • {_sb_auto_loss:g}% Daily SL Lock → <code>Live_Trades</code> / <code>Closed_Trades</code>.'
         f'</div>'
     )
 
@@ -1632,38 +1635,42 @@ with _sb_strategy_slot.expander(f"v{_DAEMON_VERSION} MTF Settings", icon=":mater
         st.toast(f"v{_DAEMON_VERSION} MTF settings saved for the AutoTrade daemon.")
 
 with _sb_strategy_slot:
-    _sb_c_t1, _sb_c_t2 = st.columns(2)
-    max_trades_cfg = int(_sb_c_t1.number_input(
-        "Max Trades",
-        min_value=1,
-        max_value=10,
-        step=1,
-        key="sidebar_max_concurrent_trades",
-        on_change=_on_sidebar_max_trades_change,
-        help="Maximum number of concurrent AutoTrade positions allowed.",
-    ))
-    leverage = int(_sb_c_t2.number_input(
-        "Leverage (x)",
-        min_value=1,
-        max_value=20,
-        value=int(default_lev),
-        step=1,
-        key="sidebar_leverage_slider",
-        on_change=_on_sidebar_leverage_change,
-        help="Max futures leverage cap (auto-steps down 5x/3x/2x when Risk % sizing is ON).",
-    ))
-    margin_inr = float(st.number_input(
-        "AutoTrade Margin (INR)",
-        min_value=500.0,
-        max_value=max(float(wallet_data["total_inr"]) * 2.0, 1000000.0),
-        value=float(default_margin),
-        step=500.0,
-        format="%.2f",
-        key="sidebar_single_trade_margin_input",
-        on_change=_on_sidebar_margin_change,
-        help=f"Used by Manual {strategy_registry.active_manual_label()} and as max margin cap for {strategy_registry.active_autotrade_label()} AutoTrade.",
-    ))
     with st.expander(f"{strategy_registry.active_manual_label()} Manual Settings", icon=":material/tune:"):
+        st.caption(
+            f"Manual {strategy_registry.active_manual_label()} sizing & shared pool cap "
+            f"(v{_DAEMON_VERSION} AutoTrade self-sizes {_sb_auto_slot_pct:g}% slot @ {_sb_auto_lev_txt} with Max {max(1, _sb_auto_sd)} Same-Dir)."
+        )
+        _sb_c_t1, _sb_c_t2 = st.columns(2)
+        max_trades_cfg = int(_sb_c_t1.number_input(
+            "Max Trades",
+            min_value=1,
+            max_value=10,
+            step=1,
+            key="sidebar_max_concurrent_trades",
+            on_change=_on_sidebar_max_trades_change,
+            help="Shared pool ceiling (keep >=2 so v50 Max 1 Same-Dir can hold 1 LONG + 1 SHORT simultaneously when hedged).",
+        ))
+        leverage = int(_sb_c_t2.number_input(
+            "Manual Lev (x)",
+            min_value=1,
+            max_value=20,
+            value=int(default_lev),
+            step=1,
+            key="sidebar_leverage_slider",
+            on_change=_on_sidebar_leverage_change,
+            help=f"Leverage cap for Manual {strategy_registry.active_manual_label()} tickets (v{_DAEMON_VERSION} AutoTrade uses its own Max Leverage = {_sb_auto_maxlev}x).",
+        ))
+        margin_inr = float(st.number_input(
+            "AutoTrade Margin (INR)",
+            min_value=500.0,
+            max_value=max(float(wallet_data["total_inr"]) * 2.0, 1000000.0),
+            value=float(default_margin),
+            step=500.0,
+            format="%.2f",
+            key="sidebar_single_trade_margin_input",
+            on_change=_on_sidebar_margin_change,
+            help=f"Used by Manual {strategy_registry.active_manual_label()} tickets (v{_DAEMON_VERSION} AutoTrade uses {_sb_auto_slot_pct:g}% wallet slot sizing).",
+        ))
         _sb_rk1, _sb_rk2 = st.columns(2)
         box_risk_pct_cfg = float(_sb_rk1.number_input(
             "Risk % / Trade",
@@ -1750,20 +1757,29 @@ _active_mode_strats = [selected_autotrade_mode]
 _reg_lbl_raw = str(_live_regime_info.get("label", "RANGING / CHOP"))
 _reg_tone = "bull" if "UP" in _reg_lbl_raw.upper() else ("bear" if "DOWN" in _reg_lbl_raw.upper() else "amber")
 _sb_risk_v37 = float(_sb_tuning_saved.get("mtf_risk_pct", 3.0) or 3.0)
-_sb_slot_v47 = float(_sb_tuning_saved.get("mtf_slot_margin_pct", 45.0) if _sb_tuning_saved.get("mtf_slot_margin_pct") is not None else 45.0)
+_sb_slot_v47 = float(_sb_tuning_saved.get("mtf_slot_margin_pct", 30.0) if _sb_tuning_saved.get("mtf_slot_margin_pct") is not None else 30.0)
+_sb_maxlev_v50 = int(round(float(_sb_tuning_saved.get("mtf_max_leverage", 7.0) or 7.0)))
+_sb_sd_v50 = int(round(float(_sb_tuning_saved.get("mtf_max_same_dir_slots", 1.0) or 0.0)))
+_sb_eng_v50 = str(_sb_tuning_saved.get("mtf_entry_engine", "b1_1h200_e50slope") or "b1_1h200_e50slope").strip().lower()
 _sb_slcap_v47 = float(_sb_tuning_saved.get("mtf_max_sl_cap_pct", 4.5) if _sb_tuning_saved.get("mtf_max_sl_cap_pct") is not None else 4.5)
 _sb_atr_v37 = float(_sb_tuning_saved.get("mtf_sl_atr_buf", 0.50) or 0.50)
 _sb_ext_v42 = float(_sb_tuning_saved.get("mtf_ext_atr_cap", 2.5) if _sb_tuning_saved.get("mtf_ext_atr_cap") is not None else 2.5)
 _sb_cd_v42 = float(_sb_tuning_saved.get("mtf_sl_cooldown_days", 5.0) if _sb_tuning_saved.get("mtf_sl_cooldown_days") is not None else 5.0)
 _sb_sc_v42 = "4H ST(10,3)" if str(_sb_tuning_saved.get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x4H EMA50"
 _sb_e200_v46 = "1D EMA50/200" if bool(_sb_tuning_saved.get("mtf_ema200_filter", True)) else "1D EMA50"
-_sb_slot_lbl = f" • <code>{_sb_slot_v47:g}% slot (2x-4x)</code>" if _sb_slot_v47 > 0 else ""
+_sb_entry_hdr = (
+    f"1H 200 EMA + 1H 50 Slope • ADX&ge;18 • {_sb_sc_v42} • Taker"
+    if _sb_eng_v50 == "b1_1h200_e50slope"
+    else f"{_sb_sc_v42} + {_sb_e200_v46} • ADX&ge;{float(_sb_tuning_saved.get('mtf_adx_min', 20.0)):g} • Taker"
+)
+_sb_slot_lbl = f" • <code>{_sb_slot_v47:g}% slot (2x–{_sb_maxlev_v50}x)</code>" if _sb_slot_v47 > 0 else f" • <code>&le;{_sb_maxlev_v50}x</code>"
+_sb_sd_lbl = f" • <code>Max {_sb_sd_v50} Same-Dir</code>" if _sb_sd_v50 > 0 else ""
 _sb_sl_lbl = f" • <code>SL&le;{_sb_slcap_v47:g}%</code>" if _sb_slcap_v47 > 0 else ""
 _sb_strategy_slot.html(
     f'<div style="font-size:0.77rem;color:{_sb_sub};line-height:1.45;margin:4px 0 8px 0;">'
-    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>{strategy_registry.active_autotrade_label()}</code> ({_sb_sc_v42} + {_sb_e200_v46} • ADX&ge;{float(_sb_tuning_saved.get("mtf_adx_min", 20.0)):g} • Taker)</div>'
-    f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> <code>{_sb_risk_v37:.1f}% risk</code>{_sb_slot_lbl}{_sb_sl_lbl} • <code>45m-1h S/R + Reload</code></div>'
-    f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">{strategy_registry.active_manual_label()}:</b> <code>{"AutoTrade ON (All-12)" if box_autotrade_on else "Manual Only"}</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>) • Shared <code>{max_trades_cfg}-Slot</code></div>'
+    f'<div>{ui_icons.orb_3d("blue", size=9)} <b style="color:{_sb_txt};">AutoTrade:</b> <code>{strategy_registry.active_autotrade_label()}</code> ({_sb_entry_hdr})</div>'
+    f'<div style="margin-top:3px;">{ui_icons.orb_3d("bull", size=9)} <b style="color:{_sb_txt};">Sizing &amp; Guards:</b> <code>{_sb_risk_v37:.1f}% risk</code>{_sb_slot_lbl}{_sb_sd_lbl}{_sb_sl_lbl} • <code>45m-1h S/R + 1D Reload</code></div>'
+    f'<div style="margin-top:3px;">{ui_icons.orb_3d("amber", size=9)} <b style="color:{_sb_txt};">{strategy_registry.active_manual_label()}:</b> <code>{"AutoTrade ON (All-12)" if box_autotrade_on else "Manual Only"}</code> (<code>{box_risk_pct_cfg:.1f}%</code> • <code>+{box_buf_pct_cfg:.2f}% buf</code>)</div>'
     f'<div style="margin-top:3px;">{ui_icons.orb_3d(_reg_tone, size=9)} <b style="color:{_sb_txt};">Market Trend:</b> <b style="color:{_sb_txt};">{ui_icons.strip_emojis(_reg_lbl_raw)}</b> '
     f'(<code>14d {_live_regime_info.get("median_14d_pct", 0.0):+.1f}%</code> • <code>2d {_live_regime_info.get("median_2d_pct", 0.0):+.1f}%</code>)</div>'
     f'<div style="margin-top:2px;font-size:0.71rem;">MTF backup: <code>backup/mtf-v38</code> • Daily +10% exit removed ({_sb_auto_loss:g}% SL stop active).</div>'
@@ -3237,7 +3253,7 @@ if active_section == "⚡ Signals":
                     (
                         strategy_registry.active_manual_summary()
                         if _is_box_auto_ui
-                        else f"{strategy_registry.active_autotrade_summary()} • Dynamic 5x/3x/2x"
+                        else strategy_registry.active_autotrade_summary()
                     ),
                     size=24,
                     font_size="1.10rem",
@@ -3516,11 +3532,19 @@ if active_section == "⚡ Signals":
                     margin_bottom="4px",
                 )
             )
-            st.caption(
-                f"Live inputs for **v{_DAEMON_VERSION} AutoTrade (1D/4H/1H MTF V1a)**: **1D Bias** (`LONG` / `SHORT` / `CASH` chop filter) • "
-                f"**1D ADX(14)** (min `{_wm_adx:.1f}`) • **50% Scale-Out** (`{_wm_sc}`) • **1D 50 EMA** (runner exit) • "
-                f"**Rule A** (`≤{_wm_ext:g}x ATR`) • **Rule B** (`{_wm_cd:g}d CD`) • **4H Swing H/L** (initial SL anchor)."
-            )
+            _wm_is_b1 = str(strategy_registry.get_strategy_tuning().get("mtf_entry_engine", "b1_1h200_e50slope") or "b1_1h200_e50slope").strip().lower() == "b1_1h200_e50slope"
+            if _wm_is_b1:
+                st.caption(
+                    f"Live inputs for **v{_DAEMON_VERSION} AutoTrade (B1: 1H 200 EMA Bounce + 1H 50 Slope • 24h Vol Ranked)**: "
+                    f"**1H Stack & Slope** (`1H 50 >/< 1H 200` + `5b slope > ±0.05%`) • **1H ADX(14)** (`≥ 18`) • "
+                    f"**50% Scale-Out** (`{_wm_sc}`) • **Runner** (`2x 4H → 1D 50 EMA`) • **Rule A** (`≤{_wm_ext:g}x 1D ATR`) • **Rule B** (`{_wm_cd:g}d CD`)."
+                )
+            else:
+                st.caption(
+                    f"Live inputs for **v{_DAEMON_VERSION} AutoTrade (1D/4H/1H MTF V1a)**: **1D Bias** (`LONG` / `SHORT` / `CASH` chop filter) • "
+                    f"**1D ADX(14)** (min `{_wm_adx:.1f}`) • **50% Scale-Out** (`{_wm_sc}`) • **1D 50 EMA** (runner exit) • "
+                    f"**Rule A** (`≤{_wm_ext:g}x ATR`) • **Rule B** (`{_wm_cd:g}d CD`) • **4H Swing H/L** (initial SL anchor)."
+                )
             _v37_matrix_pairs = list(dict.fromkeys(_v37_scope_pairs + list(getattr(coindcx_engine, "MTF_TOP4_HIGHBETA", ["B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT"]))))
             _v37_scope_set = set(_v37_scope_pairs)
             _mtf_rows = []
@@ -3534,39 +3558,70 @@ if active_section == "⚡ Signals":
                 _mb = str(lv_m.get("MTF_BIAS", "CASH"))
                 _mb_tone = "bull" if _mb == "BULLISH" else ("bear" if _mb == "BEARISH" else "amber")
                 _bias_cell = ui_icons.orb_3d(_mb_tone, _mb, size=9)
+                _b1_side = int(lv_m.get("B1_1H_SIDE", 0) or 0)
+                _b1_lbl = "LONG" if _b1_side == 1 else ("SHORT" if _b1_side == -1 else "CASH")
+                _b1_tone = "bull" if _b1_side == 1 else ("bear" if _b1_side == -1 else "amber")
+                _b1_cell = ui_icons.orb_3d(_b1_tone, _b1_lbl, size=9)
                 _e1d = float(lv_m.get("EMA50_1D", 0.0) or 0.0)
                 _e4h = float(lv_m.get("EMA50_4H", 0.0) or 0.0)
                 _e1h = float(lv_m.get("EMA50_1H", 0.0) or 0.0)
+                _e200_1h = float(lv_m.get("EMA200_1H", 0.0) or 0.0)
+                _s5_1h = float(lv_m.get("SLOPE5_1H_PCT", 0.0) or 0.0)
+                _adx1h = float(lv_m.get("ADX14_1H", 0.0) or 0.0)
                 _adx1d = float(lv_m.get("ADX14_1D", 0.0) or 0.0)
                 _sw_hi = float(lv_m.get("SWING_4H_HIGH", 0.0) or 0.0)
                 _sw_lo = float(lv_m.get("SWING_4H_LOW", 0.0) or 0.0)
                 _d4h_pct = ((px - _e4h) / _e4h * 100.0) if (_e4h > 0 and px > 0) else 0.0
+                _d200_pct = ((px - _e200_1h) / _e200_1h * 100.0) if (_e200_1h > 0 and px > 0) else 0.0
                 _scope_tag = ui_icons.orb_3d("bull", "AutoTrade", size=8) if pair_w in _v37_scope_set else ui_icons.orb_3d("neutral", "Watch Only", size=8)
 
                 if active_r:
                     _asig_dir = active_r["signal"]["signal"]
                     _asig_tone = "bull" if _asig_dir == "LONG" else "bear"
                     _st_cell = ui_icons.orb_3d(_asig_tone, f"LIVE {_asig_dir}", size=9)
+                elif _wm_is_b1:
+                    if _b1_side == 0:
+                        _st_cell = ui_icons.orb_3d("amber", "CASH (1H Stack/Slope)", size=8)
+                    else:
+                        _st_cell = ui_icons.orb_3d("blue", "Waiting 1H 200 Bounce", size=8)
                 elif _mb == "CASH":
                     _st_cell = ui_icons.orb_3d("amber", "CASH (Chop Filter)", size=8)
                 else:
                     _st_cell = ui_icons.orb_3d("blue", "Waiting 4H/1H Align", size=8)
 
-                _mtf_rows.append({
-                    "Asset": sym_w,
-                    "Scope": _scope_tag,
-                    "Price": fmt_px(px),
-                    "1D Bias": _bias_cell,
-                    "1D ADX": f"{_adx1d:.1f}" if _adx1d > 0 else "—",
-                    "1D 50 EMA": fmt_px(_e1d) if _e1d > 0 else "—",
-                    "4H 50 EMA": f"{fmt_px(_e4h)} ({_d4h_pct:+.1f}%)" if _e4h > 0 else "—",
-                    "1H 50 EMA": fmt_px(_e1h) if _e1h > 0 else "—",
-                    "4H Swing H/L": f"{fmt_px(_sw_hi)} / {fmt_px(_sw_lo)}" if (_sw_hi > 0 and _sw_lo > 0) else "—",
-                    f"v{_DAEMON_VERSION} Status": _st_cell,
-                })
+                if _wm_is_b1:
+                    _mtf_rows.append({
+                        "Asset": sym_w,
+                        "Scope": _scope_tag,
+                        "Price": fmt_px(px),
+                        "1H B1 Bias": _b1_cell,
+                        "1H ADX": f"{_adx1h:.1f}" if _adx1h > 0 else "—",
+                        "1H 200 EMA": f"{fmt_px(_e200_1h)} ({_d200_pct:+.1f}%)" if _e200_1h > 0 else "—",
+                        "1H 50 EMA": f"{fmt_px(_e1h)} ({_s5_1h:+.2f}%)" if _e1h > 0 else "—",
+                        "1D Macro": _bias_cell,
+                        "4H Swing H/L": f"{fmt_px(_sw_hi)} / {fmt_px(_sw_lo)}" if (_sw_hi > 0 and _sw_lo > 0) else "—",
+                        f"v{_DAEMON_VERSION} Status": _st_cell,
+                    })
+                else:
+                    _mtf_rows.append({
+                        "Asset": sym_w,
+                        "Scope": _scope_tag,
+                        "Price": fmt_px(px),
+                        "1D Bias": _bias_cell,
+                        "1D ADX": f"{_adx1d:.1f}" if _adx1d > 0 else "—",
+                        "1D 50 EMA": fmt_px(_e1d) if _e1d > 0 else "—",
+                        "4H 50 EMA": f"{fmt_px(_e4h)} ({_d4h_pct:+.1f}%)" if _e4h > 0 else "—",
+                        "1H 50 EMA": fmt_px(_e1h) if _e1h > 0 else "—",
+                        "4H Swing H/L": f"{fmt_px(_sw_hi)} / {fmt_px(_sw_lo)}" if (_sw_hi > 0 and _sw_lo > 0) else "—",
+                        f"v{_DAEMON_VERSION} Status": _st_cell,
+                    })
 
             if _mtf_rows:
-                _m_cols = ["Asset", "Scope", "Price", "1D Bias", "1D ADX", "1D 50 EMA", "4H 50 EMA", "1H 50 EMA", "4H Swing H/L", f"v{_DAEMON_VERSION} Status"]
+                _m_cols = (
+                    ["Asset", "Scope", "Price", "1H B1 Bias", "1H ADX", "1H 200 EMA", "1H 50 EMA", "1D Macro", "4H Swing H/L", f"v{_DAEMON_VERSION} Status"]
+                    if _wm_is_b1
+                    else ["Asset", "Scope", "Price", "1D Bias", "1D ADX", "1D 50 EMA", "4H 50 EMA", "1H 50 EMA", "4H Swing H/L", f"v{_DAEMON_VERSION} Status"]
+                )
                 _m_trs = []
                 for _mr in _mtf_rows:
                     _cells = "".join(
@@ -5297,14 +5352,28 @@ elif active_section == "📈 Chart & Levels":
         _bias_tone = "bull" if _bias_name == "BULLISH" else ("bear" if _bias_name == "BEARISH" else "amber")
 
         if _preview_ch_strat == "mtf_ema50_1d_4h_1h" and _mtf_lvls_ch:
+            _ch_is_b1 = str(strategy_registry.get_strategy_tuning().get("mtf_entry_engine", "b1_1h200_e50slope") or "b1_1h200_e50slope").strip().lower() == "b1_1h200_e50slope"
             k1, k2, k3, k4, k5 = st.columns(5)
-            k1.metric("1D Macro Bias", str(_mtf_lvls_ch.get("MTF_BIAS", "CASH")))
-            k2.metric("1D 50 EMA", fmt_px(_mtf_lvls_ch.get("EMA50_1D", 0.0)))
-            k3.metric("4H 50 EMA", fmt_px(_mtf_lvls_ch.get("EMA50_4H", 0.0)))
-            k4.metric("1H 50 EMA", fmt_px(_mtf_lvls_ch.get("EMA50_1H", 0.0)))
-            k5.metric("1D ADX(14)", f"{float(_mtf_lvls_ch.get('ADX14_1D', 0.0)):.1f}")
-            _mtf_b = str(_mtf_lvls_ch.get("MTF_BIAS", "CASH"))
-            _mtf_b_tone = "bull" if _mtf_b == "BULLISH" else ("bear" if _mtf_b == "BEARISH" else "amber")
+            if _ch_is_b1:
+                _b1_ch_side = int(_mtf_lvls_ch.get("B1_1H_SIDE", 0) or 0)
+                _b1_ch_lbl = "LONG" if _b1_ch_side == 1 else ("SHORT" if _b1_ch_side == -1 else "CASH")
+                k1.metric("1H B1 Bias", _b1_ch_lbl)
+                k2.metric("1H 200 EMA", fmt_px(_mtf_lvls_ch.get("EMA200_1H", 0.0)))
+                k3.metric("1H 50 EMA", f"{fmt_px(_mtf_lvls_ch.get('EMA50_1H', 0.0))} ({float(_mtf_lvls_ch.get('SLOPE5_1H_PCT', 0.0)):+.2f}%)")
+                k4.metric("1H ADX(14)", f"{float(_mtf_lvls_ch.get('ADX14_1H', 0.0)):.1f}")
+                k5.metric("1D Macro Bias", str(_mtf_lvls_ch.get("MTF_BIAS", "CASH")))
+                _mtf_b = _b1_ch_lbl
+                _mtf_b_tone = "bull" if _b1_ch_side == 1 else ("bear" if _b1_ch_side == -1 else "amber")
+                _runner_ch_txt = "4H→1D 50 EMA"
+            else:
+                k1.metric("1D Macro Bias", str(_mtf_lvls_ch.get("MTF_BIAS", "CASH")))
+                k2.metric("1D 50 EMA", fmt_px(_mtf_lvls_ch.get("EMA50_1D", 0.0)))
+                k3.metric("4H 50 EMA", fmt_px(_mtf_lvls_ch.get("EMA50_4H", 0.0)))
+                k4.metric("1H 50 EMA", fmt_px(_mtf_lvls_ch.get("EMA50_1H", 0.0)))
+                k5.metric("1D ADX(14)", f"{float(_mtf_lvls_ch.get('ADX14_1D', 0.0)):.1f}")
+                _mtf_b = str(_mtf_lvls_ch.get("MTF_BIAS", "CASH"))
+                _mtf_b_tone = "bull" if _mtf_b == "BULLISH" else ("bear" if _mtf_b == "BEARISH" else "amber")
+                _runner_ch_txt = "1D 50 EMA"
             st.html(
                 f'<div style="display:flex;align-items:center;gap:8px;font-size:0.80rem;color:{subtext_color};margin:4px 0 8px 0;line-height:1.45;">'
                 f'{ui_icons.icon_3d("compass", size=19, margin_right=0)}'
@@ -5312,7 +5381,7 @@ elif active_section == "📈 Chart & Levels":
                 f'{ui_icons.orb_3d(_mtf_b_tone, size=9)} <b style="color:{text_color};">{_mtf_b}</b> • '
                 f'4H Swing High <code>{fmt_px(_mtf_lvls_ch.get("SWING_4H_HIGH", 0.0))}</code> / '
                 f'4H Swing Low <code>{fmt_px(_mtf_lvls_ch.get("SWING_4H_LOW", 0.0))}</code> • '
-                f'Split Exit: <code>50% on {"4H ST(10,3) Flip" if str(strategy_registry.get_strategy_tuning().get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x 4H Cross"} + BE</code> → <code>50% on 1D 50 EMA</code></span></div>'
+                f'Split Exit: <code>50% on {"4H ST(10,3) Flip" if str(strategy_registry.get_strategy_tuning().get("mtf_scale_out_mode", "supertrend_4h")) == "supertrend_4h" else "2x 4H Cross"} + BE</code> → <code>50% on {_runner_ch_txt}</code></span></div>'
             )
         elif levels:
             k1, k2, k3, k4, k5 = st.columns(5)
@@ -6048,7 +6117,7 @@ elif active_section == "🧪 Backtest":
     ]
     _bt_def_scope = (
         "All 12 High-Vol Movers"
-        if selected_autotrade_mode == "box_theory"
+        if (selected_autotrade_mode == "box_theory" or selected_mtf_universe == "all_12")
         else ("Top-4 High-Beta (ETH, SOL, DOGE, XRP)" if selected_mtf_universe == "top4_highbeta" else "Single Coin (Independent Test)")
     )
     _seed_widgets_from_sidebar(
@@ -6092,7 +6161,7 @@ elif active_section == "🧪 Backtest":
     )
 
     bg1, bg2, bg3, bg4 = st.columns([1.0, 1.1, 0.9, 1.4])
-    bt_lev = bg1.slider("Max Leverage (x)", 1, 20, key="bt_multi_lev", help=f"Max leverage cap (v{_DAEMON_VERSION} uses dynamic 5x/3x/2x).")
+    bt_lev = bg1.slider("Max Leverage (x)", 1, 20, key="bt_multi_lev", help=f"Max leverage cap (v{_DAEMON_VERSION} uses dynamic 2x–7x).")
     bt_sl_threshold_pct = bg2.number_input(
         "Daily Loss Stop / SL Threshold (%)",
         min_value=0.0,
