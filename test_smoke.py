@@ -1857,7 +1857,7 @@ def test_17_paper_trading_journal_fixes():
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 49, f"Expected v49, got {eng._REQUIRED_DAEMON_VERSION}"
+    assert eng._REQUIRED_DAEMON_VERSION == 50, f"Expected v50, got {eng._REQUIRED_DAEMON_VERSION}"
 
     # 1. Strict Staging_Trades row matching in log_trade_closed (direction + entry_time guard)
     fake_rows = [
@@ -1956,10 +1956,13 @@ def test_17_paper_trading_journal_fixes():
             eng.save_autotrade_config({"active_trade_locks": locks_now, "active_trade_lock": locks_now["B-NEAR_USDT"]})
 
             # Neutral prices (neither TP1/TP2/SL hit) -> both must stay open!
+            import pandas as _pd_t17
+            import strategies as _st_t17
             def _neutral_tk(pair):
                 return {"last_price": 1705.0 if pair == "B-ETH_USDT" else 3.01}
 
             with patch.object(eng, "fetch_live_ticker", side_effect=_neutral_tk), \
+                 patch.object(_st_t17, "_closed_15m", return_value=_pd_t17.DataFrame()), \
                  patch.object(eng, "_check_recent_15m_tp1_touch_and_prev_hl", return_value=(False, None, None)):
                 mon1 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert mon1.get("has_active_trade") and len(eng._get_active_locks_map()) == 2, (mon1, eng._get_active_locks_map())
@@ -1969,6 +1972,7 @@ def test_17_paper_trading_journal_fixes():
                 return {"last_price": 1760.0 if pair == "B-ETH_USDT" else 2.80}
 
             with patch.object(eng, "fetch_live_ticker", side_effect=_exit_tk), \
+                 patch.object(_st_t17, "_closed_15m", return_value=_pd_t17.DataFrame()), \
                  patch.object(eng, "_check_recent_15m_tp1_touch_and_prev_hl", return_value=(False, None, None)):
                 mon2 = eng.get_active_portfolio_trade_status(manage_exchange=True)
             assert not mon2.get("is_occupied") and len(eng._get_active_locks_map()) == 0, (mon2, eng._get_active_locks_map())
@@ -3580,16 +3584,22 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_profit_only"] is False
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"] == 3.0
-    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"] == 45.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_entry_engine"] == "b1_1h200_e50slope"
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"] == 7.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"] == 30.0
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_max_sl_cap_pct"] == 4.5
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_sl_atr_buf"] == 0.50
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_ext_atr_cap"] == 2.5
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_sl_cooldown_days"] == 5.0
-    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_autotrade_universe"] == "top4_highbeta"
-    assert st_mod.mtf_allowed_autotrade_pairs() == ("B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT")
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_max_same_dir_slots"] == 1.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_autotrade_universe"] == "all_12"
+    assert st_mod.mtf_allowed_autotrade_pairs() == tuple(eng.HIGH_VOL_FUTURES_UNIVERSE)
     assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-ETH_USDT") is True
-    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-SOL_USDT") is True
-    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-APT_USDT") is False
+    assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-APT_USDT") is True
+    with st_mod.strategy_tuning_override({"mtf_autotrade_universe": "top4_highbeta"}):
+        assert st_mod.mtf_allowed_autotrade_pairs() == ("B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT")
+        assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-SOL_USDT") is True
+        assert sm._autotrade_signal_eligible("mtf_ema50_1d_4h_1h", "SHORT", "mtf_ema50_1d_4h_1h", "B-APT_USDT") is False
     assert eng.MTF_TOP4_HIGHBETA == ["B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT"]
 
     # 1B. v2 Dynamic Leverage Step-Down (5x / 3x / 2x + >12% / >50% liq dist rejection) & Dynamic BE Offset
@@ -3653,7 +3663,7 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     df1_ext["ATR14"] = st_mod.mtf_calc_atr(df1_ext, 14)
 
     with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df_dn if iv == "1d" else (df4_ext if iv == "4h" else df1_ext)), \
-         st_mod.strategy_tuning_override({"mtf_ext_atr_cap": 0.0}):
+         st_mod.strategy_tuning_override({"mtf_entry_engine": "classic_1d_4h_1h", "mtf_ext_atr_cap": 0.0}):
         lv_ext = strat.compute_levels("B-ETH_USDT")
         sig_ext = strat.evaluate_signal("B-ETH_USDT", lv_ext, margin_inr=30000.0, leverage=5, usd_inr=85.0)
         assert sig_ext["signal"] == "NEUTRAL" and "WAIT FOR 4H PULLBACK" in sig_ext["setup"], sig_ext
@@ -3680,7 +3690,7 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     df1_pb["ATR14"] = st_mod.mtf_calc_atr(df1_pb, 14)
 
     with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df_dn if iv == "1d" else (df4_pb if iv == "4h" else df1_pb)), \
-         st_mod.strategy_tuning_override({"mtf_ext_atr_cap": 0.0}):
+         st_mod.strategy_tuning_override({"mtf_entry_engine": "classic_1d_4h_1h", "mtf_ext_atr_cap": 0.0}):
         lv_pb = strat.compute_levels("B-ETH_USDT")
         sig_pb = strat.evaluate_signal("B-ETH_USDT", lv_pb, margin_inr=30000.0, leverage=5, usd_inr=85.0)
         assert sig_pb["signal"] == "SHORT" and sig_pb["mtf_split_exit"] is True, sig_pb
@@ -3840,7 +3850,8 @@ def test_30_mtf_ema50_1d_4h_1h_strategy():
     def _mock_hist(pair, interval, duration_days, progress_callback=None):
         return df_bt_1d.copy() if interval == "1d" else (df_bt_1h.copy() if interval == "1h" else pd.DataFrame())
 
-    with patch.object(eng, "fetch_historical_candles_paginated", side_effect=_mock_hist):
+    with patch.object(eng, "fetch_historical_candles_paginated", side_effect=_mock_hist), \
+         st_mod.strategy_tuning_override({"mtf_entry_engine": "classic_1d_4h_1h", "mtf_slot_margin_pct": 0.0}):
         # 5A. Strict Closed-Candle Causality Proof (+1 completed UTC day & closed 4H bar)
         fr_chk = eng._load_mtf_coin_frames("B-ETH_USDT", duration_days=80, adx_min=18.0)
         for idx_h in range(60, len(fr_chk["ts_1h"])):
@@ -3920,7 +3931,7 @@ def test_31_v37_only_autotrade_and_v23_manual_toggle():
     assert "manual_trade_enabled" in eng._DURABLE_AUTOTRADE_KEYS
     assert "v37_clean_ui_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert sm.MANUAL_SIGNAL_STRATEGIES == ("box_theory",), sm.MANUAL_SIGNAL_STRATEGIES
-    assert list(st_mod.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES.keys()) == ["top4_highbeta", "eth_solo"]
+    assert list(st_mod.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES.keys()) == ["all_12", "top4_highbeta", "eth_solo"]
     assert [k for k, _ in st_mod.UI_BACKTEST_MODE_CHOICES] == ["mtf_ema50_1d_4h_1h", "box_theory"]
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -4675,7 +4686,7 @@ def test_35_v40_box_hardening_trail_risk_buf_bias():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 49
+    assert eng._REQUIRED_DAEMON_VERSION == 50
     assert st_mod.UI_AUTOTRADE_MODE == "mtf_ema50_1d_4h_1h"
     assert st_mod.UI_MANUAL_STRATEGY_ID == "box_theory"
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_breakout_buf_pct"] == 0.30
@@ -4841,7 +4852,7 @@ def test_36_v42_v1a_supertrend_rule_ab_and_box_wyckoff():
     import strategies as st_mod
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 49
+    assert eng._REQUIRED_DAEMON_VERSION == 50
     assert "v42_v1a_rule_ab_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert "mtf_sl_streak_state" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"] == "supertrend_4h"
@@ -5061,9 +5072,12 @@ def test_37_no_stale_hardcoded_labels():
     # 1. Single-source-of-truth helpers reflect live constants & tuning dynamically
     assert st_mod.active_autotrade_label() == f"v{eng._REQUIRED_DAEMON_VERSION} {eng._AUTOTRADE_SHORT_NAME}"
     assert st_mod.active_manual_label() == f"v{eng._MANUAL_BOX_VERSION} {eng._MANUAL_SHORT_NAME}"
-    with st_mod.strategy_tuning_override({"mtf_adx_min": 25.0, "mtf_ext_atr_cap": 3.0, "mtf_sl_cooldown_days": 7.0}):
+    with st_mod.strategy_tuning_override({"mtf_entry_engine": "classic_1d_4h_1h", "mtf_adx_min": 25.0, "mtf_ext_atr_cap": 3.0, "mtf_sl_cooldown_days": 7.0}):
         s_auto = st_mod.active_autotrade_summary()
         assert "ADX≥25" in s_auto and "3x ATR" in s_auto and "7d CD" in s_auto, s_auto
+    with st_mod.strategy_tuning_override({"mtf_entry_engine": "b1_1h200_e50slope", "mtf_max_leverage": 7.0, "mtf_slot_margin_pct": 30.0, "mtf_max_same_dir_slots": 1.0}):
+        s_b1 = st_mod.active_autotrade_summary()
+        assert "1H 200 EMA Bounce" in s_b1 and "30% Slot (≤7x)" in s_b1 and "Max 1 Same-Dir" in s_b1, s_b1
     with st_mod.strategy_tuning_override({"box_ext_atr_override": 2.0, "box_broken_vol_mult": 1.5}):
         s_man = st_mod.active_manual_summary()
         assert "2x ATR" in s_man and "1.5x" in s_man, s_man
@@ -5525,7 +5539,7 @@ def test_42_v45_live_tpsl_split_brain_cancel_and_ast_signature_guard():
     import sheets_logger as sl
     import strategies as strat_reg
 
-    assert eng._REQUIRED_DAEMON_VERSION == 49
+    assert eng._REQUIRED_DAEMON_VERSION == 50
 
     # 1. Static AST Keyword-Argument Signature Verification across app.py, signal_scanner.py, signal_monitor.py, strategies.py
     # Catches any call-site kwarg mismatch (like `deployment="main"` vs `deployment_id="main"`) BEFORE commit!
@@ -5810,7 +5824,7 @@ def test_43_v46_seven_bugfixes_mtf_ema200_taker_and_box_upgrades():
     import signal_monitor as sm
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 49
+    assert eng._REQUIRED_DAEMON_VERSION == 50
     assert "v46_parity_and_upgrades_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_ema200_filter"] is True
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_sweep_vol_mult"] == 1.35
@@ -6125,10 +6139,10 @@ def test_44_v47_active_sr_reversal_manager_opt2_capital_and_structural_reload():
     import signal_monitor as sm
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 49
+    assert eng._REQUIRED_DAEMON_VERSION == 50
     assert "v47_active_manager_opt2_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_risk_pct"] == 3.0
-    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"] == 45.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"] == 30.0
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_max_sl_cap_pct"] == 4.5
     assert st_mod.STRATEGY_TUNING_DEFAULTS["box_max_sl_cap_pct"] == 3.5
     assert st_mod.STRATEGY_TUNING_DEFAULTS["sr_break_or_bail_enabled"] is True
@@ -6390,7 +6404,7 @@ def test_45_v48_coindcx_leverage_sync_order_fallback_and_live_canary():
     import coindcx_engine as eng
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 49
+    assert eng._REQUIRED_DAEMON_VERSION == 50
     assert "v48_leverage_sync_and_canary_migrated" in eng._DURABLE_AUTOTRADE_KEYS
 
     class _FakeResp:
@@ -6551,7 +6565,7 @@ def test_45_v48_coindcx_leverage_sync_order_fallback_and_live_canary():
 
     with open(os.path.join(ROOT_DIR, "app.py"), "r", encoding="utf-8") as f_app48:
         app_src48 = f_app48.read()
-    assert '_sb_tuning_saved.get("mtf_autotrade_universe", "top4_highbeta")' in app_src48
+    assert '_sb_tuning_saved.get("mtf_autotrade_universe", "all_12")' in app_src48
     assert '_sb_tuning_saved.get("mtf_autotrade_universe", "eth_solo")' not in app_src48
 
     print("  -> PASS: v48 2-Step CoinDCX Leverage Sync, Clean Market/Limit Fallback, Safe -35% Live Canary & Staging Top-4 Parity verified!")
@@ -6566,7 +6580,7 @@ def test_46_v49_rec_b_sl_reduction_45pct_cap_tier0_and_125r_be():
     import signal_monitor as sm
     import sheets_logger as sl
 
-    assert eng._REQUIRED_DAEMON_VERSION == 49
+    assert eng._REQUIRED_DAEMON_VERSION == 50
     assert "v49_rec_b_sl_reduction_migrated" in eng._DURABLE_AUTOTRADE_KEYS
     assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_max_sl_cap_pct"] == 4.5
     assert st_mod.STRATEGY_TUNING_DEFAULTS["pre_tp1_tier0_r"] == 0.50
@@ -6631,7 +6645,7 @@ def test_46_v49_rec_b_sl_reduction_45pct_cap_tier0_and_125r_be():
                 "single_trade_margin_inr": 100000.0,
                 "leverage": 10,
                 "v49_rec_b_sl_reduction_migrated": False,
-                "strategy_tuning": {"mtf_max_sl_cap_pct": 3.5},
+                "strategy_tuning": {"mtf_max_sl_cap_pct": 3.5, "mtf_max_same_dir_slots": 2.0, "mtf_autotrade_universe": "top4_highbeta"},
                 "active_trade_locks": {},
             })
             ran49, cfg49 = eng.migrate_v49_rec_b_sl_reduction_if_needed()
@@ -6699,6 +6713,146 @@ def test_46_v49_rec_b_sl_reduction_45pct_cap_tier0_and_125r_be():
     print("  -> PASS: v49 REC B SL-Reduction (4.5% MTF SL Cap, Tier-0 +0.50R -> -0.55R, & +1.25R -> BE) verified!")
 
 
+def test_47_v50_b1_1h200_all12_7x_vol_rank_and_max1_same_dir():
+    print("[47/47] Verifying v50 B1 (1H 200 EMA Bounce + 1H 50 Slope, All-12 24h Vol Rank, 7x/30% Sizing, Max 1 Same-Dir & Counter-1D Runner)...")
+    import tempfile
+    import numpy as np
+    import pandas as pd
+    import coindcx_engine as eng
+    import strategies as st_mod
+    import signal_monitor as sm
+    import sheets_logger as sl
+
+    assert eng._REQUIRED_DAEMON_VERSION == 50
+    assert "v50_b1_1h200_all12_7x_migrated" in eng._DURABLE_AUTOTRADE_KEYS
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_entry_engine"] == "b1_1h200_e50slope"
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_autotrade_universe"] == "all_12"
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"] == 7.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"] == 30.0
+    assert st_mod.STRATEGY_TUNING_DEFAULTS["mtf_max_same_dir_slots"] == 1.0
+
+    # 1. 7x Dynamic Leverage + 30% Slot Margin + 3% Risk Sizing Verification (on Rs.15,000 live-size wallet)
+    lv_7, liq_7 = st_mod.mtf_dynamic_leverage(1.5, max_leverage=7)
+    assert lv_7 == 7 and liq_7 >= 13.5, (lv_7, liq_7)
+    m_tight, not_tight, el_tight = st_mod.compute_reverse_leverage_slot_sizing(
+        wallet_inr=15000.0, avail_inr=15000.0, sl_dist_frac=0.013, rt_cost_frac=0.00218,
+        risk_pct=3.0, slot_margin_pct=30.0, max_lev=7,
+    )
+    assert el_tight == 7 and 4000.0 <= m_tight <= 4600.0 and not_tight >= 28000.0, (m_tight, not_tight, el_tight)
+    m_wide, not_wide, el_wide = st_mod.compute_reverse_leverage_slot_sizing(
+        wallet_inr=15000.0, avail_inr=15000.0, sl_dist_frac=0.040, rt_cost_frac=0.00218,
+        risk_pct=3.0, slot_margin_pct=30.0, max_lev=7,
+    )
+    assert el_wide == 3 and 3400.0 <= m_wide <= 3800.0 and 10000.0 <= not_wide <= 11500.0, (m_wide, not_wide, el_wide)
+
+    # 2. B1 1H 200 EMA Bounce LONG even while 1D is still lagging BEARISH (never shorts rising 1H 50 > 1H 200!)
+    strat = st_mod.get_strategy("mtf_ema50_1d_4h_1h")
+    t0 = 1_795_000_000_000
+    n_d = 120
+    c_1d = [2200.0 - i * 5.5 for i in range(n_d)]
+    df1d_bear = pd.DataFrame({
+        "timestamp": [t0 - (n_d - i) * 86400_000 for i in range(n_d)],
+        "open": [x + 5.0 for x in c_1d], "high": [x + 15.0 for x in c_1d],
+        "low": [x - 15.0 for x in c_1d], "close": c_1d, "volume": [5000.0] * n_d,
+    })
+    df1d_bear["EMA50"] = df1d_bear["close"].ewm(span=50, adjust=False).mean()
+    df1d_bear["EMA200"] = df1d_bear["close"].ewm(span=200, adjust=False).mean()
+    df1d_bear["ATR14"] = st_mod.mtf_calc_atr(df1d_bear, 14)
+
+    n_1h = 260
+    c_1h = [1500.0 + (i * 0.12 if i < 235 else 28.2 + (i - 235) * 1.35) for i in range(n_1h)]
+    df1h_up = pd.DataFrame({
+        "timestamp": [t0 - (n_1h - i) * 3600_000 for i in range(n_1h)],
+        "open": [x - 1.0 for x in c_1h], "high": [x + 2.5 for x in c_1h],
+        "low": [x - 2.5 for x in c_1h], "close": c_1h, "volume": [1000.0] * n_1h,
+    })
+    e200_tmp = df1h_up["close"].ewm(span=200, adjust=False).mean()
+    e200_ref = float(e200_tmp.iloc[-2])
+    df1h_up.loc[n_1h - 2, ["open", "high", "low", "close"]] = [e200_ref + 14.0, e200_ref + 15.0, e200_ref - 1.0, e200_ref + 10.0]
+    df1h_up.loc[n_1h - 1, ["open", "high", "low", "close"]] = [e200_ref + 10.0, e200_ref + 22.0, e200_ref - 0.5, e200_ref + 20.5]
+    df1h_up["EMA50"] = df1h_up["close"].ewm(span=50, adjust=False).mean()
+    df1h_up["EMA200"] = df1h_up["close"].ewm(span=200, adjust=False).mean()
+    df1h_up["ATR14"] = st_mod.mtf_calc_atr(df1h_up, 14)
+
+    df4h_up = st_mod.mtf_resample_ohlcv(df1h_up, 14400_000)
+    df4h_up["EMA50"] = df4h_up["close"].ewm(span=50, adjust=False).mean()
+    df4h_up["EMA200"] = df4h_up["close"].ewm(span=200, adjust=False).mean()
+    df4h_up["ATR14"] = st_mod.mtf_calc_atr(df4h_up, 14)
+
+    with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df1d_bear if iv == "1d" else (df4h_up if iv == "4h" else df1h_up)):
+        lv50 = strat.compute_levels("B-ETH_USDT")
+        sig50 = strat.evaluate_signal("B-ETH_USDT", lv50, margin_inr=15000.0, leverage=10, usd_inr=100.0)
+        assert sig50["signal"] == "LONG", f"Expected B1 LONG bounce off 1H 200 EMA, got {sig50}"
+        assert int(sig50["leverage_used"]) == 7, sig50
+
+        # 3. Stateless Counter-1D Runner Exit Parity
+        opened_c1d_s = (int(df1d_bear["timestamp"].iloc[-1]) + 3600_000) / 1000.0
+        ex_c1d_hold = st_mod.live_mtf_ema50_exit_check("B-ETH_USDT", is_long=True, entry_px=float(sig50["entry"]), opened_ts=opened_c1d_s, already_scaled_out=True)
+        assert ex_c1d_hold["full_exit_1d"] is False, ex_c1d_hold
+
+        df4h_break = df4h_up.copy()
+        e4_last = float(df4h_break["EMA50"].iloc[-1])
+        df4h_break.loc[len(df4h_break) - 2, "timestamp"] = int(opened_c1d_s * 1000) + 3600_000
+        df4h_break.loc[len(df4h_break) - 1, "timestamp"] = int(opened_c1d_s * 1000) + 18000_000
+        df4h_break.loc[len(df4h_break) - 2, "close"] = e4_last * 0.96
+        df4h_break.loc[len(df4h_break) - 1, "close"] = e4_last * 0.95
+        with patch.object(st_mod, "_closed_tf_candles", side_effect=lambda pair, iv, lim: df1d_bear if iv == "1d" else (df4h_break if iv == "4h" else df1h_up)):
+            ex_c1d_4h = st_mod.live_mtf_ema50_exit_check("B-ETH_USDT", is_long=True, entry_px=float(sig50["entry"]), opened_ts=opened_c1d_s, already_scaled_out=True)
+            assert ex_c1d_4h["full_exit_1d"] is True and "Counter-1D 2x4H" in ex_c1d_4h["reason"], ex_c1d_4h
+
+    # 4. v50 Migration + Max 1 Same-Dir (blocks 2nd LONG, allows opposite SHORT)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        t_cfg = os.path.join(tmpdir, "autotrade_config.json")
+        with patch.object(eng, "AUTOTRADE_CONFIG_FILE", t_cfg), \
+             patch.dict(os.environ, {"APP_ENV": "staging"}), \
+             patch.object(sl, "save_autotrade_state_to_sheet", return_value=True), \
+             patch.object(sl, "log_trade_to_google_sheet", return_value=True), \
+             patch.object(eng, "get_coindcx_live_usdt_inr_rate", return_value=100.0):
+            eng._AUTOTRADE_CFG_MEM_CACHE["data"] = None
+            eng.save_autotrade_config({
+                "paper_autotrade_enabled": True,
+                "autotrade_strategy_mode": "mtf_ema50_1d_4h_1h",
+                "paper_wallet_inr": 300000.0,
+                "paper_starting_wallet_inr": 300000.0,
+                "v50_b1_1h200_all12_7x_migrated": False,
+                "strategy_tuning": {"mtf_autotrade_universe": "top4_highbeta", "mtf_slot_margin_pct": 45.0, "mtf_max_same_dir_slots": 2.0},
+                "active_trade_locks": {},
+            })
+            ran50, cfg50 = eng.migrate_v50_b1_1h200_all12_7x_if_needed()
+            assert ran50 is True, cfg50
+            assert cfg50["strategy_tuning"]["mtf_entry_engine"] == "b1_1h200_e50slope"
+            assert cfg50["strategy_tuning"]["mtf_autotrade_universe"] == "all_12"
+            assert cfg50["strategy_tuning"]["mtf_max_leverage"] == 7.0
+            assert cfg50["strategy_tuning"]["mtf_slot_margin_pct"] == 30.0
+            assert cfg50["strategy_tuning"]["mtf_max_same_dir_slots"] == 1.0
+            assert eng.migrate_v50_b1_1h200_all12_7x_if_needed()[0] is False
+
+            with patch.object(eng, "fetch_live_ticker", return_value={"last_price": 10.0, "bid": 9.99, "ask": 10.01}), \
+                 patch.object(eng, "get_paper_wallet_snapshot", return_value={"is_paper_wallet": True, "total_inr": 300000.0, "available_inr": 300000.0}):
+                ok_l1, _, meta_l1 = eng.execute_autotrade_two_entry_signal(
+                    pair="B-SUI_USDT",
+                    sig={"signal": "LONG", "strategy_id": "mtf_ema50_1d_4h_1h", "mtf_split_exit": True, "entry": 10.0, "stop_loss": 9.87, "tp1": 10.26, "tp2": 13.5},
+                    single_trade_margin_inr=100000.0, leverage=10, usd_inr=100.0,
+                )
+                assert ok_l1 is True and int(meta_l1["lock"]["leverage_used"]) == 7, meta_l1
+
+                ok_l2, msg_l2, _ = eng.execute_autotrade_two_entry_signal(
+                    pair="B-APT_USDT",
+                    sig={"signal": "LONG", "strategy_id": "mtf_ema50_1d_4h_1h", "mtf_split_exit": True, "entry": 10.0, "stop_loss": 9.85, "tp1": 10.30, "tp2": 13.5},
+                    single_trade_margin_inr=100000.0, leverage=10, usd_inr=100.0,
+                )
+                assert ok_l2 is False and "MTF Same-Direction Slot Cap" in msg_l2, (ok_l2, msg_l2)
+
+                ok_s1, _, meta_s1 = eng.execute_autotrade_two_entry_signal(
+                    pair="B-FET_USDT",
+                    sig={"signal": "SHORT", "strategy_id": "mtf_ema50_1d_4h_1h", "mtf_split_exit": True, "entry": 10.0, "stop_loss": 10.15, "tp1": 9.70, "tp2": 6.5},
+                    single_trade_margin_inr=100000.0, leverage=10, usd_inr=100.0,
+                )
+                assert ok_s1 is True, meta_s1
+
+    print("  -> PASS: v50 B1 (1H 200 EMA Bounce + 1H 50 Slope, All-12, 7x/30% Sizing, Max 1 Same-Dir & Counter-1D Runner) verified!")
+
+
 if __name__ == "__main__":
     # Deterministic defaults: unit tests must not depend on active git branch or LIVE universe regime
     # (Staging/Experiment tests explicitly patch APP_ENV / is_staging_environment locally).
@@ -6754,6 +6908,7 @@ if __name__ == "__main__":
     test_44_v47_active_sr_reversal_manager_opt2_capital_and_structural_reload()
     test_45_v48_coindcx_leverage_sync_order_fallback_and_live_canary()
     test_46_v49_rec_b_sl_reduction_45pct_cap_tier0_and_125r_be()
+    test_47_v50_b1_1h200_all12_7x_vol_rank_and_max1_same_dir()
     if "--live" in sys.argv:
         test_10_live_cloud_deployments_sync()
     print("\nALL AUTOMATED CHECKS PASSED (100%)!")

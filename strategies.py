@@ -261,21 +261,27 @@ STRATEGY_TUNING_DEFAULTS: dict = {
     "ema50_200_htf_1h_trend": False,         # True: 15m 50/200 EMA entries need the same 1H EMA50/EMA200 trend
     "ema9_vwap_anchor": "W",                 # "W" = Weekly VWAP (Mon 00:00 UTC), "D" = Daily VWAP (00:00 UTC)
     "trade_window_utc": "",                  # "" = 24h; "0-7" = only enter when the 15m signal candle opens 00:00-06:59 UTC
+    "mtf_entry_engine": "b1_1h200_e50slope", # v50 default: "b1_1h200_e50slope" (1H 200 Bounce + 1H 50 Slope) or "classic_1d_4h_1h"
     "mtf_adx_min": 20.0,                     # v42 V1a default: minimum 1D ADX(14) chop filter (0 = slope + whipsaw only)
     "mtf_ema200_filter": True,               # v46 Macro Alignment Filter: require 1D EMA50 > 1D EMA200 (LONG) / < (SHORT)
     "mtf_exit_mode": "split_4h_1d_be",       # MTF exit: "split_4h_1d_be" (50% 4H+BE / 50% 1D), "pure_1d", "split_4h_1d", "pure_4h"
     "mtf_scale_out_mode": "supertrend_4h",   # v42 V1a: "supertrend_4h" (4H ST(10,3.0) flip) or "ema50_4h" (2x 4H close across EMA50)
     "mtf_scale_out_profit_only": False,      # MTF v2 default: Exact Spec (Any 4H scale-out); toggle True for profit-only
-    "mtf_risk_pct": 3.0,                     # v47 Option 2 Dedicated Wallet default: 3.0% wallet risk per trade
-    "mtf_slot_margin_pct": 45.0,             # v47 Option 2 Reverse-Leverage Slot Allocation: 45% wallet margin/slot via 2x-4x leverage (0 = off)
+    "mtf_risk_pct": 3.0,                     # v47/v50 Dedicated Wallet default: 3.0% wallet risk per trade
+    "mtf_max_leverage": 7.0,                 # v50 Dynamic Max Leverage cap: 2x-7x liquidation-guarded (<=50% liq dist)
+    "mtf_slot_margin_pct": 30.0,             # v50 Reverse-Leverage Slot Allocation: 30% wallet margin/slot via 2x-7x leverage (0 = off)
     "mtf_max_sl_cap_pct": 4.5,               # v49 REC B Far-SL Tightener for MTF: cap overly wide 4H Swing SL to <= 4.5% from entry (0 = off)
     "mtf_structural_reload_enabled": True,   # v47 Post-Scale-Out Structural Reload: reload freed 50% lot only when natural 4H Swing SL > new blended avg entry + fees
     "mtf_cost_mode": "realism",              # MTF backtest cost/funding model: "baseline", "realism", or "severe"
     "mtf_sl_atr_buf": 0.50,                  # MTF v2/v42 default: 0.50x 4H ATR14 swing SL buffer
     "mtf_ext_atr_cap": 2.5,                  # v42 Rule A: veto NEW entries when |1D Close - 1D EMA50| / 1D ATR14 > X (0 = off)
     "mtf_sl_cooldown_days": 5.0,             # v42 Rule B: pause coin+direction N days after 2 consecutive full SLs (0 = off)
-    "mtf_max_same_dir_slots": 2.0,           # v42 Top-4 portfolio guard: max concurrent same-direction MTF positions (0 = off)
-    "mtf_autotrade_universe": "top4_highbeta",  # v42 V1a default: Top-4 High-Beta (ETH, SOL, DOGE, XRP) 3-Slot @ 1.5% risk
+    "mtf_max_same_dir_slots": 1.0,           # v50 All-12 BTC-correlation guard: max 1 LONG + 1 SHORT concurrent MTF position (0 = off)
+    "mtf_autotrade_universe": "all_12",      # v50 default: All 12 High-Vol Watchlist Coins (24h Volatility Ranked)
+}
+MTF_ENTRY_ENGINE_CHOICES: dict = {
+    "b1_1h200_e50slope": "B1: 1H 200 EMA Bounce + Rising/Declining 1H 50 EMA (v50 Default)",
+    "classic_1d_4h_1h": "Classic: 1D 50/200 Bias -> 4H 50 EMA -> 1H 50 EMA Sniper (v49)",
 }
 MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
     "eth_solo": "ETH Solo (B-ETH_USDT only — Recommended)",
@@ -299,23 +305,34 @@ def active_manual_label() -> str:
 
 def active_autotrade_summary(tuning: dict | None = None) -> str:
     t = tuning if isinstance(tuning, dict) else get_strategy_tuning()
+    eng_mode = str(t.get("mtf_entry_engine", STRATEGY_TUNING_DEFAULTS["mtf_entry_engine"]) or "b1_1h200_e50slope").strip().lower()
     adx = float(t.get("mtf_adx_min", STRATEGY_TUNING_DEFAULTS["mtf_adx_min"]) or 0.0)
     use_e200 = bool(t.get("mtf_ema200_filter", STRATEGY_TUNING_DEFAULTS["mtf_ema200_filter"]))
     sc = "4H ST(10,3.0)" if str(t.get("mtf_scale_out_mode", STRATEGY_TUNING_DEFAULTS["mtf_scale_out_mode"])) == "supertrend_4h" else "2x 4H 50 EMA"
     ext = float(t.get("mtf_ext_atr_cap", STRATEGY_TUNING_DEFAULTS["mtf_ext_atr_cap"]) if t.get("mtf_ext_atr_cap") is not None else 0.0)
     cd = float(t.get("mtf_sl_cooldown_days", STRATEGY_TUNING_DEFAULTS["mtf_sl_cooldown_days"]) if t.get("mtf_sl_cooldown_days") is not None else 0.0)
-    bias_lbl = "1D EMA50/200" if use_e200 else "1D Bias"
     sl_cap = float(t.get("mtf_max_sl_cap_pct", STRATEGY_TUNING_DEFAULTS["mtf_max_sl_cap_pct"]) or 0.0)
     slot_pct = float(t.get("mtf_slot_margin_pct", STRATEGY_TUNING_DEFAULTS["mtf_slot_margin_pct"]) or 0.0)
-    parts = [f"{bias_lbl} (ADX≥{adx:g})" if adx > 0 else bias_lbl, f"{sc} Scale-Out", "1D EMA50 Runner"]
+    max_lv = int(round(float(t.get("mtf_max_leverage", STRATEGY_TUNING_DEFAULTS["mtf_max_leverage"]) or 7.0)))
+    sd_cap = int(round(float(t.get("mtf_max_same_dir_slots", STRATEGY_TUNING_DEFAULTS["mtf_max_same_dir_slots"]) or 0.0)))
+    if eng_mode == "b1_1h200_e50slope":
+        head_lbl = "1H 200 EMA Bounce + 1H 50 Slope (ADX≥18)"
+        run_lbl = "4H→1D EMA50 Runner"
+    else:
+        bias_lbl = "1D EMA50/200" if use_e200 else "1D Bias"
+        head_lbl = f"{bias_lbl} (ADX≥{adx:g})" if adx > 0 else bias_lbl
+        run_lbl = "1D EMA50 Runner"
+    parts = [head_lbl, f"{sc} Scale-Out", run_lbl]
     if sl_cap > 0:
         parts.append(f"SL≤{sl_cap:g}%")
     if slot_pct > 0:
-        parts.append(f"{slot_pct:g}% Slot")
+        parts.append(f"{slot_pct:g}% Slot (≤{max_lv}x)")
+    if sd_cap > 0:
+        parts.append(f"Max {sd_cap} Same-Dir")
     if bool(t.get("sr_break_or_bail_enabled", True)):
         parts.append("45m-1h S/R Guard")
     if bool(t.get("mtf_structural_reload_enabled", True)):
-        parts.append("Post-Scale Reload")
+        parts.append("1D-Gated Reload")
     if ext > 0:
         parts.append(f"Rule A ≤{ext:g}x ATR")
     if cd > 0:
@@ -346,11 +363,14 @@ def active_manual_summary(tuning: dict | None = None) -> str:
 
 
 UI_MTF_AUTOTRADE_UNIVERSE_CHOICES: dict = {
-    "top4_highbeta": f"Top-4 High-Beta (ETH, SOL, DOGE, XRP — {active_autotrade_label()} Default)",
+    "all_12": f"All-12 High-Vol Watchlist (24h Vol Ranked — {active_autotrade_label()} Default)",
+    "top4_highbeta": "Top-4 High-Beta (ETH, SOL, DOGE, XRP)",
     "eth_solo": "ETH Solo (B-ETH_USDT — Conservative)",
 }
 UI_MTF_TUNING_KEYS: tuple[str, ...] = (
+    "mtf_entry_engine",
     "mtf_risk_pct",
+    "mtf_max_leverage",
     "mtf_slot_margin_pct",
     "mtf_max_sl_cap_pct",
     "mtf_sl_atr_buf",
@@ -425,13 +445,15 @@ STRATEGY_TUNING_LABELS: dict = {
     "ema50_200_htf_1h_trend": "15m 50/200 EMA: require 1H 50/200 trend",
     "ema9_vwap_anchor": "21 EMA + VWAP anchor",
     "trade_window_utc": "AutoTrade entry window (UTC)",
+    "mtf_entry_engine": "MTF: Entry Engine (B1 1H-200 Bounce vs Classic 1D/4H/1H)",
     "mtf_adx_min": "MTF: min 1D ADX(14) chop filter (0 = off)",
     "mtf_ema200_filter": "MTF: require 1D EMA50 > EMA200 (LONG) / < EMA200 (SHORT)",
     "mtf_exit_mode": "MTF: Trailing Exit Mode",
     "mtf_scale_out_mode": "MTF: 4H 50% Scale-Out Trigger",
     "mtf_scale_out_profit_only": "MTF: 4H 50% scale-out in profit only",
     "mtf_risk_pct": "MTF: risk per trade (% of wallet, <=5%)",
-    "mtf_slot_margin_pct": "MTF: target wallet margin per slot (% via 2x-4x lev, 0 = off)",
+    "mtf_max_leverage": "MTF: Dynamic Max Leverage Cap (2x-10x, liq-guarded)",
+    "mtf_slot_margin_pct": "MTF: target wallet margin per slot (% via 2x-7x lev, 0 = off)",
     "mtf_max_sl_cap_pct": "MTF: Far-SL tightener max SL distance (%, 0 = off)",
     "mtf_structural_reload_enabled": "MTF: Post-Scale-Out 50% Reload (only when 4H SL > blended entry + fees)",
     "mtf_cost_mode": "MTF: Backtest Cost & Funding Model",
@@ -477,6 +499,8 @@ def _clean_tuning(raw: dict | None) -> dict:
                     val = min(1.0, max(0.10, val))
                 elif k == "mtf_slot_margin_pct":
                     val = min(95.0, max(0.0, val))
+                elif k == "mtf_max_leverage":
+                    val = float(min(10, max(2, int(round(val)))))
                 elif k == "box_max_adx_for_fade":
                     val = min(60.0, max(0.0, val))
                 elif k == "mtf_sl_cooldown_days":
@@ -486,6 +510,9 @@ def _clean_tuning(raw: dict | None) -> dict:
                 out[k] = val
             elif k == "trade_window_utc":
                 out[k] = str(v or "").strip() if str(v or "").strip() in TRADE_WINDOW_CHOICES else ""
+            elif k == "mtf_entry_engine":
+                sv = str(v or "").strip().lower()
+                out[k] = sv if sv in MTF_ENTRY_ENGINE_CHOICES else "b1_1h200_e50slope"
             elif k == "mtf_exit_mode":
                 sv = str(v or "").strip()
                 out[k] = sv if sv in MTF_EXIT_MODE_CHOICES else "split_4h_1d_be"
@@ -497,7 +524,7 @@ def _clean_tuning(raw: dict | None) -> dict:
                 out[k] = sv if sv in MTF_COST_MODE_CHOICES else "realism"
             elif k == "mtf_autotrade_universe":
                 sv = str(v or "").strip().lower()
-                out[k] = sv if sv in MTF_AUTOTRADE_UNIVERSE_CHOICES else "top4_highbeta"
+                out[k] = sv if sv in MTF_AUTOTRADE_UNIVERSE_CHOICES else "all_12"
             else:
                 out[k] = "D" if str(v).strip().upper().startswith("D") else "W"
         except (TypeError, ValueError):
@@ -5126,8 +5153,8 @@ MTF_MIN_BE_OFFSET_FRAC = 0.0025  # +0.25% minimum Runner BE offset (covers fees 
 
 
 def mtf_allowed_autotrade_pairs(universe_key: str | None = None) -> tuple[str, ...]:
-    """Returns allowed AutoTrade pairs for `mtf_ema50_1d_4h_1h` (v2 default: ETH Solo = B-ETH_USDT only)."""
-    uk = str(universe_key or get_strategy_tuning().get("mtf_autotrade_universe") or "eth_solo").strip().lower()
+    """Returns allowed AutoTrade pairs for `mtf_ema50_1d_4h_1h` (v50 default: All-12 High-Vol Watchlist)."""
+    uk = str(universe_key or get_strategy_tuning().get("mtf_autotrade_universe") or "all_12").strip().lower()
     if uk == "top4_highbeta":
         return ("B-ETH_USDT", "B-SOL_USDT", "B-DOGE_USDT", "B-XRP_USDT")
     if uk == "top5_majors":
@@ -5139,28 +5166,33 @@ def mtf_allowed_autotrade_pairs(universe_key: str | None = None) -> tuple[str, .
 
 def mtf_dynamic_leverage(sl_dist_pct: float, max_leverage: int = 5) -> tuple[int, float]:
     """
-    v2 Dynamic Leverage Cap (Liquidation Protection) based on structural 4H SL distance:
-      - sl_dist <= 7.0%        -> 5x
-      - 7.0% < sl_dist <= 10%  -> 3x
-      - 10% < sl_dist <= 12%   -> 2x
-      - Rejects (returns 0) if sl_dist > 12.0%, sl_dist < MTF_MIN_SL_PCT, or sl_dist > 0.50 * est_liq_dist.
+    v2/v50 Dynamic Leverage Cap (Liquidation Protection) based on structural 4H/1H SL distance:
+      - Steps through `(10, 7, 5, 4, 3, 2)` up to `max_leverage` (default 5x; v50 live default 7x)
+        honoring tier ceilings (`<=7.0%` for >=5x, `<=10.0%` for 3x-4x, `<=12.0%` for 2x) AND
+        strictly enforcing `sl_dist <= 0.50 * est_liq_dist` (at 7x, est_liq_dist = 13.686% -> SL <= 6.843%).
+      - Rejects (returns 0) if sl_dist > 12.0%, sl_dist < MTF_MIN_SL_PCT, or no tier satisfies <= 50% est_liq_dist.
     Returns `(leverage_used, est_liq_dist_pct)`.
     """
     sl_p = float(sl_dist_pct or 0.0)
     if sl_p < MTF_MIN_SL_PCT or sl_p > MTF_MAX_SL_PCT:
         return 0, 0.0
-    if sl_p <= 7.0:
-        tier_lev = 5
-    elif sl_p <= 10.0:
-        tier_lev = 3
-    else:
-        tier_lev = 2
     cap_lev = max(1, int(max_leverage or 5))
-    lev = min(tier_lev, cap_lev)
-    est_liq_dist_pct = max(0.0, ((1.0 / lev) - MTF_MAINT_MARGIN_BUF) * 100.0)
-    if sl_p > 0.50 * est_liq_dist_pct:
-        return 0, round(est_liq_dist_pct, 3)
-    return lev, round(est_liq_dist_pct, 3)
+    if sl_p <= 7.0:
+        tier_cap = max(5, cap_lev)
+    elif sl_p <= 10.0:
+        tier_cap = 3
+    else:
+        tier_cap = 2
+    max_cand = min(tier_cap, cap_lev)
+    last_liq = 0.0
+    for cand in (10, 7, 5, 4, 3, 2, 1):
+        if cand > max_cand:
+            continue
+        est_liq = max(0.0, ((1.0 / cand) - MTF_MAINT_MARGIN_BUF) * 100.0)
+        last_liq = est_liq
+        if sl_p <= 0.50 * est_liq:
+            return cand, round(est_liq, 3)
+    return 0, round(last_liq, 3)
 
 
 def mtf_runner_be_offset_frac(rt_cost_frac: float = 0.00218, accrued_funding_frac: float = 0.0) -> float:
@@ -5341,6 +5373,7 @@ def _closed_tf_candles(pair: str, interval: str, limit: int) -> pd.DataFrame:
     elif len(d) >= 2:
         d = d.iloc[:-1].reset_index(drop=True)
     d["EMA50"] = d["close"].astype(float).ewm(span=50, adjust=False).mean()
+    d["EMA200"] = d["close"].astype(float).ewm(span=200, adjust=False).mean()
     d["ATR14"] = mtf_calc_atr(d, 14)
     return d
 
@@ -5355,11 +5388,10 @@ def compute_reverse_leverage_slot_sizing(
     max_lev: int = 4,
 ) -> tuple[float, float, int]:
     """
-    v47 Option 2 Dedicated-Wallet Capital Utilization ('Reverse-Leverage Slot Sizing'):
+    v47/v50 Dedicated-Wallet Capital Utilization ('Reverse-Leverage Slot Sizing'):
       1. Sizes total position notional strictly from `risk_pct`% of wallet divided by `(sl_dist_frac + rt_cost_frac)`.
-      2. Steps leverage DOWN (`2x..max_lev`, capped at `4x`) so the position deploys `slot_margin_pct`% of wallet
-         (`45%` default -> ~60%-92% wallet utilization across 1-2 trades) instead of locking tiny 6% crumbs at 5x,
-         while doubling distance from liquidation (`25%-50%`) and lifting 50% scale-outs well above Rs.2,448.
+      2. Steps leverage (`2x..max_lev`, up to `7x` in v50 with `30%` slot margin) so each trade locks `slot_margin_pct`%
+         of wallet while preserving `3.0%` fixed SL risk and wide isolated liquidation buffer.
       Returns `(margin_inr, notional_inr, eff_leverage)`.
     """
     w = max(0.0, float(wallet_inr or 0.0))
@@ -5367,7 +5399,7 @@ def compute_reverse_leverage_slot_sizing(
     sld = max(0.001, float(sl_dist_frac or 0.001))
     rtc = max(0.0, float(rt_cost_frac or 0.0))
     rp = min(5.0, max(0.5, float(risk_pct or 3.0)))
-    cap_lev = min(4, max(2, int(max_lev or 4)))
+    cap_lev = min(10, max(2, int(max_lev or 4)))
     if w <= 0 or av <= 0:
         return 0.0, 0.0, cap_lev
     raw_notional = (w * (rp / 100.0)) / (sld + rtc)
@@ -5477,8 +5509,9 @@ def evaluate_active_structure_and_reversal_guard(
             last_c15, last_o15 = float(c_sub[-1]), float(o_sub[-1])
             if strategy_id == "box_theory" and (not single_tp_only) and isinstance(box_lv, dict):
                 # Intact-Box Fade Watchdog: after 45m-1h, if price failed to reject away from swept edge & accepted past RH/RL -> bail!
+                # Guard against midnight daily-box rollovers shifting RH/RL >3% away from the original swept entry edge.
                 edge_lvl = float(box_lv.get("RL" if is_long else "RH", 0.0) or 0.0)
-                if edge_lvl > 0:
+                if edge_lvl > 0 and abs(edge_lvl - entry_px) / max(entry_px, 1e-12) <= 0.03:
                     stalled_outside = (last_c15 < edge_lvl * 0.999 and last_c15 < last_o15) if is_long else (last_c15 > edge_lvl * 1.001 and last_c15 > last_o15)
                     if stalled_outside:
                         res["early_exit"] = True
@@ -5590,6 +5623,7 @@ def evaluate_mtf_structural_reload(
     df1d_override: pd.DataFrame | None = None,
     df4h_override: pd.DataFrame | None = None,
     df1h_override: pd.DataFrame | None = None,
+    opened_ts: float = 0.0,
 ) -> dict:
     """
     v47 Post-Scale-Out Structural Reload ('Zero-Giveback Pyramid'):
@@ -5615,14 +5649,36 @@ def evaluate_mtf_structural_reload(
         u_inr = max(1.0, float(usd_inr or 85.0))
         df1d = df1d_override if df1d_override is not None else _closed_tf_candles(pair, "1d", 220)
         df4h = df4h_override if df4h_override is not None else _closed_tf_candles(pair, "4h", 120)
-        df1h = df1h_override if df1h_override is not None else _closed_tf_candles(pair, "1h", 120)
+        df1h = df1h_override if df1h_override is not None else _closed_tf_candles(pair, "1h", 260)
         if df1d is None or len(df1d) < 60 or df4h is None or len(df4h) < 55 or df1h is None or len(df1h) < 55:
             return out
 
         adx_min = float(tuning.get("mtf_adx_min", 20.0))
-        bias_arr, _, _, _ = mtf_daily_bias_series(df1d, adx_min=adx_min)
-        if int(bias_arr[-1]) != side:
-            return out
+        bias_arr, e50_1d_arr, _, _ = mtf_daily_bias_series(df1d, adx_min=adx_min)
+        # Strict 1D-Gated Reload Parity (v50):
+        # Once 1D Close has ever been aligned with 1D 50 EMA at or since entry (or when opened_ts == 0),
+        # require active 1D Macro Bias (`int(bias_arr[-1]) == side`) before pyramiding!
+        # Only while trade is still counter-1D (approaching 1D 50 EMA from below/above) allow 1H 50>/<200 + 1H 50 slope.
+        _was_1d_aligned = True
+        if opened_ts > 0 and "timestamp" in df1d.columns:
+            _op_ms_rl = int(float(opened_ts) * 1000)
+            _ct_1d_rl = df1d["timestamp"].astype("int64").to_numpy() + 86400_000
+            _ent_d_idx = max(0, int(np.searchsorted(_ct_1d_rl, _op_ms_rl, side="right")) - 1)
+            _c1d_sub = df1d["close"].astype(float).to_numpy()[_ent_d_idx:]
+            _e1d_sub = e50_1d_arr[_ent_d_idx:]
+            _was_1d_aligned = bool(np.any(_c1d_sub > _e1d_sub) if is_long else np.any(_c1d_sub < _e1d_sub))
+        if _was_1d_aligned:
+            if int(bias_arr[-1]) != side:
+                return out
+        else:
+            _e200_1_s = df1h["EMA200"] if "EMA200" in df1h.columns else df1h["close"].astype(float).ewm(span=200, adjust=False).mean()
+            _e50_1_now = float(df1h["EMA50"].iloc[-1])
+            _e200_1_now = float(_e200_1_s.iloc[-1])
+            _e50_1_b5 = float(df1h["EMA50"].iloc[-6]) if len(df1h) >= 6 else _e50_1_now
+            _s5_rl = (_e50_1_now - _e50_1_b5) / max(_e50_1_b5, 1e-12) * 100.0
+            _c1d_rl_ok = (_e50_1_now > _e200_1_now and _s5_rl > 0.0) if is_long else (_e50_1_now < _e200_1_now and _s5_rl < 0.0)
+            if not _c1d_rl_ok:
+                return out
 
         e50_4h = float(df4h["EMA50"].iloc[-1])
         atr_4h = float(df4h["ATR14"].iloc[-1])
@@ -5704,11 +5760,21 @@ def live_mtf_ema50_exit_check(
         opened_s = float(opened_ts or 0.0)
         opened_ms = int(opened_s * 1000)
 
-        # 1. Check 1D 50 EMA Runner Exit (completed Daily candle)
+        # 1. Check 1D 50 EMA Runner Exit (completed Daily candle) — with v50 Counter-1D Runner Upgrade Parity!
+        #    If trade entered counter-1D (e.g. B1 1H 200 EMA LONG while 1D Close < 1D 50 EMA) and has NOT yet
+        #    upgraded onto the trend side of 1D 50 EMA, trail runner via 2x post-entry 4H closes across 4H 50 EMA
+        #    instead of dumping prematurely on the first 00:00 UTC daily close still below 1D 50 EMA!
+        _is_counter_1d_active = False
         df1d = _closed_tf_candles(pair, "1d", 120)
         if df1d is not None and len(df1d) >= 55:
+            ct_1d_arr = df1d["timestamp"].astype("int64").to_numpy() + 86400_000
+            ent_1d_idx = max(0, int(np.searchsorted(ct_1d_arr, opened_ms, side="right")) - 1)
+            c1d_since = df1d["close"].astype(float).to_numpy()[ent_1d_idx:]
+            e1d_since = df1d["EMA50"].astype(float).to_numpy()[ent_1d_idx:]
+            was_ever_1d_aligned = bool(np.any(c1d_since > e1d_since) if is_long else np.any(c1d_since < e1d_since))
+            _is_counter_1d_active = not was_ever_1d_aligned
             last_1d = df1d.iloc[-1]
-            if int(last_1d["timestamp"]) + 86400_000 > opened_ms:
+            if was_ever_1d_aligned and int(last_1d["timestamp"]) + 86400_000 > opened_ms:
                 c1d = float(last_1d["close"])
                 e1d = float(last_1d["EMA50"])
                 if (is_long and c1d < e1d) or ((not is_long) and c1d > e1d):
@@ -5716,10 +5782,26 @@ def live_mtf_ema50_exit_check(
                     res["reason"] = f"1D Close (${c1d:,.4f}) crossed 1D 50 EMA (${e1d:,.4f})"
                     return res
 
-        # 2. Check 4H 50% Scale-Out: v42 V1a uses 4H Supertrend(10,3.0) flip (or classic 2x 4H close across EMA50)
+        df4h_cached = None
+        if _is_counter_1d_active:
+            df4h_cached = _closed_tf_candles(pair, "4h", 120)
+            if df4h_cached is not None and len(df4h_cached) >= 55:
+                cp4, cl4 = df4h_cached.iloc[-2], df4h_cached.iloc[-1]
+                if int(cp4["timestamp"]) >= opened_ms:
+                    cross_c1d = (
+                        (float(cl4["close"]) < float(cl4["EMA50"]) and float(cp4["close"]) < float(cp4["EMA50"]))
+                        if is_long
+                        else (float(cl4["close"]) > float(cl4["EMA50"]) and float(cp4["close"]) > float(cp4["EMA50"]))
+                    )
+                    if cross_c1d:
+                        res["full_exit_1d"] = True
+                        res["reason"] = f"Counter-1D 2x4H Close crossed 4H 50 EMA (${float(cl4['EMA50']):,.4f})"
+                        return res
+
+        # 2. Check 4H 50% Scale-Out: v42/v50 uses 4H Supertrend(10,3.0) flip (or classic 2x 4H close across EMA50)
         if (not already_scaled_out) and exit_mode in ("split_4h_1d", "split_4h_1d_be", "pure_4h"):
             scale_mode = str(tuning.get("mtf_scale_out_mode") or "supertrend_4h").strip().lower()
-            df4h = _closed_tf_candles(pair, "4h", 120)
+            df4h = df4h_cached if df4h_cached is not None else _closed_tf_candles(pair, "4h", 120)
             if df4h is not None and len(df4h) >= 55:
                 c_prev = df4h.iloc[-2]
                 c_last = df4h.iloc[-1]
@@ -5792,7 +5874,7 @@ class MtfEma50TrendStrategy(Strategy):
     def compute_levels(self, pair):
         df1d = _closed_tf_candles(pair, "1d", 250)
         df4h = _closed_tf_candles(pair, "4h", 160)
-        df1h = _closed_tf_candles(pair, "1h", 160)
+        df1h = _closed_tf_candles(pair, "1h", 260)
         if df1d.empty or len(df1d) < 60 or df4h.empty or len(df4h) < 55 or df1h.empty or len(df1h) < 55:
             return None
         tuning = get_strategy_tuning()
@@ -5811,7 +5893,25 @@ class MtfEma50TrendStrategy(Strategy):
         ema200_1d_v = float(df1d["close"].astype(float).ewm(span=200, adjust=False).mean().iloc[-1])
         ema50_4h_v = float(df4h["EMA50"].iloc[-1])
         atr_4h_v = float(df4h["ATR14"].iloc[-1])
+        if "EMA200" not in df1h.columns:
+            df1h = df1h.copy()
+            df1h["EMA200"] = df1h["close"].astype(float).ewm(span=200, adjust=False).mean()
         ema50_1h_v = float(df1h["EMA50"].iloc[-1])
+        ema200_1h_v = float(df1h["EMA200"].iloc[-1])
+        atr_1h_v = float(df1h["ATR14"].iloc[-1])
+        adx_1h_arr = mtf_calc_adx(df1h, 14)
+        adx_1h_v = float(adx_1h_arr[-1]) if len(adx_1h_arr) else 0.0
+        e50_1h_b5 = float(df1h["EMA50"].iloc[-6]) if len(df1h) >= 6 else ema50_1h_v
+        slope5_1h_v = ((ema50_1h_v - e50_1h_b5) / max(e50_1h_b5, 1e-12) * 100.0) if e50_1h_b5 > 0 else 0.0
+        if ema50_1h_v > ema200_1h_v and slope5_1h_v > 0.05 and adx_1h_v >= 18.0:
+            b1_side = 1
+            b1_bias_str = "BULLISH (1H 50>200 Rising)"
+        elif ema50_1h_v < ema200_1h_v and slope5_1h_v < -0.05 and adx_1h_v >= 18.0:
+            b1_side = -1
+            b1_bias_str = "BEARISH (1H 50<200 Falling)"
+        else:
+            b1_side = 0
+            b1_bias_str = "CASH (1H Filter)"
         last_1h_c = float(df1h["close"].iloc[-1])
         sw_4h_hi = float(df4h["high"].iloc[-MTF_SL_SWING_4H:].max())
         sw_4h_lo = float(df4h["low"].iloc[-MTF_SL_SWING_4H:].min())
@@ -5833,6 +5933,12 @@ class MtfEma50TrendStrategy(Strategy):
             "ST4H_LINE": eng.round_asset_price(st4_line_v, ref) if st4_line_v > 0 else 0.0,
             "EMA50_4H": eng.round_asset_price(ema50_4h_v, ref),
             "EMA50_1H": eng.round_asset_price(ema50_1h_v, ref),
+            "EMA200_1H": eng.round_asset_price(ema200_1h_v, ref),
+            "ATR14_1H": eng.round_asset_price(atr_1h_v, ref),
+            "ADX14_1H": round(adx_1h_v, 1),
+            "SLOPE5_1H_PCT": round(slope5_1h_v, 3),
+            "B1_1H_SIDE": b1_side,
+            "B1_1H_BIAS": b1_bias_str,
             "ATR14_4H": eng.round_asset_price(atr_4h_v, ref),
             "ADX14_1D": round(float(adx_1d[-1]), 1),
             "SLOPE_1D_PCT": round(float(slope_1d[-1]), 2),
@@ -5899,68 +6005,133 @@ class MtfEma50TrendStrategy(Strategy):
         }
         out.update(position_metrics(pair, entry_raw, 0.0, 0.0, 0.0, margin_inr, leverage, usd_inr, entry2_sweep=0.0))
 
-        # Step 1: Daily Permission & Chop Filter
-        if b_side == 0:
-            out["setup"] = f"CASH / CHOP FILTER ACTIVE (1D 50 EMA ${e50_1d:,.2f} | ADX {lv['ADX14_1D']} | Slope {lv['SLOPE_1D_PCT']:+.2f}% | Whipsaws {lv['WHIPSAWS_1D']})"
-            out["trigger_reason"] = out["setup"]
-            return self._stamp(out)
-
-        # Step 1B (v42 Rule A — Minervini/Connors): Veto NEW late entries when stretched > X * 1D ATR14 past 1D 50 EMA
         _mtf_tuning = get_strategy_tuning()
+        _entry_eng = str(_mtf_tuning.get("mtf_entry_engine", "b1_1h200_e50slope") or "b1_1h200_e50slope").strip().lower()
+        _use_b1_1h200 = (_entry_eng == "b1_1h200_e50slope") and ("EMA200_1H" in lv)
         _ext_cap_1d = float(_mtf_tuning.get("mtf_ext_atr_cap", 2.5) or 0.0)
         _ext_1d_v = float(lv.get("EXT_1D_ATR", 0.0) or 0.0)
-        if _ext_cap_1d > 0 and ((b_side == 1 and _ext_1d_v > _ext_cap_1d) or (b_side == -1 and _ext_1d_v < -_ext_cap_1d)):
-            out["setup"] = (
-                f"SKIP (Rule A Exhaustion Guard): 1D stretched {_ext_1d_v:+.2f}x ATR14 past 1D 50 EMA "
-                f"(cap +/-{_ext_cap_1d:.1f}x ATR14 — do not chase exhausted {'top' if b_side == 1 else 'bottom'})"
+        e200_1h = float(lv.get("EMA200_1H") or e50_4h)
+
+        if _use_b1_1h200:
+            # v50 B1 Engine: 1H 200 EMA Bounce aligned with 1H 50 EMA >/< 200 EMA + Rising/Declining 1H 50 EMA (+0.05%/5b) + 1H ADX>=18
+            e200_series = df1h["EMA200"].to_numpy(float) if "EMA200" in df1h.columns else df1h["close"].astype(float).ewm(span=200, adjust=False).mean().to_numpy(float)
+            atr1_series = df1h["ATR14"].to_numpy(float)
+            e200_1h = float(e200_series[-1])
+            p1_e200 = float(e200_series[-2])
+            atr_1h_cur = float(atr1_series[-1])
+            s5_1h = float(lv.get("SLOPE5_1H_PCT", 0.0) or 0.0)
+            adx_1h = float(lv.get("ADX14_1H", 0.0) or 0.0)
+            out["candle_evaluated"] = (
+                f"1H {lv.get('B1_1H_BIAS', 'CASH')} | 1H 200 EMA ${e200_1h:,.4f} | 1H 50 EMA ${e50_1h:,.4f} ({s5_1h:+.2f}%) | {candle_time}"
             )
-            out["trigger_reason"] = out["setup"]
-            return self._stamp(out)
-
-        # Step 2: 4H 50 EMA Pullback Zone & Anti-Chase Extension Filter
-        hi_4 = df4h["high"].to_numpy(float)
-        lo_4 = df4h["low"].to_numpy(float)
-        e_4 = df4h["EMA50"].to_numpy(float)
-        a_4 = df4h["ATR14"].to_numpy(float)
-        touched_4h = False
-        for k in range(max(0, len(df4h) - MTF_ZONE_LOOKBACK_4H), len(df4h)):
-            if b_side == 1 and lo_4[k] <= e_4[k] + MTF_ZONE_ATR_MULT * a_4[k] and hi_4[k] >= e_4[k] - 1.5 * a_4[k]:
-                touched_4h = True
-                break
-            if b_side == -1 and hi_4[k] >= e_4[k] - MTF_ZONE_ATR_MULT * a_4[k] and lo_4[k] <= e_4[k] + 1.5 * a_4[k]:
-                touched_4h = True
-                break
-
-        ext_atr = (b_side * (entry_raw - e50_4h) / atr_4h) if atr_4h > 0 else 99.0
-        if (not touched_4h) or ext_atr > MTF_MAX_EXT_ATR_4H or ext_atr < -1.5:
-            out["setup"] = (
-                f"WAIT FOR 4H PULLBACK ({bias_str}: Price ${entry_raw:,.2f} vs 4H 50 EMA ${e50_4h:,.2f}, "
-                f"ext {ext_atr:+.2f}x ATR — do not chase)"
+            out["daily_trend_summary"] = (
+                f"1H {lv.get('B1_1H_BIAS', 'CASH')} (50 EMA ${e50_1h:,.4f} [{s5_1h:+.2f}%] vs 200 EMA ${e200_1h:,.4f} | "
+                f"1H ADX {adx_1h:.1f} | 1D {bias_str})"
             )
-            out["trigger_reason"] = out["setup"]
-            return self._stamp(out)
+            cand_side = int(lv.get("B1_1H_SIDE", 0) or 0)
+            if cand_side == 0 or atr_1h_cur <= 0:
+                out["setup"] = (
+                    f"CASH / 1H TREND FILTER ACTIVE (1H 50 EMA ${e50_1h:,.4f} [{s5_1h:+.2f}%/5b] vs 1H 200 EMA ${e200_1h:,.4f} | "
+                    f"1H ADX {adx_1h:.1f} < 18 or stack unaligned)"
+                )
+                out["trigger_reason"] = out["setup"]
+                return self._stamp(out)
 
-        # Step 3: 1H Precision Trigger (close back across 1H 50 EMA in trend direction)
-        c1_o, c1_h, c1_l, c1_c = float(cur_1h["open"]), float(cur_1h["high"]), float(cur_1h["low"]), entry_raw
-        p1_c, p1_e = float(prev_1h["close"]), float(prev_1h["EMA50"])
-        if b_side == 1:
-            ok_1h = (p1_c <= p1_e or c1_l <= e50_1h) and (c1_c > e50_1h) and (c1_c > c1_o)
+            counter_1d = (b_side != cand_side)
+            if (not counter_1d) and _ext_cap_1d > 0 and ((cand_side == 1 and _ext_1d_v > _ext_cap_1d) or (cand_side == -1 and _ext_1d_v < -_ext_cap_1d)):
+                out["setup"] = (
+                    f"SKIP (Rule A Exhaustion Guard): 1D stretched {_ext_1d_v:+.2f}x ATR14 past 1D 50 EMA "
+                    f"(cap +/-{_ext_cap_1d:.1f}x ATR14 — do not chase exhausted {'top' if cand_side == 1 else 'bottom'})"
+                )
+                out["trigger_reason"] = out["setup"]
+                return self._stamp(out)
+
+            hi_1_arr = df1h["high"].to_numpy(float)
+            lo_1_arr = df1h["low"].to_numpy(float)
+            touched_200 = False
+            for k in range(max(0, len(df1h) - 3), len(df1h)):
+                ek2, ak1 = float(e200_series[k]), float(atr1_series[k])
+                if cand_side == 1 and lo_1_arr[k] <= ek2 + 0.50 * ak1 and hi_1_arr[k] >= ek2 - 1.50 * ak1:
+                    touched_200 = True
+                    break
+                if cand_side == -1 and hi_1_arr[k] >= ek2 - 0.50 * ak1 and lo_1_arr[k] <= ek2 + 1.50 * ak1:
+                    touched_200 = True
+                    break
+            ext_200 = cand_side * (entry_raw - e200_1h) / atr_1h_cur
+            c1_o, c1_h, c1_l, c1_c = float(cur_1h["open"]), float(cur_1h["high"]), float(cur_1h["low"]), entry_raw
+            p1_c = float(prev_1h["close"])
+            if cand_side == 1:
+                ok_200 = touched_200 and (0.0 <= ext_200 <= 2.5) and (p1_c <= p1_e200 + 0.35 * atr_1h_cur or c1_l <= e200_1h + 0.35 * atr_1h_cur) and (c1_c > e200_1h) and (c1_c > c1_o)
+            else:
+                ok_200 = touched_200 and (0.0 <= ext_200 <= 2.5) and (p1_c >= p1_e200 - 0.35 * atr_1h_cur or c1_h >= e200_1h - 0.35 * atr_1h_cur) and (c1_c < e200_1h) and (c1_c < c1_o)
+
+            if not ok_200:
+                out["setup"] = (
+                    f"WAITING 1H 200 EMA BOUNCE ({'LONG' if cand_side == 1 else 'SHORT'}: Price ${entry_raw:,.4f} vs 1H 200 EMA ${e200_1h:,.4f}, "
+                    f"ext {ext_200:+.2f}x 1H ATR | 1H 50 EMA ${e50_1h:,.4f} [{s5_1h:+.2f}%])"
+                )
+                out["trigger_reason"] = out["setup"]
+                return self._stamp(out)
+            b_side = cand_side
+            bias_str = str(lv.get("B1_1H_BIAS") or ("BULLISH" if b_side == 1 else "BEARISH"))
         else:
-            ok_1h = (p1_c >= p1_e or c1_h >= e50_1h) and (c1_c < e50_1h) and (c1_c < c1_o)
+            # Classic v49 Engine: Step 1 Daily Permission & Chop Filter -> Step 2 4H 50 EMA Zone -> Step 3 1H 50 EMA Sniper
+            if b_side == 0:
+                out["setup"] = f"CASH / CHOP FILTER ACTIVE (1D 50 EMA ${e50_1d:,.2f} | ADX {lv['ADX14_1D']} | Slope {lv['SLOPE_1D_PCT']:+.2f}% | Whipsaws {lv['WHIPSAWS_1D']})"
+                out["trigger_reason"] = out["setup"]
+                return self._stamp(out)
 
-        if not ok_1h:
-            out["setup"] = (
-                f"4H ZONE ARMED — WAITING 1H SNIPER ({bias_str}: Price ${entry_raw:,.2f} near 4H 50 EMA ${e50_4h:,.2f}; "
-                f"wait for 1H close {'above' if b_side == 1 else 'below'} 1H 50 EMA ${e50_1h:,.2f})"
-            )
-            out["trigger_reason"] = out["setup"]
-            return self._stamp(out)
+            if _ext_cap_1d > 0 and ((b_side == 1 and _ext_1d_v > _ext_cap_1d) or (b_side == -1 and _ext_1d_v < -_ext_cap_1d)):
+                out["setup"] = (
+                    f"SKIP (Rule A Exhaustion Guard): 1D stretched {_ext_1d_v:+.2f}x ATR14 past 1D 50 EMA "
+                    f"(cap +/-{_ext_cap_1d:.1f}x ATR14 — do not chase exhausted {'top' if b_side == 1 else 'bottom'})"
+                )
+                out["trigger_reason"] = out["setup"]
+                return self._stamp(out)
 
-        # Step 2B: Tight Structural SL behind nearest 4H swing high/low + configurable 4H ATR14 buffer
+            hi_4 = df4h["high"].to_numpy(float)
+            lo_4 = df4h["low"].to_numpy(float)
+            e_4 = df4h["EMA50"].to_numpy(float)
+            a_4 = df4h["ATR14"].to_numpy(float)
+            touched_4h = False
+            for k in range(max(0, len(df4h) - MTF_ZONE_LOOKBACK_4H), len(df4h)):
+                if b_side == 1 and lo_4[k] <= e_4[k] + MTF_ZONE_ATR_MULT * a_4[k] and hi_4[k] >= e_4[k] - 1.5 * a_4[k]:
+                    touched_4h = True
+                    break
+                if b_side == -1 and hi_4[k] >= e_4[k] - MTF_ZONE_ATR_MULT * a_4[k] and lo_4[k] <= e_4[k] + 1.5 * a_4[k]:
+                    touched_4h = True
+                    break
+
+            ext_atr = (b_side * (entry_raw - e50_4h) / atr_4h) if atr_4h > 0 else 99.0
+            if (not touched_4h) or ext_atr > MTF_MAX_EXT_ATR_4H or ext_atr < -1.5:
+                out["setup"] = (
+                    f"WAIT FOR 4H PULLBACK ({bias_str}: Price ${entry_raw:,.2f} vs 4H 50 EMA ${e50_4h:,.2f}, "
+                    f"ext {ext_atr:+.2f}x ATR — do not chase)"
+                )
+                out["trigger_reason"] = out["setup"]
+                return self._stamp(out)
+
+            c1_o, c1_h, c1_l, c1_c = float(cur_1h["open"]), float(cur_1h["high"]), float(cur_1h["low"]), entry_raw
+            p1_c, p1_e = float(prev_1h["close"]), float(prev_1h["EMA50"])
+            if b_side == 1:
+                ok_1h = (p1_c <= p1_e or c1_l <= e50_1h) and (c1_c > e50_1h) and (c1_c > c1_o)
+            else:
+                ok_1h = (p1_c >= p1_e or c1_h >= e50_1h) and (c1_c < e50_1h) and (c1_c < c1_o)
+
+            if not ok_1h:
+                out["setup"] = (
+                    f"4H ZONE ARMED — WAITING 1H SNIPER ({bias_str}: Price ${entry_raw:,.2f} near 4H 50 EMA ${e50_4h:,.2f}; "
+                    f"wait for 1H close {'above' if b_side == 1 else 'below'} 1H 50 EMA ${e50_1h:,.2f})"
+                )
+                out["trigger_reason"] = out["setup"]
+                return self._stamp(out)
+
+        # Step 2B: Tight Structural SL behind nearest 4H/1H swing high/low + configurable 4H ATR14 buffer
         #          with v49 Far-SL Tightener (`mtf_max_sl_cap_pct`, default 4.5%)
         _tun_now = get_strategy_tuning()
         sl_atr_buf = float(_tun_now.get("mtf_sl_atr_buf", MTF_SL_ATR_BUF))
         max_sl_cap_pct = float(_tun_now.get("mtf_max_sl_cap_pct", 4.5) if _tun_now.get("mtf_max_sl_cap_pct") is not None else 4.5)
+        max_lev_cfg = int(round(float(_tun_now.get("mtf_max_leverage", 7.0) or 7.0))) if _use_b1_1h200 else min(5, int(leverage or 5))
         if b_side == 1:
             raw_sl = min(float(lv["SWING_4H_LOW"]), float(df1h["low"].iloc[-4:].min())) - sl_atr_buf * atr_4h
             sl_dist_pct = (entry_raw - raw_sl) / entry_raw * 100.0
@@ -5974,7 +6145,7 @@ class MtfEma50TrendStrategy(Strategy):
                 sl_dist_pct = max_sl_cap_pct
                 raw_sl = entry_raw * (1.0 + max_sl_cap_pct / 100.0)
 
-        dyn_lev, est_liq_dist_pct = mtf_dynamic_leverage(sl_dist_pct, max_leverage=min(5, int(leverage or 5)))
+        dyn_lev, est_liq_dist_pct = mtf_dynamic_leverage(sl_dist_pct, max_leverage=max_lev_cfg)
         if raw_sl <= 0 or dyn_lev <= 0:
             out["setup"] = (
                 f"SKIP: 4H Swing SL {sl_dist_pct:.2f}% rejected by Dynamic Leverage / Liquidation Guard "
@@ -6010,17 +6181,29 @@ class MtfEma50TrendStrategy(Strategy):
             _split_desc = f"Split Exit: 50% on {_sc_mode_lbl} -> 50% on 1D 50 EMA"
         else:
             _split_desc = f"Split Exit: 50% on {_sc_mode_lbl} + BE -> 50% on 1D 50 EMA"
-        reason = (
-            f"1D {bias_str} (50 EMA ${e50_1d:,.2f}, ADX {lv['ADX14_1D']}) | "
-            f"4H Pullback @ 4H 50 EMA (${e50_4h:,.2f}) | 1H Sniper Close {'above' if b_side == 1 else 'below'} 1H 50 EMA (${e50_1h:,.2f}) | "
-            f"4H Swing SL ${stop:,.4f} ({sl_dist_pct:.2f}% @ {dyn_lev}x dyn lev, est liq {est_liq_dist_pct:.1f}%) | "
-            f"{_split_desc}"
-        )
+        if _use_b1_1h200:
+            reason = (
+                f"1H {bias_str} (50 EMA ${e50_1h:,.4f} [{float(lv.get('SLOPE5_1H_PCT', 0.0)):+.2f}%], ADX {lv.get('ADX14_1H', 0.0)}) | "
+                f"1H 200 EMA Bounce (${e200_1h:,.4f}) | "
+                f"4H/1H Swing SL ${stop:,.4f} ({sl_dist_pct:.2f}% @ ≤{dyn_lev}x dyn lev, est liq {est_liq_dist_pct:.1f}%) | "
+                f"{_split_desc}"
+            )
+            _trig_z = f"1H 200 EMA Bounce (${e200_1h:,.4f}) + 1H 50 Slope (${e50_1h:,.4f})"
+            _setup_s = f"{'BUY (Long)' if d == 'LONG' else 'SELL (Short)'}: v50 B1 1H 200 EMA Bounce ({session['name']})"
+        else:
+            reason = (
+                f"1D {bias_str} (50 EMA ${e50_1d:,.2f}, ADX {lv['ADX14_1D']}) | "
+                f"4H Pullback @ 4H 50 EMA (${e50_4h:,.2f}) | 1H Sniper Close {'above' if b_side == 1 else 'below'} 1H 50 EMA (${e50_1h:,.2f}) | "
+                f"4H Swing SL ${stop:,.4f} ({sl_dist_pct:.2f}% @ {dyn_lev}x dyn lev, est liq {est_liq_dist_pct:.1f}%) | "
+                f"{_split_desc}"
+            )
+            _trig_z = f"4H 50 EMA (${e50_4h:,.2f}) + 1H Sniper (${e50_1h:,.2f})"
+            _setup_s = f"{'BUY (Long)' if d == 'LONG' else 'SELL (Short)'}: MTF 1D/4H/1H 50 EMA Sniper ({session['name']})"
         out.update({
             "signal": d, "signal_kind": "MTF_EMA50_SNIPER",
-            "trigger_zone": f"4H 50 EMA (${e50_4h:,.2f}) + 1H Sniper (${e50_1h:,.2f})",
+            "trigger_zone": _trig_z,
             "trigger_reason": reason,
-            "setup": f"{'BUY (Long)' if d == 'LONG' else 'SELL (Short)'}: MTF 1D/4H/1H 50 EMA Sniper ({session['name']})",
+            "setup": _setup_s,
             "entry": entry, "entry2_sweep": 0.0, "stop_loss": stop, "tp1": tp1_ref, "tp2": tp2_far,
             "mtf_split_exit": True,
             "near_sr_level": _near_sr,
@@ -6079,8 +6262,10 @@ class MtfEma50TrendStrategy(Strategy):
             lines.append({"label": "1D 50 EMA (Macro Bias / Runner)", "price": levels["EMA50_1D"], "color": "#8b5cf6", "dash": "solid"})
         if levels.get("EMA50_4H"):
             lines.append({"label": "4H 50 EMA (Pullback Zone / 50% Exit)", "price": levels["EMA50_4H"], "color": "#f59e0b", "dash": "solid"})
+        if levels.get("EMA200_1H"):
+            lines.append({"label": "1H 200 EMA (B1 Bounce Zone)", "price": levels["EMA200_1H"], "color": "#eab308", "dash": "solid"})
         if levels.get("EMA50_1H"):
-            lines.append({"label": "1H 50 EMA (Sniper Trigger)", "price": levels["EMA50_1H"], "color": "#06b6d4", "dash": "dot"})
+            lines.append({"label": "1H 50 EMA (Slope / Sniper)", "price": levels["EMA50_1H"], "color": "#06b6d4", "dash": "dot"})
         if levels.get("SWING_4H_HIGH"):
             lines.append({"label": "4H Swing High (Short SL Ref)", "price": levels["SWING_4H_HIGH"], "color": "#dc2626", "dash": "dash"})
         if levels.get("SWING_4H_LOW"):

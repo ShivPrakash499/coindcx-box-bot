@@ -242,6 +242,7 @@ def run_one_cycle(
             eng.migrate_v47_active_manager_and_capital_opt2_if_needed()
             eng.migrate_v48_leverage_sync_and_live_canary_if_needed()
             eng.migrate_v49_rec_b_sl_reduction_if_needed()
+            eng.migrate_v50_b1_1h200_all12_7x_if_needed()
 
         # 4. Resolve AutoTrade parameters (MTF V1a + optional Box Sweep AutoTrade)
         auto_cfg = eng.get_autotrade_config()

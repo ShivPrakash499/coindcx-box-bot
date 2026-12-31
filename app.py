@@ -222,7 +222,7 @@ def _safe_scan_and_alert(pairs, margin_inr, leverage, usd_inr, send=True, strate
             )
 
 # ----------------- 24/7 BACKGROUND SIGNAL MONITOR DAEMON (STARTS BEFORE PIN GATE) -----------------
-_DAEMON_VERSION = 49
+_DAEMON_VERSION = 50
 sys.__dict__["_active_daemon_version"] = _DAEMON_VERSION
 
 
@@ -266,7 +266,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                                     host="streamlit_main",
                                     deployment="main",
                                     autotrade_enabled=bool(coindcx_engine.get_autotrade_config().get("enabled", False)),
-                                    watch_pairs=list(coindcx_engine.MTF_TOP4_HIGHBETA),
+                                    watch_pairs=list(strategy_registry.mtf_allowed_autotrade_pairs()),
                                     status="running_failover",
                                     commit_sha=_cur_sha_w,
                                     last_canary=_st_can,
@@ -303,6 +303,7 @@ def _spawn_background_monitor_thread(daemon_version: int) -> threading.Thread:
                     coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
                     coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
                     coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
+                    coindcx_engine.migrate_v50_b1_1h200_all12_7x_if_needed()
                     auto_cfg = coindcx_engine.get_autotrade_config()
                     _def_lev_w = coindcx_engine.get_effective_default_leverage()
                     rot = coindcx_engine.get_rotational_margin_inr(leverage=_def_lev_w)
@@ -1047,13 +1048,14 @@ if _is_staging_env:
     _stg_v47_migrated, _ = coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
     _stg_v48_migrated, _ = coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
     _stg_v49_migrated, _ = coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
-    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated:
+    _stg_v50_migrated, _ = coindcx_engine.migrate_v50_b1_1h200_all12_7x_if_needed()
+    if _stg_rec_migrated or _stg_mtf_migrated or _stg_clean_migrated or _stg_v39_migrated or _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated or _stg_v50_migrated:
         st.session_state.pop("bt_multi_strat_mode", None)
-    if _stg_v49_migrated:
+    if _stg_v49_migrated or _stg_v50_migrated:
         for _pfx_49 in ("sb_tuning", "bt_tuning"):
-            for _k_49 in ("mtf_max_sl_cap_pct", "pre_tp1_tier0_r", "pre_tp1_tier0_sl_r", "pre_tp1_be_r"):
+            for _k_49 in ("mtf_entry_engine", "mtf_max_leverage", "mtf_slot_margin_pct", "mtf_max_same_dir_slots", "mtf_max_sl_cap_pct", "pre_tp1_tier0_r", "pre_tp1_tier0_sl_r", "pre_tp1_be_r"):
                 st.session_state.pop(f"{_pfx_49}_{_k_49}", None)
-    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated:
+    if _stg_v40_migrated or _stg_v41_migrated or _stg_v42_migrated or _stg_v43_migrated or _stg_v46_migrated or _stg_v47_migrated or _stg_v48_migrated or _stg_v49_migrated or _stg_v50_migrated:
         st.session_state.pop("sidebar_box_risk_pct", None)
         st.session_state.pop("sidebar_box_breakout_buf_pct", None)
         st.session_state.pop("sidebar_box_sweep_vol_mult", None)
@@ -1084,15 +1086,16 @@ elif not _is_experiment_env:
     _v47_migrated, _ = coindcx_engine.migrate_v47_active_manager_and_capital_opt2_if_needed()
     _v48_migrated, _ = coindcx_engine.migrate_v48_leverage_sync_and_live_canary_if_needed()
     _v49_migrated, _ = coindcx_engine.migrate_v49_rec_b_sl_reduction_if_needed()
-    if _v49_migrated:
+    _v50_migrated, _ = coindcx_engine.migrate_v50_b1_1h200_all12_7x_if_needed()
+    if _v49_migrated or _v50_migrated:
         for _pfx_49m in ("sb_tuning", "bt_tuning"):
-            for _k_49m in ("mtf_max_sl_cap_pct", "pre_tp1_tier0_r", "pre_tp1_tier0_sl_r", "pre_tp1_be_r"):
+            for _k_49m in ("mtf_entry_engine", "mtf_max_leverage", "mtf_slot_margin_pct", "mtf_max_same_dir_slots", "mtf_max_sl_cap_pct", "pre_tp1_tier0_r", "pre_tp1_tier0_sl_r", "pre_tp1_be_r"):
                 st.session_state.pop(f"{_pfx_49m}_{_k_49m}", None)
-    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated:
+    if _main_migrated or _box_fx_migrated or _rec_migrated or _mtf_migrated or _clean_migrated or _v39_migrated or _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated or _v50_migrated:
         if _main_migrated:
             st.session_state.pop("sidebar_single_trade_margin_input", None)
             st.session_state.pop("sidebar_leverage_slider", None)
-        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated:
+        if _v40_migrated or _v41_migrated or _v42_migrated or _v43_migrated or _v46_migrated or _v47_migrated or _v48_migrated or _v49_migrated or _v50_migrated:
             st.session_state.pop("sidebar_box_risk_pct", None)
             st.session_state.pop("sidebar_box_breakout_buf_pct", None)
             st.session_state.pop("sidebar_box_sweep_vol_mult", None)
@@ -1319,6 +1322,14 @@ def _render_mtf_tuning_inputs(prefix: str, base: dict) -> dict:
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.5, max_value=5.0, value=min(5.0, max(0.5, float(_cur))), step=0.5, key=f"{prefix}_{_k}"))
         elif _k == "mtf_slot_margin_pct":
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=95.0, value=min(95.0, max(0.0, float(_cur))), step=5.0, key=f"{prefix}_{_k}"))
+        elif _k == "mtf_max_leverage":
+            _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=2, max_value=10, value=min(10, max(2, int(round(float(_cur))))), step=1, key=f"{prefix}_{_k}"))
+        elif _k == "mtf_entry_engine":
+            _eopts = list(strategy_registry.MTF_ENTRY_ENGINE_CHOICES.keys())
+            _out[_k] = _col.selectbox(
+                _lbls.get(_k, _k), _eopts, index=_eopts.index(_cur) if _cur in _eopts else 0,
+                format_func=lambda v: strategy_registry.MTF_ENTRY_ENGINE_CHOICES.get(v, v), key=f"{prefix}_{_k}",
+            )
         elif _k == "mtf_max_sl_cap_pct":
             _out[_k] = float(_col.number_input(_lbls.get(_k, _k), min_value=0.0, max_value=12.0, value=min(12.0, max(0.0, float(_cur))), step=0.5, key=f"{prefix}_{_k}"))
         elif _k in ("pre_tp1_tier0_r", "pre_tp1_be_r"):
@@ -1385,7 +1396,8 @@ _sb_auto_slots = max(1, int(_auto_cfg.get("max_concurrent_trades") or coindcx_en
 _sb_auto_tun = dict(_auto_cfg.get("strategy_tuning") or {})
 _sb_auto_risk = float(_sb_auto_tun.get("mtf_risk_pct", 1.5) or 1.5)
 _sb_auto_sd = int(float(_sb_auto_tun.get("mtf_max_same_dir_slots", 2) or 0))
-_sb_auto_univ = "Top-4" if str(_sb_auto_tun.get("mtf_autotrade_universe", "top4_highbeta")) == "top4_highbeta" else "ETH Solo"
+_sb_univ_raw = str(_sb_auto_tun.get("mtf_autotrade_universe", "all_12") or "all_12").strip().lower()
+_sb_auto_univ = "All-12" if _sb_univ_raw == "all_12" else ("Top-4" if _sb_univ_raw == "top4_highbeta" else "ETH Solo")
 _sb_auto_sd_txt = f" (max {_sb_auto_sd} same-dir)" if _sb_auto_sd > 0 else ""
 _sb_auto_loss_raw = _auto_cfg.get("daily_loss_limit_pct")
 _sb_auto_loss = float(coindcx_engine.DEFAULT_DAILY_LOSS_LIMIT_PCT if _sb_auto_loss_raw is None else _sb_auto_loss_raw)
@@ -1582,17 +1594,17 @@ if "sidebar_box_funding_filter" not in st.session_state:
 _sb_tuning_saved = strategy_registry.get_strategy_tuning()
 _ui_univ_choices = strategy_registry.UI_MTF_AUTOTRADE_UNIVERSE_CHOICES
 _ui_univ_keys = list(_ui_univ_choices.keys())
-_cur_univ = str(_sb_tuning_saved.get("mtf_autotrade_universe", "top4_highbeta") or "top4_highbeta").strip().lower()
+_cur_univ = str(_sb_tuning_saved.get("mtf_autotrade_universe", "all_12") or "all_12").strip().lower()
 if _cur_univ not in _ui_univ_keys:
-    _cur_univ = "top4_highbeta"
+    _cur_univ = "all_12"
 if st.session_state.get("sidebar_mtf_universe") not in _ui_univ_keys:
     st.session_state["sidebar_mtf_universe"] = _cur_univ
 
 
 def _on_sidebar_mtf_universe_change():
-    _new_u = str(st.session_state.get("sidebar_mtf_universe", "top4_highbeta") or "top4_highbeta").strip().lower()
+    _new_u = str(st.session_state.get("sidebar_mtf_universe", "all_12") or "all_12").strip().lower()
     if _new_u not in _ui_univ_keys:
-        _new_u = "top4_highbeta"
+        _new_u = "all_12"
     _cur_t = dict((coindcx_engine.get_autotrade_config() or {}).get("strategy_tuning") or {})
     _cur_t["mtf_autotrade_universe"] = _new_u
     coindcx_engine.save_autotrade_config({"strategy_tuning": _cur_t}, sync_sheet=True)
@@ -1605,7 +1617,7 @@ selected_mtf_universe = _sb_strategy_slot.selectbox(
     format_func=lambda k: _ui_univ_choices.get(k, k),
     key="sidebar_mtf_universe",
     on_change=_on_sidebar_mtf_universe_change,
-    help=f"Coins eligible for 24/7 v{_DAEMON_VERSION} MTF V1a AutoTrade: Top-4 High-Beta (ETH, SOL, DOGE, XRP — default) or ETH Solo (conservative).",
+    help=f"Coins eligible for 24/7 v{_DAEMON_VERSION} MTF AutoTrade: All-12 High-Vol Watchlist (24h Volatility Ranked — default), Top-4 High-Beta, or ETH Solo.",
 )
 
 with _sb_strategy_slot.expander(f"v{_DAEMON_VERSION} MTF Settings", icon=":material/tune:"):

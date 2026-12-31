@@ -305,9 +305,10 @@ def scan_and_alert(pairs=None, margin_inr: float = None, leverage: int = 10, usd
             pairs = list(strat_registry.mtf_allowed_autotrade_pairs())
         else:
             pairs = eng.get_high_volatility_watchlist(top_n=12)
-    else:
-        # Rank user-supplied pairs by live 24h volatility so highest-volatility movers get first priority
-        vol_order = {m["pair"]: idx for idx, m in enumerate(eng.fetch_top_volatility_movers(pairs, top_n=len(pairs)))}
+    # Always rank active watchlist pairs by live 24h Volatility Score (0.7*Range% + 0.3*abs(Chg%))
+    # so the #1 highest-volatility mover gets first claim on open LONG/SHORT slots (100% Daemon & Backtest parity)
+    if len(pairs) > 1:
+        vol_order = {m["pair"]: idx for idx, m in enumerate(eng.fetch_top_volatility_movers(list(pairs), top_n=len(pairs)))}
         pairs = sorted(list(pairs), key=lambda p: vol_order.get(p, 999))
 
     strategy_ids = list(strategy_ids or enabled_strategy_ids())
